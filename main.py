@@ -1223,19 +1223,6 @@ async def run_cycle(chat_id, test=False, trigger="timer"):
         )
 
         # Test runs do not pollute the model's training history.
-        if not test:
-
-            prediction_report = update_price_learning_and_report(
-                chat_id,
-                product,
-                price
-            )
-
-            await send_report(
-                chat_id,
-                prediction_report
-            )
-
         if not test and needs_price:
 
             minimum = config["min_price"]
@@ -1443,11 +1430,11 @@ def schedule_command_delete(event):
 
 FACTORY_COMMANDS = {
     "/START", "/STOP", "/TEST", "/STATUS", "/PRODUCT", "/PRICE",
-    "/CAPACITY", "/INTERVAL", "/PREDICT", "/MODE", "/HOURLY"
+    "/CAPACITY", "/INTERVAL", "/MODE", "/HOURLY"
 }
 
 COMMAND_PATTERN = (
-    r"(?i)^/(GO|OFF|TEST|INFO|P|MIN|CAP|TIME|PREDICT|HELP|START|STOP|STATUS|PRODUCT|PRICE|CAPACITY|INTERVAL|HOURLY|H|MODE|M|ENERGY|E|PANEL)(?:\s+.*)?$"
+    r"(?i)^/(GO|OFF|TEST|INFO|P|MIN|CAP|TIME|HELP|START|STOP|STATUS|PRODUCT|PRICE|CAPACITY|INTERVAL|HOURLY|H|MODE|M|ENERGY|E|PANEL)(?:\s+.*)?$"
 )
 
 
@@ -1495,7 +1482,6 @@ async def command_handler(event):
         "/PRICE",
         "/CAPACITY",
         "/INTERVAL",
-        "/PREDICT",
         "/HELP",
         "/HOURLY",
         "/MODE",
@@ -1737,32 +1723,6 @@ async def command_handler(event):
                 chat_id,
                 "فرمت صحیح:\n/TIME 30"
             )
-
-    # -----------------------------------------------------
-    # PRICE PREDICTION
-    # -----------------------------------------------------
-
-    elif command == "/PREDICT":
-
-        product = str(config["product"]).strip()
-
-        if not product or product == "نام محصول":
-
-            await send_report(
-                chat_id,
-                "⚠️ ابتدا محصول را تنظیم کن:\n/P نام محصول"
-            )
-
-            return
-
-        await send_report(
-            chat_id,
-            format_price_prediction(
-                chat_id,
-                product,
-                config["interval"]
-            )
-        )
 
     # -----------------------------------------------------
     # HELP
