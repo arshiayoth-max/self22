@@ -257,11 +257,6 @@ DEFAULT_SETTINGS = {
     "group_enabled": True,
     "running": False,            # بعد از ری‌استارت/دیپلوی خودکار ادامه پیدا می‌کند
     "title": "",                  # اسم گروه (برای پنل)
-    "printshop_enabled": False,
-    "printshop_interval_minutes": 60,
-    "printshop_min_price": 1900000,
-    "printshop_min_stock": 1000,
-    "printshop_capacity": 2000
 }
 
 settings = _AccountDict("settings")
@@ -5821,7 +5816,7 @@ for _op in ("go", "off", "mode", "cap", "price", "product", "timer", "hourly",
             "pre", "interval", "minute", "pminute"):
     PANEL_OP_FEATURES[_op] = ("factory",)
 
-for _op in ("ph_toggle", "ph_interval", "ph_price", "ph_stock", "ph_capacity"):
+for _op in ("ph_test",):
     PANEL_OP_FEATURES[_op] = ("printshop",)
 
 
@@ -5861,10 +5856,6 @@ PANEL_PROMPTS = {
     "w1time": "⏱ زمان کلمه‌ی ۱ را به دقیقه بفرست.\nمثال: 5 10 ← هر بار بین ۵ تا ۱۰ دقیقه | 5 ← دقیقاً ۵ دقیقه",
     "w2time": "⏱ زمان کلمه‌ی ۲ را به دقیقه بفرست.\nمثال: 5 10 ← هر بار بین ۵ تا ۱۰ دقیقه | 5 ← دقیقاً ۵ دقیقه",
     "wordadd": "✏️ متن کلمه جدید را بفرست؛ بعداً می‌توانی زمان و وضعیتش را جداگانه تنظیم کنی.",
-    "ph_interval": "⏰ فاصله بررسی چاپخانه را به دقیقه بفرست (مثلاً 5 یا 60).",
-    "ph_price": "💰 حداقل نرخ موردنظر چاپخانه را فقط به‌صورت عدد بفرست.",
-    "ph_stock": "📦 حداقل موجودی مرحله دوم را به‌صورت عدد بفرست.",
-    "ph_capacity": "🏭 سقف انبار چاپخانه را به‌صورت عدد بفرست."
 }
 
 
@@ -5994,13 +5985,7 @@ def group_panel(account_id, chat_key):
         lines.append(f"🏭 کارخونه: {lock}")
 
     if printshop_on:
-        lines += [
-            f"🖨 چاپخانه: {'🟢 فعال' if config.get('printshop_enabled') else '⚪ خاموش'}",
-            f"⏰ بررسی هر: {config.get('printshop_interval_hours', 1)} ساعت",
-            f"💰 حداقل نرخ: {int(config.get('printshop_min_price', 1900000)):,}",
-            f"📦 حداقل موجودی مرحله دوم: {int(config.get('printshop_min_stock', 1000)):,}",
-            f"🏭 سقف انبار: {int(config.get('printshop_capacity', 2000)):,}"
-        ]
+        lines.append("🖨 چاپخانه: تست دستی ارسال پیام در دسترس است؛ چرخه خودکار هنوز پیاده‌سازی نشده.")
     else:
         lines.append(f"🖨 چاپخانه: {lock}")
 
@@ -6074,11 +6059,9 @@ def group_panel(account_id, chat_key):
     ]
 
     if printshop_on:
-        rows += [
-            [key(f"🖨 چاپخانه: {'روشن' if config.get('printshop_enabled') else 'خاموش'}", "ph_toggle")],
-            [key(f"⏰ هر {config.get('printshop_interval_minutes', 60)} دقیقه", "ph_interval"), key(f"💰 حداقل نرخ: {int(config.get('printshop_min_price', 1900000)):,}", "ph_price")],
-            [key(f"📦 حداقل موجودی: {int(config.get('printshop_min_stock', 1000)):,}", "ph_stock"), key(f"🏭 سقف انبار: {int(config.get('printshop_capacity', 2000)):,}", "ph_capacity")]
-        ]
+        owner_user_id = int(account.meta.get("bot_user", OWNER_ID))
+        if role_of(owner_user_id) == "owner":
+            rows.append([key("🧪 تست چاپخانه — ارسال فوری «چاپخانه»", "ph_test")])
 
     if factory_on:
 
@@ -6253,25 +6236,6 @@ def apply_panel_input(account, chat_key, field, text):
                 return False, "❌ عدد باید بزرگ‌تر از صفر باشد."
 
             config["min_price" if field == "price" else "warehouse_capacity"] = value
-
-        elif field in ("ph_interval", "ph_price", "ph_stock", "ph_capacity"):
-
-            try:
-                value = float(raw.replace(",", "")) if field == "ph_interval" else clean_number(raw)
-            except (ValueError, TypeError):
-                return False, "❌ مقدار عددی معتبر بفرست."
-            if value <= 0:
-                return False, "❌ مقدار باید بزرگ‌تر از صفر باشد."
-            if field == "ph_interval":
-                if value > 10080:
-                    return False, "❌ فاصله بررسی حداکثر ۱۰۰۸۰ دقیقه است."
-                config["printshop_interval_minutes"] = value
-            elif field == "ph_price":
-                config["printshop_min_price"] = int(value)
-            elif field == "ph_stock":
-                config["printshop_min_stock"] = int(value)
-            else:
-                config["printshop_capacity"] = int(value)
 
         elif field in ("interval", "minute", "pminute", "edelay"):
 
@@ -7255,9 +7219,19 @@ async def dispatch_callback(event, user_id, action, argument):
 
             config = get_settings(chat_id)
 
-            if op == "ph_toggle":
-                config["printshop_enabled"] = not config.get("printshop_enabled", False)
-                save_settings()
+            if op == "ph_test":
+                if role != "owner":
+                    return "⛔ تست چاپخانه فقط برای مالک در دسترس است."
+                try:
+                    sent = await account.client.send_message(chat_id, "چاپخانه")
+                except Exception as error:
+                    print("[PRINTSHOP TEST SEND ERROR]", repr(error))
+                    return f"❌ ارسال پیام چاپخانه ناموفق بود: {type(error).__name__}"
+                await event.respond(f"✅ پیام «چاپخانه» ارسال شد.\nشناسه پیام: {sent.id}")
+                text, rows = group_panel(account_id, chat_key)
+                await show(event, text, rows)
+                return None
+
 
             elif op == "grouptoggle":
                 config["group_enabled"] = not config.get("group_enabled", True)
