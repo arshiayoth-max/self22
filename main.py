@@ -144,6 +144,8 @@ class Account:
         self.tasks = {}
         self.locks = {}
         self.interval_events = {}
+        self.printshop_events = {}
+        self.printshop_locks = {}
         self.price_history = {}
         self.price_learning_state = {}
         self.battle_settings = {}
@@ -257,6 +259,14 @@ DEFAULT_SETTINGS = {
     "group_enabled": True,
     "running": False,            # بعد از ری‌استارت/دیپلوی خودکار ادامه پیدا می‌کند
     "title": "",                  # اسم گروه (برای پنل)
+    "printshop_enabled": False,
+    "printshop_interval_min": 60,
+    "printshop_target_rate": 0,
+    "printshop_min_stock": 1,
+    "printshop_capacity": 0,
+    "printshop_last_check": 0,
+    "printshop_next_check": 0,
+    "printshop_last_status": "هنوز بررسی نشده",
 }
 
 settings = _AccountDict("settings")
@@ -348,6 +358,301 @@ def get_interval_event(chat_id):
         interval_events[chat_id] = asyncio.Event()
 
     return interval_events[chat_id]
+
+
+def get_printshop_event(chat_id):
+
+    account = CUR.get()
+    chat_id = int(chat_id)
+    if chat_id not in account.printshop_events:
+        account.printshop_events[chat_id] = asyncio.Event()
+    return account.printshop_events[chat_id]
+
+
+def get_printshop_lock(chat_id):
+
+    account = CUR.get()
+    chat_id = int(chat_id)
+    if chat_id not in account.printshop_locks:
+        account.printshop_locks[chat_id] = asyncio.Lock()
+    return account.printshop_locks[chat_id]
+
+
+# =========================================================
+# PRINTSHOP AUTOMATION
+# =========================================================
+
+def printshop_number(text):
+    """Extract the first integer from Persian/English formatted game text."""
+    match = re.search(r"[0-9۰-۹٠-٩][0-9۰-۹٠-٩,٬٫.\s]*", normalize_digits(text or ""))
+    if not match:
+        return None
+    digits = re.sub(r"\D", "", normalize_digits(match.group(0)))
+    return int(digits) if digits else None
+
+
+def printshop_rate(text):
+    normalized = normalize_fa(text or "")
+    match = re.search(r"نرخ\s*دلال\s*[:：]?\s*([0-9۰-۹٠-٩][0-9۰-۹٠-٩,٬٫.\s]*)", normalized)
+    if not match:
+        return None
+    digits = re.sub(r"\D", "", normalize_digits(match.group(1)))
+    return int(digits) if digits else None
+
+
+def printshop_free_space(text):
+    normalized = normalize_fa(text or "")
+    match = re.search(r"فضای\s*خالی\s*[:：]?\s*([0-9۰-۹٠-٩][0-9۰-۹٠-٩,٬٫.\s]*)", normalized)
+    if not match:
+        return None
+    digits = re.sub(r"\D", "", normalize_digits(match.group(1)))
+    return int(digits) if digits else None
+
+
+def printshop_stock(text):
+    normalized = normalize_fa(text or "")
+    match = re.search(r"انبار\s*[:：]?\s*([0-9۰-۹٠-٩][0-9۰-۹٠-٩,٬٫.\s]*)\s*از\s*([0-9۰-۹٠-٩][0-9۰-۹٠-٩,٬٫.\s]*)", normalized)
+    if not match:
+        return None
+    values = []
+    for part in match.groups():
+        digits = re.sub(r"\D", "", normalize_digits(part))
+        if not digits:
+            return None
+        values.append(int(digits))
+    return tuple(values)
+
+
+def printshop_rate_context(text):
+    normalized = normalize_fa(text or "")
+    status = re.search(r"وضعیت\s*[:：]\s*([^\n]+)", normalized)
+    remaining = re.search(r"تغییر\s*نرخ\s*[:：]\s*([^\n]+)", normalized)
+    recent = re.search(r"سه\s*نرخ\s*اخیر\s*[:：]\s*([^\n]+)", normalized)
+    recent_values = []
+    if recent:
+        recent_values = [
+            int(re.sub(r"\D", "", normalize_digits(item)))
+            for item in re.findall(r"[0-9۰-۹٠-٩][0-9۰-۹٠-٩,٬٫.]*", recent.group(1))
+        ]
+    return {
+        "status": status.group(1).strip() if status else "نامشخص",
+        "remaining": remaining.group(1).strip() if remaining else "نامشخص",
+        "recent": recent_values[-3:]
+    }
+
+
+def printshop_button_count(message):
+    return sum(len(row) for row in (message.buttons or []))
+
+
+def printshop_button_labels(message):
+    return tuple(
+        tuple(str(getattr(button, "text", "") or "") for button in row)
+        for row in (message.buttons or [])
+    )
+
+
+async def wait_printshop_update(chat_id, after_id, predicate, timeout=45):
+    """Wait for a new/edit event matching a printshop stage, including fast updates."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def valid(message):
+        if message is None or message.chat_id != chat_id:
+            return False
+        if int(message.id) < int(after_id):
+            return False
+        try:
+            return bool(predicate(message))
+        except Exception:
+            return False
+
+    async def check(event):
+        if not future.done() and valid(event.message):
+            future.set_result(event.message)
+
+    new_builder = events.NewMessage(chats=chat_id)
+    edit_builder = events.MessageEdited(chats=chat_id)
+    client.add_event_handler(check, new_builder)
+    client.add_event_handler(check, edit_builder)
+    try:
+        # Catch a reply/edit that arrived between the action and handler setup.
+        recent = await client.get_messages(chat_id, limit=15)
+        for item in recent:
+            if valid(item):
+                future.set_result(item)
+                break
+        return await asyncio.wait_for(future, timeout=timeout)
+    finally:
+        client.remove_event_handler(check, new_builder)
+        client.remove_event_handler(check, edit_builder)
+
+
+async def click_printshop_button(message, row, column, predicate, timeout=45):
+    if not message.buttons or row >= len(message.buttons) or column >= len(message.buttons[row]):
+        raise RuntimeError(f"دکمه موردنظر در پیام چاپخانه پیدا نشد (ردیف {row + 1}).")
+    update_task = asyncio.create_task(
+        wait_printshop_update(message.chat_id, message.id, predicate, timeout=timeout)
+    )
+    await asyncio.sleep(0)
+    try:
+        await message.click(row, column)
+        return await update_task
+    except Exception:
+        if not update_task.done():
+            update_task.cancel()
+        raise
+
+
+async def _run_printshop_cycle_unlocked(chat_id, test=False):
+    """Run the documented printshop navigation and validate rate/stock thresholds."""
+    account = CUR.get()
+    config = get_settings(chat_id)
+    now = int(time.time())
+    config["printshop_last_check"] = now
+    config["printshop_next_check"] = (
+        now + max(1, int(config.get("printshop_interval_min", 60))) * 60
+        if config.get("printshop_enabled", False) else 0
+    )
+    save_settings()
+
+    target_rate = int(config.get("printshop_target_rate", 0) or 0)
+    min_stock = int(config.get("printshop_min_stock", 1) or 1)
+    if target_rate <= 0:
+        config["printshop_last_status"] = "نرخ هدف تنظیم نشده است"
+        save_settings()
+        await send_report(chat_id, "🖨 چاپخانه اجرا نشد؛ ابتدا نرخ هدف را در پنل مالک تنظیم کن.")
+        return False
+
+    try:
+        command = await client.send_message(chat_id, "چاپخانه")
+        rate_message = await wait_printshop_update(
+            chat_id, command.id,
+            lambda m: printshop_rate(m.raw_text or "") is not None, timeout=60
+        )
+        rate = printshop_rate(rate_message.raw_text or "")
+        rate_context = printshop_rate_context(rate_message.raw_text or "")
+        recent_text = " ← ".join(f"{value:,}" for value in rate_context["recent"]) or "نامشخص"
+        await send_report(
+            chat_id,
+            f"🖨 نرخ دلال: {rate:,} | هدف: {target_rate:,}\n"
+            f"وضعیت نرخ: {rate_context['status']}\n"
+            f"زمان تا تغییر نرخ: {rate_context['remaining']}\n"
+            f"سه نرخ اخیر: {recent_text}"
+        )
+        if rate < target_rate:
+            config["printshop_last_status"] = f"نرخ کافی نبود: {rate:,} < {target_rate:,} | {rate_context['status']}"
+            save_settings()
+            return False
+
+        # First button opens the printshop choices. Five-button layout: center is row 2.
+        choices = await click_printshop_button(
+            rate_message, 0, 0,
+            lambda m: printshop_button_count(m) >= 5
+            and (
+                (m.raw_text or "") != (rate_message.raw_text or "")
+                or printshop_button_labels(m) != printshop_button_labels(rate_message)
+            ),
+            timeout=45
+        )
+        if len(choices.buttons or []) < 2 or not choices.buttons[1]:
+            raise RuntimeError("چیدمان دکمه‌های انتخاب چاپخانه مطابق انتظار نیست.")
+
+        # Select the large middle button.
+        await choices.click(1, 0)
+
+        # The next step explicitly starts with another «چاپخانه» command.
+        command2 = await client.send_message(chat_id, "چاپخانه")
+        warehouse_menu = await wait_printshop_update(
+            chat_id, command2.id,
+            lambda m: bool(m.buttons), timeout=60
+        )
+        supply = await click_printshop_button(
+            warehouse_menu, 1, 0,
+            lambda m: printshop_free_space(m.raw_text or "") is not None
+            and (m.raw_text or "") != (warehouse_menu.raw_text or ""),
+            timeout=60
+        )
+
+        free_space = printshop_free_space(supply.raw_text or "")
+        if free_space is None:
+            raise RuntimeError("فضای خالی انبار مواد از پیام چاپخانه استخراج نشد.")
+
+        await client.send_message(chat_id, str(free_space), reply_to=supply.id)
+        final_message = await wait_printshop_update(
+            chat_id, supply.id,
+            lambda m: printshop_rate(m.raw_text or "") is not None and printshop_stock(m.raw_text or "") is not None,
+            timeout=60
+        )
+        final_rate = printshop_rate(final_message.raw_text or "")
+        final_rate_context = printshop_rate_context(final_message.raw_text or "")
+        stock = printshop_stock(final_message.raw_text or "")
+        current_stock, total_stock = stock
+
+        passed = final_rate >= target_rate and current_stock >= min_stock
+        if passed:
+            config["printshop_last_status"] = (
+                f"شرایط تأیید شد؛ نرخ {final_rate:,} و موجودی {current_stock:,}/{total_stock:,}. "
+                "مرحله بعدی در توضیحات فعلی تعریف نشده است."
+            )
+        else:
+            config["printshop_last_status"] = (
+                f"شرایط کافی نبود؛ نرخ {final_rate:,}/{target_rate:,}، "
+                f"موجودی {current_stock:,}/{min_stock:,}."
+            )
+        save_settings()
+        await send_report(
+            chat_id,
+            "🖨 نتیجه بررسی چاپخانه\n"
+            f"نرخ دلال: {final_rate:,} (هدف: {target_rate:,})\n"
+            f"وضعیت نرخ: {final_rate_context['status']} | تغییر بعدی: {final_rate_context['remaining']}\n"
+            f"سه نرخ اخیر: {' ← '.join(f'{value:,}' for value in final_rate_context['recent']) or 'نامشخص'}\n"
+            f"موجودی: {current_stock:,} از {total_stock:,} (حداقل: {min_stock:,})\n"
+            f"فضای خالی ارسال‌شده: {free_space:,}\n"
+            + ("✅ هر دو شرط برقرار است." if passed else "⏳ شرط‌ها هنوز کامل نیستند؛ بررسی بعدی طبق زمان‌بندی انجام می‌شود.")
+        )
+        return passed
+
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        config["printshop_last_status"] = f"خطا: {type(error).__name__}: {error}"
+        save_settings()
+        print("[PRINTSHOP ERROR]", repr(error))
+        await send_report(chat_id, f"❌ خطا در چرخه چاپخانه: {type(error).__name__}: {error}")
+        return False
+
+
+async def run_printshop_cycle(chat_id, test=False):
+    """Serialize scheduled and manual runs so two printshop flows cannot overlap."""
+    lock = get_printshop_lock(chat_id)
+    async with lock:
+        return await _run_printshop_cycle_unlocked(chat_id, test=test)
+
+
+async def printshop_loop(chat_id, skip_first=False):
+    account = CUR.get()
+    config = get_settings(chat_id)
+    if not account.feature("printshop"):
+        return
+    if not skip_first:
+        await run_printshop_cycle(chat_id)
+    while True:
+        event = get_printshop_event(chat_id)
+        event.clear()
+        config = get_settings(chat_id)
+        if not config.get("group_enabled", True) or not config.get("printshop_enabled", False):
+            return
+        interval = max(1, int(config.get("printshop_interval_min", 60))) * 60
+        config["printshop_next_check"] = int(time.time()) + interval
+        save_settings()
+        try:
+            await asyncio.wait_for(event.wait(), timeout=interval)
+            # A changed interval takes effect immediately, not after the old wait.
+            continue
+        except asyncio.TimeoutError:
+            pass
+        await run_printshop_cycle(chat_id)
 
 
 # =========================================================
@@ -3102,6 +3407,10 @@ async def resume_group_tasks(account, chat_id):
             task = account.tasks.get(chat_id)
             if task is None or task.done():
                 account.tasks[chat_id] = asyncio.create_task(automatic_loop(chat_id, skip_first=True))
+        if account.feature("printshop") and config.get("printshop_enabled"):
+            task = account.printshop_tasks.get(chat_id)
+            if task is None or task.done():
+                account.printshop_tasks[chat_id] = asyncio.create_task(printshop_loop(chat_id, skip_first=True))
         if account.feature("words"):
             for item in get_word_items(config):
                 if item.get("on"):
@@ -4445,6 +4754,15 @@ def resume_account(account):
 
             if isinstance(config, dict) and config.get("group_enabled", True):
 
+                if account.feature("printshop") and config.get("printshop_enabled"):
+                    chat_id = int(key)
+                    task = account.printshop_tasks.get(chat_id)
+                    if task is None or task.done():
+                        account.printshop_tasks[chat_id] = asyncio.create_task(
+                            printshop_loop(chat_id, skip_first=True)
+                        )
+                        print(f"[RESUME] printshop {account.id} chat={chat_id}")
+
                 if account.feature("words"):
                     for item in get_word_items(config):
                         if item.get("on"):
@@ -5776,7 +6094,7 @@ for _op in ("go", "off", "mode", "cap", "price", "product", "timer", "hourly",
             "pre", "interval", "minute", "pminute"):
     PANEL_OP_FEATURES[_op] = ("factory",)
 
-for _op in ("ph_test",):
+for _op in ("ph_test", "ph_toggle", "ph_interval", "ph_target", "ph_stock", "ph_capacity"):
     PANEL_OP_FEATURES[_op] = ("printshop",)
 
 
@@ -5810,6 +6128,10 @@ PANEL_PROMPTS = {
     "bdelay": "🕹 زمان ریپلای را به دقیقه بفرست.\nمثال: 2 5 ← بین ۲ تا ۵ دقیقه | 2 ← دقیقاً ۲ دقیقه",
     "bword": "💬 کلمه‌ی عملیات (Auto Battle) را بفرست.",
     "pminute": "🕘 دقیقه‌ی بررسی قبل از ساعت را بفرست (۰ تا ۵۹). مثلاً 59 یعنی ۵:۵۹ و ۶:۵۹ و ...",
+    "ph_interval": "⏱ فاصله بررسی چاپخانه را به دقیقه بفرست (حداقل ۱ دقیقه).",
+    "ph_target": "💰 نرخ هدف دلال را به‌صورت عدد بفرست.",
+    "ph_stock": "📦 حداقل موجودی لازم را به‌صورت عدد بفرست.",
+    "ph_capacity": "🏚 سقف ظرفیت انبار مواد را به‌صورت عدد بفرست.",
     "btarget": "⚔️ یوزرنیم (مثل @name) یا آیدی عددی شخص هدف را بفرست.\nسلف آخرین پیام او در همین گروه را ریپلای می‌کند.",
     "w1word": "✏️ کلمه‌ی ۱ را بفرست؛ همین متن داخل گروه نوشته می‌شود.",
     "w2word": "✏️ کلمه‌ی ۲ را بفرست؛ همین متن داخل گروه نوشته می‌شود.",
@@ -5945,7 +6267,7 @@ def group_panel(account_id, chat_key):
         lines.append(f"🏭 کارخونه: {lock}")
 
     if printshop_on:
-        lines.append("🖨 چاپخانه: تست دستی ارسال پیام در دسترس است؛ چرخه خودکار هنوز پیاده‌سازی نشده.")
+        lines.append(f"🖨 چاپخانه: {'🟢 فعال' if config.get('printshop_enabled', False) else '⚪ غیرفعال'}")
     else:
         lines.append(f"🖨 چاپخانه: {lock}")
 
@@ -6021,7 +6343,29 @@ def group_panel(account_id, chat_key):
     if printshop_on:
         owner_user_id = int(account.meta.get("bot_user", OWNER_ID))
         if role_of(owner_user_id) == "owner":
-            rows.append([key("🧪 تست چاپخانه — ارسال فوری «چاپخانه»", "ph_test")])
+            ph_running = bool(config.get("printshop_enabled", False))
+            ph_task = account.printshop_tasks.get(chat_id)
+            ph_active = ph_task is not None and not ph_task.done()
+            last_check = int(config.get("printshop_last_check", 0) or 0)
+            next_check = int(config.get("printshop_next_check", 0) or 0)
+            last_text = datetime.fromtimestamp(last_check).strftime("%Y-%m-%d %H:%M:%S") if last_check else "—"
+            next_text = datetime.fromtimestamp(next_check).strftime("%Y-%m-%d %H:%M:%S") if next_check else "—"
+            lines += [
+                f"⚙️ وضعیت اجرا: {'🟢 در حال اجرا' if ph_running and ph_active else '🔴 متوقف'}",
+                f"⏱ فاصله بررسی: {int(config.get('printshop_interval_min', 60))} دقیقه",
+                f"💰 نرخ هدف: {int(config.get('printshop_target_rate', 0)):,}",
+                f"📦 حداقل موجودی: {int(config.get('printshop_min_stock', 1)):,}",
+                f"🏚 سقف انبار مواد: {int(config.get('printshop_capacity', 0)):,}",
+                f"🕘 آخرین بررسی: {last_text}",
+                f"⏭ بررسی بعدی: {next_text}",
+                f"📋 گزارش: {config.get('printshop_last_status', 'هنوز بررسی نشده')}"
+            ]
+            rows += [
+                [key("🔴 خاموش‌کردن چاپخانه" if ph_running else "🟢 روشن‌کردن چاپخانه", "ph_toggle")],
+                [key("⏱ فاصله بررسی", "ph_interval"), key("💰 نرخ هدف", "ph_target")],
+                [key("📦 حداقل موجودی", "ph_stock"), key("🏚 سقف انبار", "ph_capacity")],
+                [key("🧪 تست چاپخانه — اجرای فوری", "ph_test")]
+            ]
 
     if factory_on:
 
@@ -6196,6 +6540,32 @@ def apply_panel_input(account, chat_key, field, text):
                 return False, "❌ عدد باید بزرگ‌تر از صفر باشد."
 
             config["min_price" if field == "price" else "warehouse_capacity"] = value
+
+        elif field in ("ph_interval", "ph_target", "ph_stock", "ph_capacity"):
+
+            try:
+                value = clean_number(raw)
+            except ValueError:
+                return False, "❌ فقط یک عدد معتبر بفرست."
+
+            if field == "ph_interval":
+                if value < 1:
+                    return False, "❌ فاصله بررسی حداقل ۱ دقیقه است."
+                config["printshop_interval_min"] = value
+                config["printshop_next_check"] = int(time.time()) + value * 60
+                get_printshop_event(chat_id).set()
+            elif field == "ph_target":
+                if value <= 0:
+                    return False, "❌ نرخ هدف باید بیشتر از صفر باشد."
+                config["printshop_target_rate"] = value
+            elif field == "ph_stock":
+                if value < 0:
+                    return False, "❌ حداقل موجودی نمی‌تواند منفی باشد."
+                config["printshop_min_stock"] = value
+            else:
+                if value < 0:
+                    return False, "❌ ظرفیت نمی‌تواند منفی باشد."
+                config["printshop_capacity"] = value
 
         elif field in ("interval", "minute", "pminute", "edelay"):
 
@@ -7179,15 +7549,26 @@ async def dispatch_callback(event, user_id, action, argument):
 
             config = get_settings(chat_id)
 
+            if op == "ph_toggle":
+                if role != "owner":
+                    return "⛔ تنظیمات چاپخانه فقط برای مالک در دسترس است."
+                config["printshop_enabled"] = not bool(config.get("printshop_enabled", False))
+                save_settings()
+                task = account.printshop_tasks.get(chat_id)
+                if config["printshop_enabled"] and config.get("group_enabled", True) and account.authorized and account.is_active():
+                    if task is None or task.done():
+                        account.printshop_tasks[chat_id] = asyncio.create_task(printshop_loop(chat_id))
+                elif task is not None and not task.done():
+                    task.cancel()
+                text, rows = group_panel(account_id, chat_key)
+                await show(event, text, rows)
+                return None
+
             if op == "ph_test":
                 if role != "owner":
                     return "⛔ تست چاپخانه فقط برای مالک در دسترس است."
-                try:
-                    sent = await account.client.send_message(chat_id, "چاپخانه")
-                except Exception as error:
-                    print("[PRINTSHOP TEST SEND ERROR]", repr(error))
-                    return f"❌ ارسال پیام چاپخانه ناموفق بود: {type(error).__name__}"
-                await event.respond(f"✅ پیام «چاپخانه» ارسال شد.\nشناسه پیام: {sent.id}")
+                await event.respond("🧪 تست فوری چاپخانه شروع شد؛ نتیجه در Saved Messages گزارش می‌شود.")
+                asyncio.create_task(run_printshop_cycle(chat_id, test=True))
                 text, rows = group_panel(account_id, chat_key)
                 await show(event, text, rows)
                 return None
@@ -7927,6 +8308,7 @@ async def dispatch_callback(event, user_id, action, argument):
 
                 groups = {
                     "factory": [account.tasks],
+                    "printshop": [account.printshop_tasks],
                     "battle": [account.battle_tasks],
                     "words": [account.word_tasks]
                 }[feature]
@@ -8832,6 +9214,11 @@ async def bot_message_handler(event):
             return
 
         needed = PANEL_OP_FEATURES.get(flow["field"])
+
+        if flow["field"].startswith("ph_") and role_of(user_id) != "owner":
+            await clear_flow(user_id)
+            await event.respond("⛔ تنظیمات چاپخانه فقط برای مالک در دسترس است.")
+            return
 
         if needed and not any(account.feature(item) for item in needed):
 
