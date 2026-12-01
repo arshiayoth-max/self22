@@ -258,7 +258,7 @@ DEFAULT_SETTINGS = {
     "running": False,            # بعد از ری‌استارت/دیپلوی خودکار ادامه پیدا می‌کند
     "title": "",                  # اسم گروه (برای پنل)
     "printshop_enabled": False,
-    "printshop_interval_hours": 1,
+    "printshop_interval_minutes": 60,
     "printshop_min_price": 1900000,
     "printshop_min_stock": 1000,
     "printshop_capacity": 2000
@@ -5861,7 +5861,7 @@ PANEL_PROMPTS = {
     "w1time": "⏱ زمان کلمه‌ی ۱ را به دقیقه بفرست.\nمثال: 5 10 ← هر بار بین ۵ تا ۱۰ دقیقه | 5 ← دقیقاً ۵ دقیقه",
     "w2time": "⏱ زمان کلمه‌ی ۲ را به دقیقه بفرست.\nمثال: 5 10 ← هر بار بین ۵ تا ۱۰ دقیقه | 5 ← دقیقاً ۵ دقیقه",
     "wordadd": "✏️ متن کلمه جدید را بفرست؛ بعداً می‌توانی زمان و وضعیتش را جداگانه تنظیم کنی.",
-    "ph_interval": "⏰ فاصله بررسی چاپخانه را به ساعت بفرست (مثلاً 1 یا 2.5).",
+    "ph_interval": "⏰ فاصله بررسی چاپخانه را به دقیقه بفرست (مثلاً 5 یا 60).",
     "ph_price": "💰 حداقل نرخ موردنظر چاپخانه را فقط به‌صورت عدد بفرست.",
     "ph_stock": "📦 حداقل موجودی مرحله دوم را به‌صورت عدد بفرست.",
     "ph_capacity": "🏭 سقف انبار چاپخانه را به‌صورت عدد بفرست."
@@ -6076,7 +6076,7 @@ def group_panel(account_id, chat_key):
     if printshop_on:
         rows += [
             [key(f"🖨 چاپخانه: {'روشن' if config.get('printshop_enabled') else 'خاموش'}", "ph_toggle")],
-            [key(f"⏰ هر {config.get('printshop_interval_hours', 1)} ساعت", "ph_interval"), key(f"💰 حداقل نرخ: {int(config.get('printshop_min_price', 1900000)):,}", "ph_price")],
+            [key(f"⏰ هر {config.get('printshop_interval_minutes', 60)} دقیقه", "ph_interval"), key(f"💰 حداقل نرخ: {int(config.get('printshop_min_price', 1900000)):,}", "ph_price")],
             [key(f"📦 حداقل موجودی: {int(config.get('printshop_min_stock', 1000)):,}", "ph_stock"), key(f"🏭 سقف انبار: {int(config.get('printshop_capacity', 2000)):,}", "ph_capacity")]
         ]
 
@@ -6263,9 +6263,9 @@ def apply_panel_input(account, chat_key, field, text):
             if value <= 0:
                 return False, "❌ مقدار باید بزرگ‌تر از صفر باشد."
             if field == "ph_interval":
-                if value > 168:
-                    return False, "❌ فاصله بررسی حداکثر ۱۶۸ ساعت است."
-                config["printshop_interval_hours"] = value
+                if value > 10080:
+                    return False, "❌ فاصله بررسی حداکثر ۱۰۰۸۰ دقیقه است."
+                config["printshop_interval_minutes"] = value
             elif field == "ph_price":
                 config["printshop_min_price"] = int(value)
             elif field == "ph_stock":
