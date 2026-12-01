@@ -150,6 +150,7 @@ class Account:
         self.battle_tasks = {}
         self.energy_tasks = {}
         self.word_tasks = {}
+        self.printshop_tasks = {}
         self.battle_settings_loaded = False
 
     @property
@@ -176,7 +177,7 @@ class Account:
 
     def stop_tasks(self):
 
-        for group in (self.tasks, self.battle_tasks, self.energy_tasks, self.word_tasks):
+        for group in (self.tasks, self.battle_tasks, self.energy_tasks, self.word_tasks, self.printshop_tasks):
 
             for task in list(group.values()):
 
@@ -255,7 +256,12 @@ DEFAULT_SETTINGS = {
     "word_items": [],
     "group_enabled": True,
     "running": False,            # بعد از ری‌استارت/دیپلوی خودکار ادامه پیدا می‌کند
-    "title": ""                  # اسم گروه (برای پنل)
+    "title": "",                  # اسم گروه (برای پنل)
+    "printshop_enabled": False,
+    "printshop_interval_hours": 1,
+    "printshop_min_price": 1900000,
+    "printshop_min_stock": 1000,
+    "printshop_capacity": 2000
 }
 
 settings = _AccountDict("settings")
@@ -3119,7 +3125,7 @@ async def pause_group_tasks(account, chat_id):
 
     chat_id = int(chat_id)
     pending = []
-    for group in (account.tasks, account.battle_tasks, account.energy_tasks, account.word_tasks):
+    for group in (account.tasks, account.battle_tasks, account.energy_tasks, account.word_tasks, account.printshop_tasks):
         for key, task in list(group.items()):
             key_chat = key[0] if isinstance(key, tuple) else key
             if int(key_chat) == chat_id and task is not None and not task.done():
@@ -5804,6 +5810,7 @@ async def grant_order(order):
 
 FEATURES = {
     "factory": "🏭 کارخونه",
+    "printshop": "🖨 چاپخانه",
     "battle": "🕹 ریپلای خودکار",
     "words": "🗣 کلمه خودکار"
 }
@@ -5813,6 +5820,10 @@ PANEL_OP_FEATURES = {}
 for _op in ("go", "off", "mode", "cap", "price", "product", "timer", "hourly",
             "pre", "interval", "minute", "pminute"):
     PANEL_OP_FEATURES[_op] = ("factory",)
+
+for _op in ("ph_toggle", "ph_interval", "ph_price", "ph_stock", "ph_capacity"):
+    PANEL_OP_FEATURES[_op] = ("printshop",)
+
 
 for _op in ("w1", "w2", "w1word", "w1time", "w2word", "w2time",
             "wordadd", "wordtoggle", "wordtext", "wordtime", "worddel",
@@ -5849,7 +5860,11 @@ PANEL_PROMPTS = {
     "w2word": "✏️ کلمه‌ی ۲ را بفرست؛ همین متن داخل گروه نوشته می‌شود.",
     "w1time": "⏱ زمان کلمه‌ی ۱ را به دقیقه بفرست.\nمثال: 5 10 ← هر بار بین ۵ تا ۱۰ دقیقه | 5 ← دقیقاً ۵ دقیقه",
     "w2time": "⏱ زمان کلمه‌ی ۲ را به دقیقه بفرست.\nمثال: 5 10 ← هر بار بین ۵ تا ۱۰ دقیقه | 5 ← دقیقاً ۵ دقیقه",
-    "wordadd": "✏️ متن کلمه جدید را بفرست؛ بعداً می‌توانی زمان و وضعیتش را جداگانه تنظیم کنی."
+    "wordadd": "✏️ متن کلمه جدید را بفرست؛ بعداً می‌توانی زمان و وضعیتش را جداگانه تنظیم کنی.",
+    "ph_interval": "⏰ فاصله بررسی چاپخانه را به ساعت بفرست (مثلاً 1 یا 2.5).",
+    "ph_price": "💰 حداقل نرخ موردنظر چاپخانه را فقط به‌صورت عدد بفرست.",
+    "ph_stock": "📦 حداقل موجودی مرحله دوم را به‌صورت عدد بفرست.",
+    "ph_capacity": "🏭 سقف انبار چاپخانه را به‌صورت عدد بفرست."
 }
 
 
@@ -5949,6 +5964,7 @@ def group_panel(account_id, chat_key):
     factory_on = account.feature("factory")
     battle_on = account.feature("battle")
     words_on = account.feature("words")
+    printshop_on = account.feature("printshop")
     group_enabled = config.get("group_enabled", True)
     word_items = get_word_items(config)
 
@@ -5976,6 +5992,17 @@ def group_panel(account_id, chat_key):
     else:
 
         lines.append(f"🏭 کارخونه: {lock}")
+
+    if printshop_on:
+        lines += [
+            f"🖨 چاپخانه: {'🟢 فعال' if config.get('printshop_enabled') else '⚪ خاموش'}",
+            f"⏰ بررسی هر: {config.get('printshop_interval_hours', 1)} ساعت",
+            f"💰 حداقل نرخ: {int(config.get('printshop_min_price', 1900000)):,}",
+            f"📦 حداقل موجودی مرحله دوم: {int(config.get('printshop_min_stock', 1000)):,}",
+            f"🏭 سقف انبار: {int(config.get('printshop_capacity', 2000)):,}"
+        ]
+    else:
+        lines.append(f"🖨 چاپخانه: {lock}")
 
     if factory_on or battle_on:
 
@@ -6045,6 +6072,13 @@ def group_panel(account_id, chat_key):
         [key("🔴 خاموش‌کردن سلف در این گروه" if group_enabled else "🟢 روشن‌کردن سلف در این گروه", "grouptoggle"),
          key("🗑 حذف سلف از این گروه", "groupleave")]
     ]
+
+    if printshop_on:
+        rows += [
+            [key(f"🖨 چاپخانه: {'روشن' if config.get('printshop_enabled') else 'خاموش'}", "ph_toggle")],
+            [key(f"⏰ هر {config.get('printshop_interval_hours', 1)} ساعت", "ph_interval"), key(f"💰 حداقل نرخ: {int(config.get('printshop_min_price', 1900000)):,}", "ph_price")],
+            [key(f"📦 حداقل موجودی: {int(config.get('printshop_min_stock', 1000)):,}", "ph_stock"), key(f"🏭 سقف انبار: {int(config.get('printshop_capacity', 2000)):,}", "ph_capacity")]
+        ]
 
     if factory_on:
 
@@ -6219,6 +6253,25 @@ def apply_panel_input(account, chat_key, field, text):
                 return False, "❌ عدد باید بزرگ‌تر از صفر باشد."
 
             config["min_price" if field == "price" else "warehouse_capacity"] = value
+
+        elif field in ("ph_interval", "ph_price", "ph_stock", "ph_capacity"):
+
+            try:
+                value = float(raw.replace(",", "")) if field == "ph_interval" else clean_number(raw)
+            except (ValueError, TypeError):
+                return False, "❌ مقدار عددی معتبر بفرست."
+            if value <= 0:
+                return False, "❌ مقدار باید بزرگ‌تر از صفر باشد."
+            if field == "ph_interval":
+                if value > 168:
+                    return False, "❌ فاصله بررسی حداکثر ۱۶۸ ساعت است."
+                config["printshop_interval_hours"] = value
+            elif field == "ph_price":
+                config["printshop_min_price"] = int(value)
+            elif field == "ph_stock":
+                config["printshop_min_stock"] = int(value)
+            else:
+                config["printshop_capacity"] = int(value)
 
         elif field in ("interval", "minute", "pminute", "edelay"):
 
@@ -7202,7 +7255,11 @@ async def dispatch_callback(event, user_id, action, argument):
 
             config = get_settings(chat_id)
 
-            if op == "grouptoggle":
+            if op == "ph_toggle":
+                config["printshop_enabled"] = not config.get("printshop_enabled", False)
+                save_settings()
+
+            elif op == "grouptoggle":
                 config["group_enabled"] = not config.get("group_enabled", True)
                 save_settings()
                 if not config["group_enabled"]:
