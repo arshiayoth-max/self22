@@ -557,32 +557,24 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
             save_settings()
             return False
 
-        # First button opens the printshop choices. Five-button layout: center is row 2.
-        choices = await click_printshop_button(
-            rate_message, 0, 0,
-            lambda m: printshop_button_count(m) >= 5
-            and (
-                (m.raw_text or "") != (rate_message.raw_text or "")
-                or printshop_button_labels(m) != printshop_button_labels(rate_message)
+        # From the initial printshop response, choose the first button on
+        # the second row ("تأمین چاپخانه"), NOT the green button on row one.
+        if not rate_message.buttons or len(rate_message.buttons) < 2 or not rate_message.buttons[1]:
+            raise RuntimeError("دکمه ردیف دوم پیام چاپخانه پیدا نشد.")
+
+        supply_menu = await click_printshop_button(
+            rate_message, 1, 0,
+            lambda m: (
+                printshop_button_labels(m) != printshop_button_labels(rate_message)
+                or (m.raw_text or "") != (rate_message.raw_text or "")
             ),
-            timeout=45
+            timeout=60
         )
-        if len(choices.buttons or []) < 2 or not choices.buttons[1]:
-            raise RuntimeError("چیدمان دکمه‌های انتخاب چاپخانه مطابق انتظار نیست.")
 
-        # Select the large middle button.
-        await choices.click(1, 0)
-
-        # Open the supply panel with a fresh command. In this stage the game
-        # presents the green "تأمین مواد اولیه" button; clicking it edits the
-        # same message and reveals the warehouse free-space line.
-        command2 = await client.send_message(chat_id, "چاپخانه")
-        supply_menu = await wait_printshop_update(
-            chat_id, command2.id,
-            lambda m: bool(m.buttons), timeout=60
-        )
+        # The next edited message exposes the green material-supply button.
         supply_row, supply_col = printshop_find_button(
-            supply_menu, ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
+            supply_menu,
+            ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
         )
         supply_info = await click_printshop_button(
             supply_menu, supply_row, supply_col,
@@ -597,10 +589,10 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
         # Reply with the exact free-space quantity to the edited warehouse message.
         await client.send_message(chat_id, str(free_space), reply_to=supply_info.id)
 
-        # After the reply, press the same green/top-left supply button again on
-        # that same message. The game then edits it with the current rate/stock.
+        # Press the green supply button again on that SAME edited message.
         next_row, next_col = printshop_find_button(
-            supply_info, ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
+            supply_info,
+            ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
         )
         final_message = await click_printshop_button(
             supply_info, next_row, next_col,
