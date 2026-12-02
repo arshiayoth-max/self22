@@ -2731,123 +2731,104 @@ async def automatic_battle_loop(
     command_message_id,
     target_user_id
 ):
-
-    print("\n[BATTLE] AUTOMATIC SYSTEM STARTED")
+    """
+    Auto Battle stays active until the user explicitly sends /NX.
+    Recoverable game/API/parsing errors never terminate the loop.
+    """
+    print("\\n[BATTLE] AUTOMATIC SYSTEM STARTED")
     print("[BATTLE] TARGET:", target_user_id)
 
-    if not CUR.get().feature("battle"):
-        return
-
     first_cycle = True
-    timeouts = 0
 
     try:
-
         while True:
-
-            if not get_settings(chat_id).get("group_enabled", True):
-                return
-
-            if first_cycle:
-
-                before_id = command_message_id
-
-            else:
-
-                before_id = None
-
+            before_id = command_message_id if first_cycle else None
             first_cycle = False
 
             try:
-
                 result = await run_battle_cycle(
                     chat_id,
                     target_user_id=target_user_id,
                     before_id=before_id
                 )
 
-                timeouts = 0
+                if result == "ENERGY":
+                    # Energy recovery is part of the active operation.
+                    try:
+                        await wait_for_energy(chat_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        print("[BATTLE ENERGY WAIT ERROR]", repr(error))
+                        await send_report(
+                            chat_id,
+                            f"⚠️ بررسی انرژی با خطا روبه‌رو شد؛ عملیات متوقف نمی‌شود و دوباره تلاش می‌کنم.\\n{error}"
+                        )
+                        await asyncio.sleep(30)
+
+                    await asyncio.sleep(random.randint(5, 15))
+                    continue
+
+                if result == "NO_BUTTON":
+                    delay = get_battle_delay(chat_id)
+                    print(
+                        f"[BATTLE] No action button; next cycle in "
+                        f"{delay} seconds"
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
+                if result is False:
+                    # A low win percentage is not a stop condition.
+                    # No button is clicked by run_battle_cycle for this result;
+                    # continue normally after the configured timer.
+                    try:
+                        await send_report(
+                            chat_id,
+                            "ℹ️ درصد برد کمتر از ۵۰٪ بود؛ دکمه‌ای زده نشد. "
+                            "عملیات فعال می‌ماند و طبق تایمر ادامه پیدا می‌کند."
+                        )
+                    except Exception as report_error:
+                        print("[BATTLE REPORT ERROR]", repr(report_error))
+
+                delay = get_battle_delay(chat_id)
+                print(
+                    f"[BATTLE] Next cycle in {delay} seconds"
+                )
+                await asyncio.sleep(delay)
 
             except asyncio.TimeoutError:
+                # A missing game reply only delays this cycle; it never stops Auto Battle.
+                try:
+                    await send_report(
+                        chat_id,
+                        "⏳ بازی هنوز پاسخ نداده؛ عملیات متوقف نمی‌شود و طبق زمان‌بندی دوباره تلاش می‌کنم."
+                    )
+                except Exception as report_error:
+                    print("[BATTLE REPORT ERROR]", repr(report_error))
+                await asyncio.sleep(60)
 
-                timeouts += 1
+            except asyncio.CancelledError:
+                raise
 
-                if timeouts >= 3:
-                    raise RuntimeError("بازی ۳ بار پشت‌سرهم جواب نداد.")
-
-                await send_report(
-                    chat_id,
-                    f"⏳ بازی جواب نداد ({timeouts}/3)؛ ۱ دقیقه بعد دوباره امتحان می‌کنم."
-                )
+            except Exception as error:
+                # Any runtime/API/game parsing error is recoverable.
+                print("[BATTLE CYCLE ERROR]", repr(error))
+                try:
+                    await send_report(
+                        chat_id,
+                        f"⚠️ در این چرخه خطا رخ داد، اما عملیات متوقف نمی‌شود. "
+                        f"۶۰ ثانیه بعد دوباره تلاش می‌کنم.\\nخطا: {error}"
+                    )
+                except Exception as report_error:
+                    print("[BATTLE REPORT ERROR]", repr(report_error))
 
                 await asyncio.sleep(60)
 
-                continue
-
-            if result == "ENERGY":
-
-                # انرژی تمام شد: Auto Battle متوقف نمی‌شود؛ صبر می‌کند و بعد ادامه می‌دهد
-                await wait_for_energy(chat_id)
-
-                await asyncio.sleep(random.randint(5, 15))
-
-                continue
-
-            if result == "NO_BUTTON":
-                delay = get_battle_delay(chat_id)
-                print(
-                    f"[BATTLE] No action button; next cycle in "
-                    f"{delay // 60} minutes"
-                )
-                await asyncio.sleep(delay)
-                continue
-
-            if not result:
-
-                remove_battle_target(chat_id, target_user_id)
-
-                await send_report(
-                    chat_id,
-                    f"🛑 عملیات متوقف شد.\n"
-                    f"شخص هدف: `{target_user_id}`\n"
-                    f"درصد برد کمتر از ۵۰٪ بود.\n"
-                    f"برای شروع مجدد روی پیام شخص Reply کن و /N را اجرا کن."
-                )
-
-                print("[BATTLE] AUTOMATIC SYSTEM STOPPED")
-
-                return
-
-            delay = get_battle_delay(chat_id)
-
-            print(
-                f"[BATTLE] Next cycle in "
-                f"{delay // 60} minutes"
-            )
-
-            await asyncio.sleep(delay)
-
     except asyncio.CancelledError:
-
+        # /NX cancels this task; account shutdown/restart can also cancel it.
         print("[BATTLE] STOP REQUESTED")
         raise
-
-    except Exception as error:
-
-        print(
-            "[BATTLE ERROR]",
-            repr(error)
-        )
-
-        remove_battle_target(chat_id, target_user_id)
-
-        await send_report(
-            chat_id,
-            f"⚠️ عملیات متوقف شد.\n"
-            f"شخص هدف: `{target_user_id}`\n"
-            f"خطا: {error}\n"
-            f"برای شروع مجدد /N را اجرا کن."
-        )
 
 
 # ---------------------------------------------------------
