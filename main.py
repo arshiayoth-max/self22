@@ -594,108 +594,24 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
             timeout=60
         )
 
-        # Stage 2: after the sale, choose the first button on row two
-        # (the printshop/supply section) from the updated message.
-        if not sold_message.buttons or len(sold_message.buttons) < 2 or not sold_message.buttons[1]:
-            raise RuntimeError("دکمه اول ردیف دوم پس از فروش چاپخانه پیدا نشد.")
-
-        section_message = await click_printshop_button(
-            sold_message, 1, 0,
-            lambda m: (
-                printshop_button_labels(m) != printshop_button_labels(sold_message)
-                or (m.raw_text or "") != (sold_message.raw_text or "")
-            ),
-            timeout=60
+        # Material-supply workflow has been removed completely.
+        # The printshop cycle now ends after the broker sale action.
+        config["printshop_last_status"] = (
+            f"شرایط فروش تأیید شد؛ نرخ {rate:,}/{target_rate:,} و "
+            f"موجودی {initial_current_stock:,}/{initial_total_stock:,}. "
+            "دکمه فروش به دلال زده شد؛ بخش تأمین مواد اولیه غیرفعال است."
         )
-
-        # Stage 3: send "چاپخانه" again. In this menu the first action is
-        # specifically the left button on the SECOND row (not the green button).
-        command2 = await client.send_message(chat_id, "چاپخانه")
-        supply_menu = await wait_printshop_update(
-            chat_id, command2.id,
-            lambda m: bool(m.buttons) and len(m.buttons) >= 2 and bool(m.buttons[1]),
-            timeout=60
-        )
-
-        section_message = await click_printshop_button(
-            supply_menu, 1, 0,
-            lambda m: (
-                printshop_button_labels(m) != printshop_button_labels(supply_menu)
-                or (m.raw_text or "") != (supply_menu.raw_text or "")
-            ),
-            timeout=60
-        )
-
-        # Only AFTER entering the second-row/left section, press its green
-        # material-procurement button and wait for the warehouse capacity text.
-        supply_row, supply_col = printshop_find_button(
-            section_message,
-            ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
-        )
-        supply_info = await click_printshop_button(
-            section_message, supply_row, supply_col,
-            lambda m: printshop_free_space(m.raw_text or "") is not None,
-            timeout=60
-        )
-
-        free_space = printshop_free_space(supply_info.raw_text or "")
-        if free_space is None:
-            raise RuntimeError("عبارت «فضای خالی» در پیام تأمین مواد اولیه پیدا نشد.")
-
-        # Reply with the exact free-space quantity to the same edited message.
-        await client.send_message(chat_id, str(free_space), reply_to=supply_info.id)
-
-        # Fetch the SAME warehouse message (not the reply message), then click
-        # its first button in the top row: row=0, column=0.
-        refreshed_supply_info = await client.get_messages(chat_id, ids=supply_info.id)
-        if not refreshed_supply_info or not refreshed_supply_info.buttons:
-            raise RuntimeError("پیام اصلی تأمین پس از ریپلای دکمه‌ای برای ادامه ندارد.")
-        if not refreshed_supply_info.buttons[0]:
-            raise RuntimeError("دکمه سبز ردیف اول پیام اصلی تأمین پیدا نشد.")
-
-        final_message = await click_printshop_button(
-            refreshed_supply_info, 0, 0,
-            lambda m: (
-                printshop_rate(m.raw_text or "") is not None
-                and printshop_stock(m.raw_text or "") is not None
-            ),
-            timeout=60
-        )
-        # If the game first edits the same message without showing stock,
-        # wait for its subsequent stock/rate edit before evaluating thresholds.
-        if printshop_stock(final_message.raw_text or "") is None:
-            final_message = await wait_printshop_update(
-                chat_id, final_message.id,
-                lambda m: printshop_rate(m.raw_text or "") is not None
-                and printshop_stock(m.raw_text or "") is not None,
-                timeout=60
-            )
-        final_rate = printshop_rate(final_message.raw_text or "")
-        final_rate_context = printshop_rate_context(final_message.raw_text or "")
-        stock = printshop_stock(final_message.raw_text or "")
-        current_stock, total_stock = stock
-
-        passed = final_rate >= target_rate and current_stock >= min_stock
-        if passed:
-            config["printshop_last_status"] = (
-                f"شرایط تأیید شد؛ نرخ {final_rate:,} و موجودی {current_stock:,}/{total_stock:,}. "
-                "مرحله بعدی در توضیحات فعلی تعریف نشده است."
-            )
-        else:
-            config["printshop_last_status"] = (
-                f"شرایط کافی نبود؛ نرخ {final_rate:,}/{target_rate:,}، "
-                f"موجودی {current_stock:,}/{min_stock:,}."
-            )
         save_settings()
         await send_report(
             chat_id,
-            "🖨 نتیجه بررسی چاپخانه\n"
-            f"نرخ دلال: {final_rate:,} (هدف: {target_rate:,})\n"
-            f"وضعیت نرخ: {final_rate_context['status']} | تغییر بعدی: {final_rate_context['remaining']}\n"
-            f"سه نرخ اخیر: {' ← '.join(f'{value:,}' for value in final_rate_context['recent']) or 'نامشخص'}\n"
-            f"موجودی: {current_stock:,} از {total_stock:,} (حداقل: {min_stock:,})\n"
-            f"فضای خالی ارسال‌شده: {free_space:,}\n"
-            + ("✅ هر دو شرط برقرار است." if passed else "⏳ شرط‌ها هنوز کامل نیستند؛ بررسی بعدی طبق زمان‌بندی انجام می‌شود.")
+            "🖨 نتیجه بررسی چاپخانه\\n"
+            f"نرخ دلال: {rate:,} (هدف: {target_rate:,})\\n"
+            f"وضعیت نرخ: {rate_context['status']} | تغییر بعدی: {rate_context['remaining']}\\n"
+            f"سه نرخ اخیر: {recent_text}\\n"
+            f"موجودی: {initial_current_stock:,} از {initial_total_stock:,} "
+            f"(حداقل: {min_stock:,})\\n"
+            "✅ هر دو شرط برقرار بود و دکمه فروش به دلال اجرا شد.\\n"
+            "ℹ️ بخش تأمین مواد اولیه از چرخه چاپخانه حذف شده است."
         )
         return passed
 
@@ -2626,9 +2542,8 @@ async def wait_for_battle_reply(
         if percentage is None:
             return
 
-        if not message.buttons:
-            return
-
+        # A game reply is valid even when its action buttons are absent.
+        # The battle loop will skip the click and continue on its normal timer.
         print("[BATTLE] Game reply detected")
         print("[BATTLE] Percentage:", percentage)
 
@@ -2762,6 +2677,13 @@ async def run_battle_cycle(
 
         return "ENERGY"
 
+    # Missing or incomplete action buttons are not a battle failure.
+    # Skip this action and let automatic_battle_loop wait for the next timer.
+    buttons = game_message.buttons
+    if not buttons or not buttons[0] or len(buttons[0]) < 2:
+        print("[BATTLE] Action buttons unavailable; skipping click")
+        return "NO_BUTTON"
+
     percentage = get_battle_percentage(
         game_message.raw_text or ""
     )
@@ -2869,6 +2791,15 @@ async def automatic_battle_loop(
 
                 await asyncio.sleep(random.randint(5, 15))
 
+                continue
+
+            if result == "NO_BUTTON":
+                delay = get_battle_delay(chat_id)
+                print(
+                    f"[BATTLE] No action button; next cycle in "
+                    f"{delay // 60} minutes"
+                )
+                await asyncio.sleep(delay)
                 continue
 
             if not result:
