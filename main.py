@@ -557,13 +557,12 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
             save_settings()
             return False
 
-        # From the initial printshop response, choose the first button on
-        # the second row ("تأمین چاپخانه"), NOT the green button on row one.
-        if not rate_message.buttons or len(rate_message.buttons) < 2 or not rate_message.buttons[1]:
-            raise RuntimeError("دکمه ردیف دوم پیام چاپخانه پیدا نشد.")
+        # Stage 1: sell to the broker using the green top-row button.
+        if not rate_message.buttons or not rate_message.buttons[0]:
+            raise RuntimeError("دکمه سبز فروش به دلال در ردیف اول پیام چاپخانه پیدا نشد.")
 
-        supply_menu = await click_printshop_button(
-            rate_message, 1, 0,
+        sold_message = await click_printshop_button(
+            rate_message, 0, 0,
             lambda m: (
                 printshop_button_labels(m) != printshop_button_labels(rate_message)
                 or (m.raw_text or "") != (rate_message.raw_text or "")
@@ -571,7 +570,29 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
             timeout=60
         )
 
-        # The next edited message exposes the green material-supply button.
+        # Stage 2: after the sale, choose the first button on row two
+        # (the printshop/supply section) from the updated message.
+        if not sold_message.buttons or len(sold_message.buttons) < 2 or not sold_message.buttons[1]:
+            raise RuntimeError("دکمه اول ردیف دوم پس از فروش چاپخانه پیدا نشد.")
+
+        section_message = await click_printshop_button(
+            sold_message, 1, 0,
+            lambda m: (
+                printshop_button_labels(m) != printshop_button_labels(sold_message)
+                or (m.raw_text or "") != (sold_message.raw_text or "")
+            ),
+            timeout=60
+        )
+
+        # Stage 3: explicitly send the command again to open the material
+        # procurement panel, rather than assuming the previous edit is that panel.
+        command2 = await client.send_message(chat_id, "چاپخانه")
+        supply_menu = await wait_printshop_update(
+            chat_id, command2.id,
+            lambda m: bool(m.buttons), timeout=60
+        )
+
+        # Stage 4: click the green material-procurement button.
         supply_row, supply_col = printshop_find_button(
             supply_menu,
             ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
@@ -596,10 +617,24 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
         )
         final_message = await click_printshop_button(
             supply_info, next_row, next_col,
-            lambda m: printshop_rate(m.raw_text or "") is not None
-            and printshop_stock(m.raw_text or "") is not None,
+            lambda m: (
+                printshop_rate(m.raw_text or "") is not None
+                and printshop_stock(m.raw_text or "") is not None
+            ) or (
+                m.id == supply_info.id
+                and (m.raw_text or "") != (supply_info.raw_text or "")
+            ),
             timeout=60
         )
+        # If the game first edits the same message without showing stock,
+        # wait for its subsequent stock/rate edit before evaluating thresholds.
+        if printshop_stock(final_message.raw_text or "") is None:
+            final_message = await wait_printshop_update(
+                chat_id, final_message.id,
+                lambda m: printshop_rate(m.raw_text or "") is not None
+                and printshop_stock(m.raw_text or "") is not None,
+                timeout=60
+            )
         final_rate = printshop_rate(final_message.raw_text or "")
         final_rate_context = printshop_rate_context(final_message.raw_text or "")
         stock = printshop_stock(final_message.raw_text or "")
