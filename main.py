@@ -464,8 +464,8 @@ def printshop_find_button(message, keywords=()):
     raise RuntimeError("دکمه سبز تأمین مواد اولیه در پیام چاپخانه پیدا نشد.")
 
 
-async def wait_printshop_update(chat_id, after_id, predicate, timeout=45):
-    """Wait for a new/edit event matching a printshop stage, including fast updates."""
+async def wait_printshop_update(chat_id, after_id, predicate, timeout=45, check_recent=True):
+    """Wait for a new/edit event; optionally ignore stale messages already in history."""
     loop = asyncio.get_running_loop()
     future = loop.create_future()
 
@@ -489,11 +489,12 @@ async def wait_printshop_update(chat_id, after_id, predicate, timeout=45):
     client.add_event_handler(check, edit_builder)
     try:
         # Catch a reply/edit that arrived between the action and handler setup.
-        recent = await client.get_messages(chat_id, limit=15)
-        for item in recent:
-            if valid(item):
-                future.set_result(item)
-                break
+        if check_recent:
+            recent = await client.get_messages(chat_id, limit=15)
+            for item in recent:
+                if valid(item):
+                    future.set_result(item)
+                    break
         return await asyncio.wait_for(future, timeout=timeout)
     finally:
         client.remove_event_handler(check, new_builder)
@@ -504,7 +505,10 @@ async def click_printshop_button(message, row, column, predicate, timeout=45):
     if not message.buttons or row >= len(message.buttons) or column >= len(message.buttons[row]):
         raise RuntimeError(f"دکمه موردنظر در پیام چاپخانه پیدا نشد (ردیف {row + 1}).")
     update_task = asyncio.create_task(
-        wait_printshop_update(message.chat_id, message.id, predicate, timeout=timeout)
+        wait_printshop_update(
+            message.chat_id, message.id, predicate,
+            timeout=timeout, check_recent=False
+        )
     )
     await asyncio.sleep(0)
     try:
@@ -540,9 +544,13 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
         command = await client.send_message(chat_id, "چاپخانه")
         rate_message = await wait_printshop_update(
             chat_id, command.id,
-            lambda m: printshop_rate(m.raw_text or "") is not None, timeout=60
+            lambda m: (
+                printshop_rate(m.raw_text or "") is not None
+                and printshop_stock(m.raw_text or "") is not None
+            ), timeout=60
         )
         rate = printshop_rate(rate_message.raw_text or "")
+        initial_stock = printshop_stock(rate_message.raw_text or "")
         rate_context = printshop_rate_context(rate_message.raw_text or "")
         recent_text = " ← ".join(f"{value:,}" for value in rate_context["recent"]) or "نامشخص"
         await send_report(
@@ -550,11 +558,27 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
             f"🖨 نرخ دلال: {rate:,} | هدف: {target_rate:,}\n"
             f"وضعیت نرخ: {rate_context['status']}\n"
             f"زمان تا تغییر نرخ: {rate_context['remaining']}\n"
-            f"سه نرخ اخیر: {recent_text}"
+            f"سه نرخ اخیر: {recent_text}\n"
+            f"موجودی اولیه: {initial_stock[0]:,} از {initial_stock[1]:,} "
+            f"(حداقل لازم: {min_stock:,})"
         )
-        if rate < target_rate:
-            config["printshop_last_status"] = f"نرخ کافی نبود: {rate:,} < {target_rate:,} | {rate_context['status']}"
+        initial_current_stock, initial_total_stock = initial_stock
+        if rate < target_rate or initial_current_stock < min_stock:
+            reasons = []
+            if rate < target_rate:
+                reasons.append(f"نرخ {rate:,} کمتر از هدف {target_rate:,}")
+            if initial_current_stock < min_stock:
+                reasons.append(
+                    f"موجودی {initial_current_stock:,} کمتر از حداقل {min_stock:,}"
+                )
+            config["printshop_last_status"] = "شرط فروش برقرار نیست: " + "؛ ".join(reasons)
             save_settings()
+            await send_report(
+                chat_id,
+                "⏳ چاپخانه ادامه پیدا نکرد؛ هر دو شرط باید برقرار باشند.\n"
+                f"نرخ: {rate:,} / {target_rate:,}\n"
+                f"موجودی: {initial_current_stock:,} / {min_stock:,}"
+            )
             return False
 
         # Stage 1: sell to the broker using the green top-row button.
@@ -621,23 +645,19 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
         # Reply with the exact free-space quantity to the same edited message.
         await client.send_message(chat_id, str(free_space), reply_to=supply_info.id)
 
-        # Refresh the very same message after the reply, then press its green
-        # supply button again. This avoids using a stale keyboard snapshot.
+        # Fetch the SAME warehouse message (not the reply message), then click
+        # its first button in the top row: row=0, column=0.
         refreshed_supply_info = await client.get_messages(chat_id, ids=supply_info.id)
         if not refreshed_supply_info or not refreshed_supply_info.buttons:
-            raise RuntimeError("پیام تأمین پس از ریپلای دکمه‌ای برای ادامه ندارد.")
-        next_row, next_col = printshop_find_button(
-            refreshed_supply_info,
-            ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
-        )
+            raise RuntimeError("پیام اصلی تأمین پس از ریپلای دکمه‌ای برای ادامه ندارد.")
+        if not refreshed_supply_info.buttons[0]:
+            raise RuntimeError("دکمه سبز ردیف اول پیام اصلی تأمین پیدا نشد.")
+
         final_message = await click_printshop_button(
-            refreshed_supply_info, next_row, next_col,
+            refreshed_supply_info, 0, 0,
             lambda m: (
                 printshop_rate(m.raw_text or "") is not None
                 and printshop_stock(m.raw_text or "") is not None
-            ) or (
-                m.id == supply_info.id
-                and (m.raw_text or "") != (supply_info.raw_text or "")
             ),
             timeout=60
         )
@@ -6387,8 +6407,6 @@ def group_panel(account_id, chat_key):
 
         lines.append(f"🕹 ریپلای خودکار: {lock}")
 
-    text = "\n".join(lines)
-
     def key(label, op, extra=""):
 
         data = f"spo:{op}:{account_id}:{chat_key}"
@@ -6415,14 +6433,17 @@ def group_panel(account_id, chat_key):
         last_text = datetime.fromtimestamp(last_check).strftime("%Y-%m-%d %H:%M:%S") if last_check else "—"
         next_text = datetime.fromtimestamp(next_check).strftime("%Y-%m-%d %H:%M:%S") if next_check else "—"
         lines += [
-            f"⚙️ وضعیت اجرا: {'🟢 در حال اجرا' if ph_running and ph_active else '🔴 متوقف'}",
-            f"⏱ فاصله بررسی: {int(config.get('printshop_interval_min', 60))} دقیقه",
-            f"💰 نرخ هدف: {int(config.get('printshop_target_rate', 0)):,}",
-            f"📦 حداقل موجودی: {int(config.get('printshop_min_stock', 1)):,}",
-            f"🏚 سقف انبار مواد: {int(config.get('printshop_capacity', 0)):,}",
-            f"🕘 آخرین بررسی: {last_text}",
-            f"⏭ بررسی بعدی: {next_text}",
-            f"📋 گزارش: {config.get('printshop_last_status', 'هنوز بررسی نشده')}"
+            "",
+            "━━━━━━━━━━━━━━━━━━",
+            "🖨 تنظیمات بخش چاپخانه",
+            f"⚙️ وضعیت: {'🟢 روشن و در حال اجرا' if ph_running and ph_active else ('🟡 روشن؛ منتظر نوبت' if ph_running else '🔴 خاموش')}",
+            f"⏱ فاصله بررسی خودکار: {int(config.get('printshop_interval_min', 60))} دقیقه",
+            f"💰 شرط فروش — حداقل نرخ دلال: {int(config.get('printshop_target_rate', 0)):,}",
+            f"📦 شرط فروش — حداقل موجودی: {int(config.get('printshop_min_stock', 1)):,} بسته",
+            f"🏚 ظرفیت انبار مواد: {int(config.get('printshop_capacity', 0)):,} بسته",
+            f"🕘 آخرین بررسی چاپخانه: {last_text}",
+            f"⏭ زمان بررسی بعدی: {next_text}",
+            f"📋 آخرین گزارش چاپخانه: {config.get('printshop_last_status', 'هنوز بررسی نشده')}"
         ]
         rows += [
             [key("🔴 خاموش‌کردن چاپخانه" if ph_running else "🟢 روشن‌کردن چاپخانه", "ph_toggle")],
@@ -6481,6 +6502,8 @@ def group_panel(account_id, chat_key):
 
         for target in targets[:6]:
             rows.append([key(f"⏹ توقف: {target_name(target)}", "bx", extra=str(target))])
+
+    text = "\n".join(lines)
 
     rows.append([
         key("🔄 به‌روزرسانی", "refresh"),
