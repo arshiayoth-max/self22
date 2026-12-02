@@ -452,6 +452,18 @@ def printshop_button_labels(message):
     )
 
 
+def printshop_find_button(message, keywords=()):
+    """Find the material-supply button by its visible caption; fallback to top-left."""
+    for row_index, row in enumerate(message.buttons or []):
+        for column_index, button in enumerate(row):
+            label = normalize_fa(str(getattr(button, "text", "") or ""))
+            if keywords and any(normalize_fa(word) in label for word in keywords):
+                return row_index, column_index
+    if message.buttons and message.buttons[0]:
+        return 0, 0
+    raise RuntimeError("دکمه سبز تأمین مواد اولیه در پیام چاپخانه پیدا نشد.")
+
+
 async def wait_printshop_update(chat_id, after_id, predicate, timeout=45):
     """Wait for a new/edit event matching a printshop stage, including fast updates."""
     loop = asyncio.get_running_loop()
@@ -561,27 +573,39 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
         # Select the large middle button.
         await choices.click(1, 0)
 
-        # The next step explicitly starts with another «چاپخانه» command.
+        # Open the supply panel with a fresh command. In this stage the game
+        # presents the green "تأمین مواد اولیه" button; clicking it edits the
+        # same message and reveals the warehouse free-space line.
         command2 = await client.send_message(chat_id, "چاپخانه")
-        warehouse_menu = await wait_printshop_update(
+        supply_menu = await wait_printshop_update(
             chat_id, command2.id,
             lambda m: bool(m.buttons), timeout=60
         )
-        supply = await click_printshop_button(
-            warehouse_menu, 1, 0,
-            lambda m: printshop_free_space(m.raw_text or "") is not None
-            and (m.raw_text or "") != (warehouse_menu.raw_text or ""),
+        supply_row, supply_col = printshop_find_button(
+            supply_menu, ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
+        )
+        supply_info = await click_printshop_button(
+            supply_menu, supply_row, supply_col,
+            lambda m: printshop_free_space(m.raw_text or "") is not None,
             timeout=60
         )
 
-        free_space = printshop_free_space(supply.raw_text or "")
+        free_space = printshop_free_space(supply_info.raw_text or "")
         if free_space is None:
-            raise RuntimeError("فضای خالی انبار مواد از پیام چاپخانه استخراج نشد.")
+            raise RuntimeError("عبارت «فضای خالی» در پیام تأمین مواد اولیه پیدا نشد.")
 
-        await client.send_message(chat_id, str(free_space), reply_to=supply.id)
-        final_message = await wait_printshop_update(
-            chat_id, supply.id,
-            lambda m: printshop_rate(m.raw_text or "") is not None and printshop_stock(m.raw_text or "") is not None,
+        # Reply with the exact free-space quantity to the edited warehouse message.
+        await client.send_message(chat_id, str(free_space), reply_to=supply_info.id)
+
+        # After the reply, press the same green/top-left supply button again on
+        # that same message. The game then edits it with the current rate/stock.
+        next_row, next_col = printshop_find_button(
+            supply_info, ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
+        )
+        final_message = await click_printshop_button(
+            supply_info, next_row, next_col,
+            lambda m: printshop_rate(m.raw_text or "") is not None
+            and printshop_stock(m.raw_text or "") is not None,
             timeout=60
         )
         final_rate = printshop_rate(final_message.raw_text or "")
@@ -6341,32 +6365,29 @@ def group_panel(account_id, chat_key):
     ]
 
     if printshop_on:
-        owner_user_id = int(account.meta.get("bot_user", OWNER_ID))
-        if role_of(owner_user_id) == "owner":
-            ph_running = bool(config.get("printshop_enabled", False))
-            ph_task = account.printshop_tasks.get(chat_id)
-            ph_active = ph_task is not None and not ph_task.done()
-            last_check = int(config.get("printshop_last_check", 0) or 0)
-            next_check = int(config.get("printshop_next_check", 0) or 0)
-            last_text = datetime.fromtimestamp(last_check).strftime("%Y-%m-%d %H:%M:%S") if last_check else "—"
-            next_text = datetime.fromtimestamp(next_check).strftime("%Y-%m-%d %H:%M:%S") if next_check else "—"
-            lines += [
-                f"⚙️ وضعیت اجرا: {'🟢 در حال اجرا' if ph_running and ph_active else '🔴 متوقف'}",
-                f"⏱ فاصله بررسی: {int(config.get('printshop_interval_min', 60))} دقیقه",
-                f"💰 نرخ هدف: {int(config.get('printshop_target_rate', 0)):,}",
-                f"📦 حداقل موجودی: {int(config.get('printshop_min_stock', 1)):,}",
-                f"🏚 سقف انبار مواد: {int(config.get('printshop_capacity', 0)):,}",
-                f"🕘 آخرین بررسی: {last_text}",
-                f"⏭ بررسی بعدی: {next_text}",
-                f"📋 گزارش: {config.get('printshop_last_status', 'هنوز بررسی نشده')}"
-            ]
-            rows += [
-                [key("🔴 خاموش‌کردن چاپخانه" if ph_running else "🟢 روشن‌کردن چاپخانه", "ph_toggle")],
-                [key("⏱ فاصله بررسی", "ph_interval"), key("💰 نرخ هدف", "ph_target")],
-                [key("📦 حداقل موجودی", "ph_stock"), key("🏚 سقف انبار", "ph_capacity")],
-                [key("🧪 تست چاپخانه — اجرای فوری", "ph_test")]
-            ]
-
+        ph_running = bool(config.get("printshop_enabled", False))
+        ph_task = account.printshop_tasks.get(chat_id)
+        ph_active = ph_task is not None and not ph_task.done()
+        last_check = int(config.get("printshop_last_check", 0) or 0)
+        next_check = int(config.get("printshop_next_check", 0) or 0)
+        last_text = datetime.fromtimestamp(last_check).strftime("%Y-%m-%d %H:%M:%S") if last_check else "—"
+        next_text = datetime.fromtimestamp(next_check).strftime("%Y-%m-%d %H:%M:%S") if next_check else "—"
+        lines += [
+            f"⚙️ وضعیت اجرا: {'🟢 در حال اجرا' if ph_running and ph_active else '🔴 متوقف'}",
+            f"⏱ فاصله بررسی: {int(config.get('printshop_interval_min', 60))} دقیقه",
+            f"💰 نرخ هدف: {int(config.get('printshop_target_rate', 0)):,}",
+            f"📦 حداقل موجودی: {int(config.get('printshop_min_stock', 1)):,}",
+            f"🏚 سقف انبار مواد: {int(config.get('printshop_capacity', 0)):,}",
+            f"🕘 آخرین بررسی: {last_text}",
+            f"⏭ بررسی بعدی: {next_text}",
+            f"📋 گزارش: {config.get('printshop_last_status', 'هنوز بررسی نشده')}"
+        ]
+        rows += [
+            [key("🔴 خاموش‌کردن چاپخانه" if ph_running else "🟢 روشن‌کردن چاپخانه", "ph_toggle")],
+            [key("⏱ فاصله بررسی", "ph_interval"), key("💰 نرخ هدف", "ph_target")],
+            [key("📦 حداقل موجودی", "ph_stock"), key("🏚 سقف انبار", "ph_capacity")],
+            [key("🧪 تست چاپخانه — اجرای فوری", "ph_test")]
+        ]
     if factory_on:
 
         rows += [
@@ -7550,8 +7571,6 @@ async def dispatch_callback(event, user_id, action, argument):
             config = get_settings(chat_id)
 
             if op == "ph_toggle":
-                if role != "owner":
-                    return "⛔ تنظیمات چاپخانه فقط برای مالک در دسترس است."
                 config["printshop_enabled"] = not bool(config.get("printshop_enabled", False))
                 save_settings()
                 task = account.printshop_tasks.get(chat_id)
@@ -7565,8 +7584,6 @@ async def dispatch_callback(event, user_id, action, argument):
                 return None
 
             if op == "ph_test":
-                if role != "owner":
-                    return "⛔ تست چاپخانه فقط برای مالک در دسترس است."
                 await event.respond("🧪 تست فوری چاپخانه شروع شد؛ نتیجه در Saved Messages گزارش می‌شود.")
                 asyncio.create_task(run_printshop_cycle(chat_id, test=True))
                 text, rows = group_panel(account_id, chat_key)
@@ -9214,11 +9231,6 @@ async def bot_message_handler(event):
             return
 
         needed = PANEL_OP_FEATURES.get(flow["field"])
-
-        if flow["field"].startswith("ph_") and role_of(user_id) != "owner":
-            await clear_flow(user_id)
-            await event.respond("⛔ تنظیمات چاپخانه فقط برای مالک در دسترس است.")
-            return
 
         if needed and not any(account.feature(item) for item in needed):
 
