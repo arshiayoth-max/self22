@@ -584,21 +584,32 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
             timeout=60
         )
 
-        # Stage 3: explicitly send the command again to open the material
-        # procurement panel, rather than assuming the previous edit is that panel.
+        # Stage 3: send "چاپخانه" again. In this menu the first action is
+        # specifically the left button on the SECOND row (not the green button).
         command2 = await client.send_message(chat_id, "چاپخانه")
         supply_menu = await wait_printshop_update(
             chat_id, command2.id,
-            lambda m: bool(m.buttons), timeout=60
+            lambda m: bool(m.buttons) and len(m.buttons) >= 2 and bool(m.buttons[1]),
+            timeout=60
         )
 
-        # Stage 4: click the green material-procurement button.
+        section_message = await click_printshop_button(
+            supply_menu, 1, 0,
+            lambda m: (
+                printshop_button_labels(m) != printshop_button_labels(supply_menu)
+                or (m.raw_text or "") != (supply_menu.raw_text or "")
+            ),
+            timeout=60
+        )
+
+        # Only AFTER entering the second-row/left section, press its green
+        # material-procurement button and wait for the warehouse capacity text.
         supply_row, supply_col = printshop_find_button(
-            supply_menu,
+            section_message,
             ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
         )
         supply_info = await click_printshop_button(
-            supply_menu, supply_row, supply_col,
+            section_message, supply_row, supply_col,
             lambda m: printshop_free_space(m.raw_text or "") is not None,
             timeout=60
         )
@@ -607,16 +618,20 @@ async def _run_printshop_cycle_unlocked(chat_id, test=False):
         if free_space is None:
             raise RuntimeError("عبارت «فضای خالی» در پیام تأمین مواد اولیه پیدا نشد.")
 
-        # Reply with the exact free-space quantity to the edited warehouse message.
+        # Reply with the exact free-space quantity to the same edited message.
         await client.send_message(chat_id, str(free_space), reply_to=supply_info.id)
 
-        # Press the green supply button again on that SAME edited message.
+        # Refresh the very same message after the reply, then press its green
+        # supply button again. This avoids using a stale keyboard snapshot.
+        refreshed_supply_info = await client.get_messages(chat_id, ids=supply_info.id)
+        if not refreshed_supply_info or not refreshed_supply_info.buttons:
+            raise RuntimeError("پیام تأمین پس از ریپلای دکمه‌ای برای ادامه ندارد.")
         next_row, next_col = printshop_find_button(
-            supply_info,
+            refreshed_supply_info,
             ("تامین مواد اولیه", "تأمین مواد اولیه", "تامین چاپخانه", "تأمین چاپخانه")
         )
         final_message = await click_printshop_button(
-            supply_info, next_row, next_col,
+            refreshed_supply_info, next_row, next_col,
             lambda m: (
                 printshop_rate(m.raw_text or "") is not None
                 and printshop_stock(m.raw_text or "") is not None
