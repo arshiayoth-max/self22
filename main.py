@@ -153,6 +153,7 @@ class Account:
         self.energy_tasks = {}
         self.word_tasks = {}
         self.printshop_tasks = {}
+        self.game_data_lock = asyncio.Lock()
         self.battle_settings_loaded = False
 
     @property
@@ -3561,6 +3562,368 @@ async def energy_watch_handler(event):
 
 
 # =========================================================
+# GAME DATA EXTRACTOR (silent group listener -> private report)
+# =========================================================
+
+GAME_DATA_FILE = "mafia_game_observations.json"
+GAME_DATA_HISTORY_LIMIT = 2000
+BANK_REPLY_TIMEOUT = 45
+
+
+def game_data_state_path():
+    return acc_file(GAME_DATA_FILE)
+
+
+def load_game_data_state():
+    path = game_data_state_path()
+    if not path.exists():
+        return {"version": 1, "observations": [], "game_bots": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("invalid game data state")
+        data.setdefault("version", 1)
+        data.setdefault("observations", [])
+        data.setdefault("game_bots", {})
+        if not isinstance(data["observations"], list):
+            data["observations"] = []
+        if not isinstance(data["game_bots"], dict):
+            data["game_bots"] = {}
+        return data
+    except Exception as error:
+        print("[GAME DATA LOAD ERROR]", repr(error))
+        return {"version": 1, "observations": [], "game_bots": {}}
+
+
+def save_game_data_state(data):
+    path = game_data_state_path()
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _game_data_numbers(text):
+    values = []
+    for match in re.findall(r"[0-9۰-۹٠-٩][0-9۰-۹٠-٩,٬،٫.]*", normalize_digits(text or "")):
+        digits = re.sub(r"\D", "", normalize_digits(match))
+        if digits:
+            try:
+                values.append(int(digits))
+            except ValueError:
+                pass
+    return values
+
+
+def extract_game_data_fields(text, chat_id=None):
+    """Extract only values explicitly present in a Mafia Empire bot message."""
+    raw = (text or "").strip()
+    normalized = normalize_fa(raw)
+    normalized_digits = normalize_digits(normalized)
+    fields = {}
+
+    # General labeled values. Preserve source line and all numbers; do not infer missing values.
+    label_groups = {
+        "finance": (r"موجودی\s*بانک|پول\s*نقد|موجودی\s*نقدی|موجودی\s*حساب|موجودی|ارزش\s*دارایی|دارایی(?:\s*کل)?|سرمایه(?:\s*کل)?|ثروت|پول|بانک",),
+        "level_power_rank": (r"سطح|لول|قدرت|رتبه|رتبه\s*بندی|تجربه|انرژی|اعتبار",),
+        "wins_losses": (r"تعداد\s*برد|برد(?:های)?|پیروزی(?:ها)?|تعداد\s*باخت|باخت(?:های)?|شکست(?:ها)?",),
+        "members": (r"تعداد\s*اعضا|اعضا|اعضای\s*گروه|عضو",),
+        "factory": (r"مدیر|نیرو|دستگاه|سرکارگر|انبار",),
+        "market": (r"قیمت\s*الان|قیمت",),
+        "printshop": (r"نرخ\s*دلال|وضعیت|تغییر\s*نرخ|سه\s*نرخ\s*اخیر",),
+    }
+    for line in normalized_digits.splitlines():
+        line = line.strip().strip("•●▪▫- ")
+        if not line:
+            continue
+        for category, patterns in label_groups.items():
+            if any(re.search(pattern, line, re.IGNORECASE) for pattern in patterns):
+                # Avoid classifying estimates as actual win/loss statistics.
+                if category == "wins_losses" and "برآورد" in line:
+                    continue
+                # Avoid classifying warehouse stock/capacity or product prices as personal wealth.
+                if category == "finance" and re.search(r"انبار|ظرفیت|قیمت|نرخ", line):
+                    continue
+                nums = _game_data_numbers(line)
+                fields.setdefault(category, []).append({
+                    "line": line[:500],
+                    "numbers": nums,
+                })
+                break
+
+    # Existing, domain-specific parsers from the automation.
+    warehouse = get_warehouse(normalized_digits)
+    if warehouse:
+        fields["warehouse"] = {"current": warehouse[0], "capacity": warehouse[1]}
+
+    market_price = get_price(normalized_digits)
+    if market_price is not None:
+        fields["market_price"] = market_price
+
+    battle_estimate = get_battle_percentage(normalized_digits)
+    if battle_estimate is not None:
+        # Explicitly an estimate, never counted as a real win/loss.
+        fields["estimated_battle_win_percent"] = battle_estimate
+
+    rate = printshop_rate(normalized_digits)
+    if rate is not None:
+        fields["printshop_rate"] = rate
+    stock = printshop_stock(normalized_digits)
+    if stock:
+        fields["printshop_stock"] = {"current": stock[0], "capacity": stock[1]}
+    if rate is not None or "وضعیت" in normalized:
+        fields["printshop_context"] = printshop_rate_context(normalized_digits)
+
+    # Factory labels may contain non-numeric names too; retain those exact lines.
+    if is_factory_message(normalized_digits):
+        factory_lines = {}
+        for key in ("مدیر", "انبار", "نیرو", "دستگاه", "سرکارگر"):
+            match = re.search(rf"{key}\s*[:：]\s*([^\n]+)", normalized_digits)
+            if match:
+                factory_lines[key] = match.group(1).strip()[:300]
+        if factory_lines:
+            fields["factory_details"] = factory_lines
+
+    return fields
+
+
+def _game_data_has_finance(fields):
+    return bool(fields.get("finance"))
+
+
+async def _game_data_sender_is_bot(message):
+    try:
+        sender = await message.get_sender()
+        return bool(getattr(sender, "bot", False)), sender
+    except Exception:
+        return False, None
+
+
+async def _game_data_group_title(event):
+    try:
+        chat = await event.get_chat()
+        return getattr(chat, "title", None) or str(event.chat_id)
+    except Exception:
+        return str(event.chat_id)
+
+
+def _game_data_render_notice(source_kind, group_title, fields, raw_text):
+    heading = "💰 اطلاعات بانکی بازی" if source_kind == "bank" else "📥 اطلاعات استخراج‌شده از پیام بازی"
+    lines = [heading, f"گروه: {group_title}", "━━━━━━━━━━━━━━━━━━"]
+
+    if fields.get("finance"):
+        lines.append("💳 اطلاعات مالی:")
+        for item in fields["finance"]:
+            numbers = "، ".join(f"{n:,}" for n in item.get("numbers", [])) or "عدد قابل تشخیص نیست"
+            lines.append(f"• {item['line']}  →  {numbers}")
+
+    if fields.get("level_power_rank"):
+        lines.append("📊 سطح / قدرت / رتبه:")
+        for item in fields["level_power_rank"]:
+            lines.append(f"• {item['line']}")
+
+    if fields.get("wins_losses"):
+        lines.append("🏆 آمار برد و باختِ درج‌شده در پیام:")
+        for item in fields["wins_losses"]:
+            lines.append(f"• {item['line']}")
+
+    if fields.get("members"):
+        lines.append("👥 اطلاعات اعضا:")
+        for item in fields["members"]:
+            lines.append(f"• {item['line']}")
+
+    if fields.get("factory_details"):
+        lines.append("🏭 کارخانه:")
+        for key, value in fields["factory_details"].items():
+            lines.append(f"• {key}: {value}")
+
+    if "warehouse" in fields:
+        item = fields["warehouse"]
+        lines.append(f"📦 انبار: {item['current']:,} از {item['capacity']:,}")
+
+    if "market_price" in fields:
+        lines.append(f"🛒 قیمت بازار: {fields['market_price']:,}")
+
+    if "printshop_rate" in fields:
+        lines.append(f"🖨 نرخ دلال: {fields['printshop_rate']:,}")
+    if "printshop_context" in fields:
+        context = fields["printshop_context"]
+        if context.get("status") and context.get("status") != "نامشخص":
+            lines.append(f"• وضعیت چاپخانه: {context['status']}")
+        if context.get("remaining") and context.get("remaining") != "نامشخص":
+            lines.append(f"• زمان تغییر نرخ: {context['remaining']}")
+        if context.get("recent"):
+            lines.append("• سه نرخ اخیر: " + "، ".join(f"{n:,}" for n in context["recent"]))
+    if "printshop_stock" in fields:
+        item = fields["printshop_stock"]
+        lines.append(f"📦 موجودی چاپخانه: {item['current']:,} از {item['capacity']:,}")
+
+    if "estimated_battle_win_percent" in fields:
+        lines.append(f"⚔️ برآورد برد بازی: {fields['estimated_battle_win_percent']}٪ (تخمین است، نتیجه واقعی نیست)")
+
+    if not fields:
+        lines.append("⚠️ پیام دریافت و ذخیره شد، اما فعلاً فیلد ساختاری قابل تشخیصی در آن پیدا نشد.")
+
+    lines.append("\n🧾 متن اصلی پیام برای بررسی دقیق:")
+    lines.append((raw_text or "[بدون متن]")[:2500])
+    lines.append("\n🔒 این گزارش فقط در پیوی ربات مدیریتی ارسال شده است؛ در گروه هیچ پیامی از طرف سیستم ارسال نشد.")
+    return "\n".join(lines)[:3900]
+
+
+async def _save_game_observation(account, *, chat_id, group_title, source_kind, message, sender, fields):
+    async with account.game_data_lock:
+        data = load_game_data_state()
+        group_key = str(chat_id)
+        if sender is not None and getattr(sender, "id", None):
+            data["game_bots"][group_key] = {
+                "id": int(sender.id),
+                "username": getattr(sender, "username", None),
+                "name": " ".join(x for x in [getattr(sender, "first_name", None), getattr(sender, "last_name", None)] if x),
+            }
+        record = {
+            "timestamp": int(time.time()),
+            "chat_id": int(chat_id),
+            "chat_title": group_title,
+            "player_user_id": int(account.meta.get("bot_user", 0) or 0),
+            "source": source_kind,
+            "game_bot_id": int(getattr(sender, "id", 0) or 0),
+            "message_id": int(message.id),
+            "reply_to_message_id": int(getattr(message, "reply_to_msg_id", 0) or 0),
+            "fields": fields,
+            "raw_text": (message.raw_text or "")[:5000],
+        }
+        data["observations"].append(record)
+        data["observations"] = data["observations"][-GAME_DATA_HISTORY_LIMIT:]
+        save_game_data_state(data)
+    return record
+
+
+async def _notify_game_data(account, report):
+    # bot_user is the owner of this self-account in the management bot.
+    recipient = int(account.meta.get("bot_user", OWNER_ID) or OWNER_ID)
+    await notify(recipient, report)
+
+
+async def wait_for_bank_game_reply(account, chat_id, command_message, timeout=BANK_REPLY_TIMEOUT):
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def looks_like_bank_reply(message):
+        text = message.raw_text or ""
+        fields = extract_game_data_fields(text, chat_id)
+        return bool(fields.get("finance"))
+
+    async def check(event):
+        if future.done():
+            return
+        message = event.message
+        if message is None or message.chat_id != chat_id or message.id <= command_message.id:
+            return
+        is_bot, sender = await _game_data_sender_is_bot(message)
+        if not is_bot:
+            return
+        # Prefer an exact Telegram reply to the user's "بانک" command. Some game
+        # bots send a standalone result, so accept a clearly financial bot message
+        # after the command as a fallback.
+        exact_reply = int(getattr(message, "reply_to_msg_id", 0) or 0) == int(command_message.id)
+        if not exact_reply and not looks_like_bank_reply(message):
+            return
+        if not future.done():
+            future.set_result((message, sender))
+
+    new_builder = events.NewMessage(chats=chat_id)
+    edit_builder = events.MessageEdited(chats=chat_id)
+    account.client.add_event_handler(check, new_builder)
+    account.client.add_event_handler(check, edit_builder)
+    try:
+        return await asyncio.wait_for(future, timeout=timeout)
+    finally:
+        account.client.remove_event_handler(check, new_builder)
+        account.client.remove_event_handler(check, edit_builder)
+
+
+async def game_data_watch_handler(event):
+    """Observe the user's own group messages; never write into the group."""
+    if not event.is_group:
+        return
+
+    account = CUR.get()
+    if not account.is_active():
+        return
+
+    chat_id = int(event.chat_id)
+    raw_text = (event.raw_text or "").strip()
+    normalized_text = normalize_fa(raw_text).strip(" .،!؟:؛")
+
+    # Bank is a manual command: the user sends exactly «بانک» in a group
+    # where this self-account is enabled. The response is captured privately.
+    if normalized_text == "بانک":
+        if str(chat_id) not in account.settings:
+            return
+        config = get_settings(chat_id)
+        if not config.get("group_enabled", True):
+            return
+        try:
+            result = await wait_for_bank_game_reply(account, chat_id, event.message)
+            if not result:
+                return
+            game_message, sender = result
+            fields = extract_game_data_fields(game_message.raw_text or "", chat_id)
+            group_title = await _game_data_group_title(event)
+            record = await _save_game_observation(
+                account, chat_id=chat_id, group_title=group_title,
+                source_kind="bank", message=game_message, sender=sender, fields=fields,
+            )
+            await update_challenges_from_observation(account, record)
+            await _notify_game_data(
+                account,
+                _game_data_render_notice("bank", group_title, fields, game_message.raw_text or ""),
+            )
+        except asyncio.TimeoutError:
+            # No group response, no group error message; only a private notice.
+            await _notify_game_data(
+                account,
+                f"⏳ برای دستور «بانک» در گروه {await _game_data_group_title(event)} تا {BANK_REPLY_TIMEOUT} ثانیه پاسخی از بات بازی دریافت نشد.\nهیچ پیامی در گروه ارسال نشد.",
+            )
+        except Exception as error:
+            print("[GAME DATA BANK ERROR]", repr(error))
+            await _notify_game_data(account, "⚠️ هنگام دریافت اطلاعات بانک خطای داخلی رخ داد؛ در گروه هیچ پیامی ارسال نشد.")
+        return
+
+    # For all other data: the user replies to a Mafia Empire bot message.
+    if not getattr(event.message, "reply_to_msg_id", None):
+        return
+    try:
+        replied = await event.get_reply_message()
+        if replied is None:
+            return
+        is_bot, sender = await _game_data_sender_is_bot(replied)
+        if not is_bot:
+            return
+
+        # If this group already has a recognized game-bot ID, do not mix in
+        # messages from other bots. The first qualifying bot reply establishes it.
+        state = load_game_data_state()
+        known = state.get("game_bots", {}).get(str(chat_id), {})
+        sender_id = int(getattr(sender, "id", 0) or 0)
+        if known.get("id") and int(known["id"]) != sender_id:
+            return
+
+        fields = extract_game_data_fields(replied.raw_text or "", chat_id)
+        group_title = await _game_data_group_title(event)
+        record = await _save_game_observation(
+            account, chat_id=chat_id, group_title=group_title,
+            source_kind="reply", message=replied, sender=sender, fields=fields,
+        )
+        await update_challenges_from_observation(account, record)
+        await _notify_game_data(
+            account,
+            _game_data_render_notice("reply", group_title, fields, replied.raw_text or ""),
+        )
+    except Exception as error:
+        print("[GAME DATA REPLY ERROR]", repr(error))
+
+
+# =========================================================
 # 13. MULTI-ACCOUNT MANAGER
 # =========================================================
 # هر اکانت: Session (رمزنگاری‌شده)، تنظیمات، تسک‌ها و تاریخچه‌ی قیمت جداگانه دارد.
@@ -4861,6 +5224,12 @@ def attach_handlers(account):
         events.MessageEdited(incoming=True)
     )
 
+    # Silent game-data extraction: outgoing user replies and the manual «بانک» command.
+    account.client.add_event_handler(
+        bind(account, game_data_watch_handler),
+        events.NewMessage(outgoing=True)
+    )
+
     account.handlers_attached = True
 
 
@@ -5312,6 +5681,7 @@ def user_menu(user_id):
         [Button.inline("🐞 گزارش باگ", data=b"bug")],
         [Button.inline("💡 پیشنهاد بروزرسانی", data=b"suggest")],
         [Button.inline("💬 پیام‌رسان پشتیبانی (مینی‌اپ)", data=b"supportapp")],
+        [Button.inline("🏆 چالش‌های رقابتی", data=b"ch_user")],
         [Button.inline("🎉 ایونت‌های مناسبتی", data=b"ev_user")],
         [Button.inline("🔐 رضایت دسترسی", data=b"ac_user")]
     ]
@@ -5428,14 +5798,16 @@ EVENT_PRESETS = {
 def load_community_state():
     if not COMMUNITY_FILE.exists():
         return {
-            "version": 2, "events": {}, "active_event": None, "history": [],
+            "version": 3, "events": {}, "active_event": None, "history": [],
+            "challenges": {},
         }
     try:
         data = json.loads(COMMUNITY_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("invalid state")
         defaults = {
-            "version": 2, "events": {}, "active_event": None, "history": [],
+            "version": 3, "events": {}, "active_event": None, "history": [],
+            "challenges": {},
         }
         for k, v in defaults.items():
             data.setdefault(k, v)
@@ -5443,7 +5815,8 @@ def load_community_state():
     except Exception as error:
         print("[COMMUNITY STATE LOAD ERROR]", repr(error))
         return {
-            "version": 2, "events": {}, "active_event": None, "history": [],
+            "version": 3, "events": {}, "active_event": None, "history": [],
+            "challenges": {},
         }
 
 COMMUNITY = load_community_state()
@@ -5453,15 +5826,18 @@ def save_community_state():
     tmp.write_text(json.dumps(COMMUNITY, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(COMMUNITY_FILE)
 
-# Legacy fake challenges used synthetic check-ins and an internal points wallet.
-# Retire that data so it cannot award points or resume after a deployment.
-for legacy_key in ("challenges", "proposals", "active_challenge", "festivals", "users"):
-    COMMUNITY.pop(legacy_key, None)
-COMMUNITY["version"] = 2
-COMMUNITY["history"] = [
-    item for item in COMMUNITY.get("history", [])
-    if str(item.get("type", "")).startswith("event")
-]
+# One-time migration: discard the former synthetic challenge wallet/check-ins.
+# Version 3 challenges below are based only on extracted game observations.
+if int(COMMUNITY.get("version", 1) or 1) < 3:
+    for legacy_key in ("challenges", "proposals", "active_challenge", "festivals", "users"):
+        COMMUNITY.pop(legacy_key, None)
+    COMMUNITY["challenges"] = {}
+    COMMUNITY["history"] = [
+        item for item in COMMUNITY.get("history", [])
+        if str(item.get("type", "")).startswith("event")
+    ]
+COMMUNITY.setdefault("challenges", {})
+COMMUNITY["version"] = 3
 save_community_state()
 
 def owner_event_panel():
@@ -5510,6 +5886,9 @@ async def community_watcher():
                     ev["status"] = "ended"; ev["ended_at"] = now; COMMUNITY["active_event"] = None
                     COMMUNITY["history"].append({"type": "event_auto_ended", "id": key, "at": now})
                     save_community_state(); await notify(OWNER_ID, f"⏰ ایونت {ev.get('name')} به پایان رسید.")
+                for challenge in list(COMMUNITY.get("challenges", {}).values()):
+                    if challenge.get("status") == "active" and now >= float(challenge.get("ends_at", now + 1)):
+                        await _finish_challenge(challenge)
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -5573,6 +5952,358 @@ async def handle_community_callback(event, user_id, action, argument):
     # Serialize state-changing actions from concurrent Telegram callbacks.
     async with COMMUNITY_LOCK:
         return await _handle_community_callback_unlocked(event, user_id, action, argument)
+
+
+# ---------------------------------------------------------
+# REAL GAME-DATA CHALLENGES (no synthetic points/check-ins)
+# ---------------------------------------------------------
+
+CHALLENGE_METRICS = {
+    "wealth": {
+        "name": "رشد دارایی بانکی",
+        "description": "بیشترین افزایش موجودی/دارایی ثبت‌شده در پاسخ واقعی بانک",
+        "unit": "واحد پول بازی",
+    },
+    "warehouse": {
+        "name": "افزایش موجودی انبار کارخانه",
+        "description": "بیشترین افزایش موجودی واقعی انبار کارخانه",
+        "unit": "واحد کالا",
+    },
+    "printshop": {
+        "name": "کاهش موجودی چاپخانه",
+        "description": "بیشترین کاهش موجودی ثبت‌شدهٔ چاپخانه؛ کاهش موجودی لزوماً به‌معنای فروش قطعی نیست",
+        "unit": "بسته",
+    },
+}
+
+CHALLENGE_DURATIONS = {
+    "3600": "۱ ساعت",
+    "21600": "۶ ساعت",
+    "86400": "۲۴ ساعت",
+    "259200": "۳ روز",
+}
+
+
+def _challenge_value(fields, metric):
+    """Return a metric only when it is explicitly present in an extracted game message."""
+    try:
+        if metric == "wealth":
+            for item in fields.get("finance", []):
+                line = normalize_fa(item.get("line", ""))
+                if re.search(r"بانک|دارایی|سرمایه|موجودی|پول|ثروت", line):
+                    nums = item.get("numbers") or []
+                    if nums:
+                        return int(nums[0])
+        elif metric == "warehouse":
+            value = fields.get("warehouse", {}).get("current")
+            if value is not None:
+                return int(value)
+        elif metric == "printshop":
+            value = fields.get("printshop_stock", {}).get("current")
+            if value is not None:
+                return int(value)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def _challenge_score(metric, baseline, latest):
+    # Higher is better for all supported metrics. Printing-house sales are
+    # represented by a real decrease in stock, not by an invented point value.
+    if metric == "printshop":
+        return int(baseline) - int(latest)
+    return int(latest) - int(baseline)
+
+
+def _account_observations(account):
+    path = account.dir / GAME_DATA_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        return data.get("observations", []) if isinstance(data, dict) else []
+    except Exception as error:
+        print("[CHALLENGE OBSERVATION READ ERROR]", account.id, repr(error))
+        return []
+
+
+def _latest_account_metric(account, chat_id, metric):
+    for record in reversed(_account_observations(account)):
+        if int(record.get("chat_id", 0) or 0) != int(chat_id):
+            continue
+        value = _challenge_value(record.get("fields", {}), metric)
+        if value is not None:
+            return int(value), int(record.get("timestamp", 0) or 0)
+    return None, None
+
+
+def _observed_challenge_groups():
+    groups = {}
+    for account_id, account in accounts.items():
+        for record in reversed(_account_observations(account)):
+            chat_id = int(record.get("chat_id", 0) or 0)
+            if not chat_id:
+                continue
+            groups.setdefault(str(chat_id), {
+                "chat_id": chat_id,
+                "title": record.get("chat_title") or str(chat_id),
+                "last_seen": int(record.get("timestamp", 0) or 0),
+            })
+            if int(record.get("timestamp", 0) or 0) > groups[str(chat_id)]["last_seen"]:
+                groups[str(chat_id)]["last_seen"] = int(record.get("timestamp", 0) or 0)
+                groups[str(chat_id)]["title"] = record.get("chat_title") or groups[str(chat_id)]["title"]
+    return sorted(groups.values(), key=lambda x: x["last_seen"], reverse=True)[:12]
+
+
+def challenge_owner_panel():
+    challenges = list(COMMUNITY.get("challenges", {}).values())
+    active = [c for c in challenges if c.get("status") == "active"]
+    text = "🏆 مدیریت چالش‌های رقابتی واقعی\n━━━━━━━━━━━━━━━━━━\n"
+    if active:
+        for c in active[-8:]:
+            remaining = max(0, int(c.get("ends_at", 0) - time.time()))
+            text += (
+                f"\n🟢 {c.get('metric_name')}\n"
+                f"گروه: {c.get('group_title')}\n"
+                f"شرکت‌کننده: {len(c.get('participants', {}))}\n"
+                f"زمان باقی‌مانده: {remaining // 3600}ساعت و {(remaining % 3600) // 60}دقیقه\n"
+            )
+    else:
+        text += "در حال حاضر چالش فعالی وجود ندارد.\n"
+    rows = [[Button.inline("➕ ساخت چالش جدید", data=b"ch_groups")]]
+    for challenge in active[-8:]:
+        rows.append([Button.inline(
+            f"⛔ پایان: {challenge.get('metric_name', 'چالش')} · {challenge.get('id')}",
+            data=f"ch_stop:{challenge.get('id')}".encode()
+        )])
+    rows.append([Button.inline("📜 تاریخچه چالش‌ها", data=b"ch_history")])
+    rows.append([Button.inline("⬅️ پنل مالک", data=b"menu")])
+    return text, rows
+
+
+def challenge_groups_panel():
+    groups = _observed_challenge_groups()
+    text = "➕ انتخاب گروه برای چالش\n━━━━━━━━━━━━━━━━━━\n"
+    text += "فقط گروه‌هایی نمایش داده می‌شوند که از آن‌ها پیام واقعی بازی استخراج شده باشد.\n\n"
+    rows = []
+    for group in groups:
+        label = (group["title"] or str(group["chat_id"]))[:35]
+        rows.append([Button.inline(f"{label} · {group['chat_id']}", data=f"ch_group:{group['chat_id']}".encode())])
+    if not rows:
+        text += "هنوز هیچ گروهی دادهٔ استخراج‌شده ندارد. ابتدا در یک گروه اطلاعات بازی جمع‌آوری کن."
+    rows.append([Button.inline("⬅️ مدیریت چالش‌ها", data=b"ch_menu")])
+    return text, rows
+
+
+def challenge_metric_panel(chat_id):
+    text = f"📊 نوع رقابت برای گروه {chat_id}\n━━━━━━━━━━━━━━━━━━\n"
+    text += "معیارها فقط از مقادیر واقعی استخراج‌شده محاسبه می‌شوند؛ هیچ امتیاز ساختگی وجود ندارد.\n\n"
+    rows = []
+    for key, metric in CHALLENGE_METRICS.items():
+        rows.append([Button.inline(metric["name"], data=f"ch_metric:{chat_id}|{key}".encode())])
+    rows.append([Button.inline("⬅️ انتخاب گروه", data=b"ch_groups")])
+    return text, rows
+
+
+def challenge_duration_panel(chat_id, metric):
+    info = CHALLENGE_METRICS.get(metric)
+    if not info:
+        return "معیار نامعتبر است.", [[Button.inline("بازگشت", data=b"ch_groups")]]
+    text = f"⏱ مدت چالش: {info['name']}\n━━━━━━━━━━━━━━━━━━\n{info['description']}\n\nمدت را انتخاب کن:"
+    rows = []
+    for seconds, label in CHALLENGE_DURATIONS.items():
+        rows.append([Button.inline(label, data=f"ch_create:{chat_id}|{metric}|{seconds}".encode())])
+    rows.append([Button.inline("⬅️ بازگشت", data=f"ch_group:{chat_id}".encode())])
+    return text, rows
+
+
+def challenge_user_panel(user_id):
+    active = [c for c in COMMUNITY.get("challenges", {}).values() if c.get("status") == "active"]
+    text = "🏆 چالش‌های رقابتی\n━━━━━━━━━━━━━━━━━━\n"
+    rows = []
+    if not active:
+        text += "در حال حاضر چالش فعالی وجود ندارد."
+    for challenge in active[-10:]:
+        participant = challenge.get("participants", {}).get(str(user_id))
+        remaining = max(0, int(challenge.get("ends_at", 0) - time.time()))
+        text += (
+            f"\n🎯 {challenge.get('metric_name')}\n"
+            f"گروه: {challenge.get('group_title')}\n"
+            f"مدت باقی‌مانده: {remaining // 3600}ساعت و {(remaining % 3600) // 60}دقیقه\n"
+        )
+        if participant:
+            text += "وضعیت: شرکت‌کننده هستی؛ اطلاعات جدید بازی نتیجه‌ات را به‌روز می‌کند.\n"
+        else:
+            text += "وضعیت: هنوز شرکت نکرده‌ای.\n"
+        rows.append([Button.inline(
+            "🚪 خروج از چالش" if participant else "✅ شرکت در چالش",
+            data=f"ch_leave:{challenge['id']}".encode() if participant else f"ch_join:{challenge['id']}".encode()
+        )])
+    rows.append([Button.inline("⬅️ بازگشت", data=b"menu")])
+    return text, rows
+
+
+async def update_challenges_from_observation(account, record):
+    """Update only the matching player's real metric snapshot for active group challenges."""
+    user_id = int(account.meta.get("bot_user", 0) or 0)
+    if not user_id:
+        return
+    chat_id = int(record.get("chat_id", 0) or 0)
+    async with COMMUNITY_LOCK:
+        changed = False
+        for challenge in COMMUNITY.get("challenges", {}).values():
+            if challenge.get("status") != "active" or int(challenge.get("chat_id", 0)) != chat_id:
+                continue
+            participant = challenge.get("participants", {}).get(str(user_id))
+            if not participant:
+                continue
+            value = _challenge_value(record.get("fields", {}), challenge.get("metric"))
+            if value is None:
+                continue
+            participant["latest"] = int(value)
+            participant["updated_at"] = time.time()
+            participant["last_observation_at"] = int(record.get("timestamp", time.time()))
+            participant["score"] = _challenge_score(challenge["metric"], participant["baseline"], value)
+            participant["last_source"] = record.get("source")
+            changed = True
+        if changed:
+            save_community_state()
+
+
+async def _finish_challenge(challenge):
+    challenge["status"] = "ended"
+    challenge["ended_at"] = time.time()
+    participants = []
+    for user_key, item in challenge.get("participants", {}).items():
+        if item.get("latest") is None or item.get("updated_at", 0) <= item.get("joined_at", 0):
+            continue
+        score = _challenge_score(challenge["metric"], item["baseline"], item["latest"])
+        participants.append((score, int(user_key), item))
+    participants.sort(key=lambda x: x[0], reverse=True)
+    if len(participants) >= 2:
+        best = participants[0][0]
+        winners = [x for x in participants if x[0] == best]
+        if len(winners) == 1:
+            result = f"🏆 برنده: {winners[0][2].get('name') or winners[0][1]}\nنتیجه واقعی: {best:+,}"
+        else:
+            result = "🤝 مساوی: " + "، ".join(str(x[1]) for x in winners) + f"\nنتیجه: {best:+,}"
+    elif len(participants) == 1:
+        result = "فقط یک نفر دادهٔ جدید ثبت کرده است؛ برای اعلام برندهٔ رقابت حداقل دو شرکت‌کننده لازم است.\n" + f"نتیجه ثبت‌شده: {participants[0][0]:+,}"
+    else:
+        result = "نتیجه‌ای قابل ارزیابی نیست؛ شرکت‌کنندگان پس از ثبت خط پایه، دادهٔ جدیدی نفرستاده‌اند."
+    metric_info = CHALLENGE_METRICS.get(challenge.get("metric"), {})
+    report = (
+        f"🏁 چالش به پایان رسید\n{challenge.get('metric_name')}\n"
+        f"گروه: {challenge.get('group_title')}\n━━━━━━━━━━━━━━━━━━\n{result}\n\n"
+        "نتیجه فقط از اختلاف داده‌های واقعی ثبت‌شده محاسبه شده است؛ هیچ پول، منبع یا امتیاز ساختگی اضافه نشده."
+    )
+    COMMUNITY.setdefault("history", []).append({
+        "type": "challenge_ended", "id": challenge.get("id"), "at": time.time(),
+        "group_id": challenge.get("chat_id"), "metric": challenge.get("metric"),
+        "participants": len(challenge.get("participants", {})),
+    })
+    save_community_state()
+    for user_key in challenge.get("participants", {}):
+        await notify(int(user_key), report)
+    await notify(OWNER_ID, report)
+
+
+async def _handle_challenge_callback_unlocked(event, user_id, action, argument):
+    role = role_of(user_id)
+    is_owner = role == "owner"
+
+    if action == "ch_user":
+        text, rows = challenge_user_panel(user_id)
+        await show(event, text, rows)
+        return None
+
+    if action in ("ch_menu", "ch_groups", "ch_group", "ch_metric", "ch_create", "ch_history", "ch_stop") and not is_owner:
+        return "⛔ مدیریت و ساخت چالش فقط در اختیار مالک است."
+
+    if action == "ch_menu":
+        text, rows = challenge_owner_panel(); await show(event, text, rows); return None
+    if action == "ch_groups":
+        text, rows = challenge_groups_panel(); await show(event, text, rows); return None
+    if action == "ch_group":
+        try: chat_id = int(argument)
+        except ValueError: return "شناسه گروه نامعتبر است."
+        text, rows = challenge_metric_panel(chat_id); await show(event, text, rows); return None
+    if action == "ch_metric":
+        try: chat_raw, metric = argument.split("|", 1); chat_id = int(chat_raw)
+        except ValueError: return "اطلاعات معیار نامعتبر است."
+        text, rows = challenge_duration_panel(chat_id, metric); await show(event, text, rows); return None
+    if action == "ch_create":
+        try:
+            chat_raw, metric, duration_raw = argument.split("|", 2)
+            chat_id, duration = int(chat_raw), int(duration_raw)
+        except ValueError:
+            return "تنظیمات چالش نامعتبر است."
+        if metric not in CHALLENGE_METRICS or duration not in [int(x) for x in CHALLENGE_DURATIONS]:
+            return "معیار یا مدت چالش معتبر نیست."
+        if any(c.get("status") == "active" and int(c.get("chat_id", 0)) == chat_id for c in COMMUNITY.get("challenges", {}).values()):
+            return "برای این گروه از قبل یک چالش فعال وجود دارد."
+        group = next((g for g in _observed_challenge_groups() if int(g["chat_id"]) == chat_id), None)
+        challenge_id = uuid.uuid4().hex[:8]
+        info = CHALLENGE_METRICS[metric]
+        challenge = {
+            "id": challenge_id, "status": "active", "chat_id": chat_id,
+            "group_title": group["title"] if group else str(chat_id),
+            "metric": metric, "metric_name": info["name"],
+            "description": info["description"], "duration": duration,
+            "created_at": time.time(), "join_deadline": time.time() + 600,
+            "ends_at": time.time() + duration,
+            "created_by": int(user_id), "participants": {},
+        }
+        COMMUNITY.setdefault("challenges", {})[challenge_id] = challenge
+        save_community_state()
+        await notify(OWNER_ID, f"🏆 چالش جدید فعال شد: {info['name']}\nگروه: {challenge['group_title']}\nمدت: {CHALLENGE_DURATIONS[str(duration)]}\nکاربران می‌توانند از پنل چالش‌ها شرکت کنند.")
+        text, rows = challenge_owner_panel(); await show(event, "✅ چالش فعال شد.\n\n" + text, rows); return None
+    if action == "ch_join":
+        challenge = COMMUNITY.get("challenges", {}).get(argument)
+        if not challenge or challenge.get("status") != "active": return "این چالش فعال نیست."
+        if time.time() > float(challenge.get("join_deadline", challenge.get("ends_at", 0))):
+            return "مهلت ثبت‌نام این چالش تمام شده است."
+        account_id = find_user_account(user_id)
+        account = accounts.get(account_id) if account_id else None
+        if account is None: return "برای شرکت در چالش باید ابتدا سلف خودت را متصل کنی."
+        if not account.is_active(): return "سلف تو فعال نیست."
+        baseline, observed_at = _latest_account_metric(account, challenge["chat_id"], challenge["metric"])
+        if baseline is None or not observed_at or observed_at < int(challenge.get("created_at", 0)) - 600:
+            if challenge["metric"] == "wealth":
+                instruction = "در گروه چالش دستور «بانک» را بفرست و بعد دوباره شرکت کن."
+            else:
+                instruction = "در گروه چالش روی پیام مناسب بات مافیا ریپلای کن تا مقدار واقعی ثبت شود؛ سپس دوباره شرکت کن."
+            return "برای ثبت خط شروع، هنوز دادهٔ معتبر از این گروه نداری.\n" + instruction
+        if str(user_id) in challenge.get("participants", {}): return "از قبل در این چالش شرکت کرده‌ای."
+        challenge.setdefault("participants", {})[str(user_id)] = {
+            "user_id": int(user_id), "name": account.meta.get("name") or f"کاربر {user_id}",
+            "account_id": account.id, "baseline": int(baseline), "latest": int(baseline),
+            "joined_at": time.time(), "baseline_observed_at": observed_at,
+            "updated_at": time.time(), "score": 0,
+        }
+        save_community_state()
+        await notify(user_id, f"✅ در چالش «{challenge['metric_name']}» شرکت کردی.\nمقدار شروع ثبت‌شده: {baseline:,}\nبرای ثبت نتیجه، در طول چالش اطلاعات جدید بازی را استخراج کن.\nگزارش‌ها در پیوی ارسال می‌شوند و گروه ساکت می‌ماند.")
+        text, rows = challenge_user_panel(user_id); await show(event, text, rows); return None
+    if action == "ch_leave":
+        challenge = COMMUNITY.get("challenges", {}).get(argument)
+        if not challenge or challenge.get("status") != "active": return "این چالش فعال نیست."
+        if challenge.get("participants", {}).pop(str(user_id), None) is None: return "در این چالش شرکت نکرده‌ای."
+        save_community_state()
+        text, rows = challenge_user_panel(user_id); await show(event, "از چالش خارج شدی.\n\n" + text, rows); return None
+    if action == "ch_stop":
+        challenge = COMMUNITY.get("challenges", {}).get(argument)
+        if not challenge or challenge.get("status") != "active": return "این چالش فعال نیست."
+        await _finish_challenge(challenge)
+        text, rows = challenge_owner_panel(); await show(event, "⛔ چالش پایان یافت.\n\n" + text, rows); return None
+    if action == "ch_history":
+        items = [x for x in COMMUNITY.get("history", []) if str(x.get("type", "")).startswith("challenge")][-15:]
+        text = "📜 تاریخچه چالش‌ها\n━━━━━━━━━━━━━━━━━━\n"
+        text += "\n".join(f"• {x.get('metric')} · گروه {x.get('group_id')} · {x.get('type')}" for x in items) or "هنوز چالشی به پایان نرسیده است."
+        await show(event, text, [[Button.inline("⬅️ مدیریت چالش‌ها", data=b"ch_menu")]]); return None
+    return None
+
+
+async def handle_challenge_callback(event, user_id, action, argument):
+    async with COMMUNITY_LOCK:
+        return await _handle_challenge_callback_unlocked(event, user_id, action, argument)
 
 
 # ---------------------------------------------------------
@@ -5652,6 +6383,7 @@ def owner_menu():
         [Button.inline("⚙️ پنل سلف من", data=b"spm")],
         [Button.inline("🔐 درخواست‌های رضایت", data=b"ac_list")],
         [Button.inline("👥 پنل دیگران", data=b"ac_others")],
+        [Button.inline("🏆 مدیریت چالش‌های واقعی", data=b"ch_menu")],
         [Button.inline("🎉 ایونت‌های مناسبتی", data=b"ev_menu")],
         [Button.inline("🧪 فعال‌کردن حالت تست کاربر عادی", data=b"testmode")],
         [Button.inline(global_label, data=b"gtog")]
@@ -7316,6 +8048,9 @@ async def attempt_code(event, user_id, code):
 async def dispatch_callback(event, user_id, action, argument):
 
     """اگر رشته‌ای برگرداند، به‌صورت هشدار به کاربر نشان داده می‌شود."""
+
+    if action.startswith("ch_"):
+        return await handle_challenge_callback(event, user_id, action, argument)
 
     if action.startswith("ev_"):
         result = await handle_community_callback(event, user_id, action, argument)
