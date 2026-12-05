@@ -5312,6 +5312,7 @@ def user_menu(user_id):
         [Button.inline("🐞 گزارش باگ", data=b"bug")],
         [Button.inline("💡 پیشنهاد بروزرسانی", data=b"suggest")],
         [Button.inline("💬 پیام‌رسان پشتیبانی (مینی‌اپ)", data=b"supportapp")],
+        [Button.inline("🏆 چالش‌ها و ایونت‌ها", data=b"ch_user")],
         [Button.inline("🔐 رضایت دسترسی", data=b"ac_user")]
     ]
 
@@ -5355,6 +5356,670 @@ def user_status_panel(user_id):
     ]
 
     return text, rows
+
+
+
+
+# =========================================================
+# CHALLENGES / FESTIVALS / EVENTS ENGINE
+# =========================================================
+
+COMMUNITY_FILE = DATA_DIR / "community_events.json"
+COMMUNITY_LOCK = asyncio.Lock()
+
+CHALLENGE_CATEGORIES = {
+    "economy": "اقتصادی",
+    "activity": "فعالیت و استمرار",
+    "social": "گروهی و مشارکتی",
+    "strategy": "استراتژیک",
+    "seasonal": "مناسبتی",
+    "mixed": "ترکیبی",
+}
+CHALLENGE_DIFFICULTIES = {
+    "very_easy": ("بسیار آسان", 1),
+    "easy": ("آسان", 2),
+    "medium": ("متوسط", 3),
+    "hard": ("سخت", 4),
+    "very_hard": ("بسیار سخت", 5),
+    "professional": ("حرفه‌ای", 6),
+    "legendary": ("افسانه‌ای", 7),
+}
+CHALLENGE_OBJECTIVES = [
+    ("checkin", "حضور مستمر", "در روزهای مختلف چالش حضور روزانه ثبت کن", "activity"),
+    ("score", "جمع‌آوری امتیاز", "با ثبت فعالیت‌های معتبر امتیاز جمع کن", "mixed"),
+    ("streak", "زنجیره فعالیت", "چند روز متوالی فعالیتت را ثبت کن", "activity"),
+    ("team", "همکاری گروهی", "به مشارکت جمعی چالش کمک کن", "social"),
+    ("strategy", "ماموریت استراتژیک", "مراحل تعیین‌شده را به ترتیب تکمیل کن", "strategy"),
+    ("economy", "رشد اقتصادی", "پیشرفت اقتصادی خود را طبق معیار قابل تأیید ثبت کن", "economy"),
+    ("mixed", "ترکیب مأموریت‌ها", "چند نوع فعالیت را در یک رقابت ترکیبی انجام بده", "mixed"),
+    ("seasonal", "ماموریت مناسبتی", "هدف ویژه ایونت فعال را تکمیل کن", "seasonal"),
+]
+CHALLENGE_DURATIONS = [6, 12, 24, 36, 48, 72, 96, 120, 168, 240, 336]
+CHALLENGE_PARTICIPANTS = [(1, 1), (2, 5), (3, 10), (5, 20), (10, 30), (10, 50), (20, 100)]
+CHALLENGE_REWARDS = [
+    {"type": "points", "amount": 10, "label": "۱۰ امتیاز داخلی"},
+    {"type": "points", "amount": 25, "label": "۲۵ امتیاز داخلی"},
+    {"type": "points", "amount": 50, "label": "۵۰ امتیاز داخلی"},
+    {"type": "points", "amount": 100, "label": "۱۰۰ امتیاز داخلی"},
+    {"type": "badge", "amount": 1, "label": "نشان افتخار"},
+    {"type": "title", "amount": 1, "label": "عنوان اختصاصی موقت"},
+    {"type": "none", "amount": 0, "label": "بدون جایزه"},
+]
+CHALLENGE_PENALTIES = [
+    {"type": "none", "amount": 0, "label": "بدون جریمه"},
+    {"type": "points", "amount": 5, "label": "کسر ۵ امتیاز داخلی"},
+    {"type": "points", "amount": 10, "label": "کسر ۱۰ امتیاز داخلی"},
+    {"type": "points", "amount": 20, "label": "کسر ۲۰ امتیاز داخلی"},
+]
+
+EVENT_PRESETS = {
+    "nowruz": {
+        "name": "نوروز", "theme": "🌱 بهاری و هفت‌سین",
+        "description": "جشن آغاز سال نو با مأموریت‌های بهاری و رقابت‌های تازه.",
+        "color": "سبز و طلایی", "challenge_category": "seasonal",
+        "bonus_label": "نشان نوروزی و امتیاز مناسبتی",
+    },
+    "yalda": {
+        "name": "شب یلدا", "theme": "🍉 انار و هندوانه",
+        "description": "جشن بلندترین شب سال با رقابت‌های گروهی و مناسبتی.",
+        "color": "قرمز و زغالی", "challenge_category": "social",
+        "bonus_label": "نشان یلدایی و امتیاز مناسبتی",
+    },
+    "christmas": {
+        "name": "کریسمس", "theme": "🎄 زمستانی",
+        "description": "رویداد زمستانی با مأموریت‌ها و نشان‌های کریسمسی.",
+        "color": "سبز و قرمز", "challenge_category": "seasonal",
+        "bonus_label": "نشان کریسمسی و امتیاز مناسبتی",
+    },
+    "newyear": {
+        "name": "سال نو میلادی", "theme": "✨ جشن سال نو",
+        "description": "شروع فصل تازه‌ای از رقابت و پیشرفت.",
+        "color": "طلایی و سرمه‌ای", "challenge_category": "mixed",
+        "bonus_label": "نشان سال نو و امتیاز مناسبتی",
+    },
+    "blackfriday": {
+        "name": "بلک فرایدی", "theme": "🛍 اقتصادی و فروشگاهی",
+        "description": "رقابت‌های اقتصادی و مأموریت‌های مدیریت منابع.",
+        "color": "مشکی و طلایی", "challenge_category": "economy",
+        "bonus_label": "نشان معامله‌گر و امتیاز مناسبتی",
+    },
+    "halloween": {
+        "name": "هالووین", "theme": "🎃 تاریک و رازآلود",
+        "description": "مأموریت‌های موضوعی و رقابت‌های ویژه هالووین.",
+        "color": "نارنجی و بنفش", "challenge_category": "strategy",
+        "bonus_label": "نشان هالووین و امتیاز مناسبتی",
+    },
+    "summer": {
+        "name": "جشنواره تابستانی", "theme": "☀️ تابستانی",
+        "description": "چالش‌های پرتحرک و رقابت‌های تابستانی.",
+        "color": "آبی و زرد", "challenge_category": "activity",
+        "bonus_label": "نشان تابستانی و امتیاز مناسبتی",
+    },
+    "winter": {
+        "name": "جشنواره زمستانی", "theme": "❄️ زمستانی",
+        "description": "رقابت‌های زمستانی و مأموریت‌های چندمرحله‌ای.",
+        "color": "آبی یخی و نقره‌ای", "challenge_category": "mixed",
+        "bonus_label": "نشان زمستانی و امتیاز مناسبتی",
+    },
+    "game_anniversary": {
+        "name": "سالگرد بازی", "theme": "🎉 جشن سالگرد",
+        "description": "جشن ویژه جامعه بازیکنان Mafia Empire.",
+        "color": "طلایی و مشکی", "challenge_category": "mixed",
+        "bonus_label": "نشان سالگرد و امتیاز مناسبتی",
+    },
+    "eid_fitr": {
+        "name": "عید فطر", "theme": "🌙 جشن عید",
+        "description": "رویداد مناسبتی با مأموریت‌های مشارکتی.",
+        "color": "سبز و طلایی", "challenge_category": "social",
+        "bonus_label": "نشان عید و امتیاز مناسبتی",
+    },
+    "eid_adha": {
+        "name": "عید قربان", "theme": "🌙 جشن عید",
+        "description": "رویداد مناسبتی با اهداف گروهی و فردی.",
+        "color": "سبز و کرم", "challenge_category": "social",
+        "bonus_label": "نشان عید و امتیاز مناسبتی",
+    },
+}
+
+def load_community_state():
+    if not COMMUNITY_FILE.exists():
+        return {
+            "version": 1, "challenges": {}, "proposals": {},
+            "active_challenge": None, "events": {}, "active_event": None,
+            "festivals": {}, "users": {}, "history": [],
+        }
+    try:
+        data = json.loads(COMMUNITY_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("invalid state")
+        defaults = {
+            "version": 1, "challenges": {}, "proposals": {},
+            "active_challenge": None, "events": {}, "active_event": None,
+            "festivals": {}, "users": {}, "history": [],
+        }
+        for k, v in defaults.items():
+            data.setdefault(k, v)
+        return data
+    except Exception as error:
+        print("[COMMUNITY STATE LOAD ERROR]", repr(error))
+        return {
+            "version": 1, "challenges": {}, "proposals": {},
+            "active_challenge": None, "events": {}, "active_event": None,
+            "festivals": {}, "users": {}, "history": [],
+        }
+
+COMMUNITY = load_community_state()
+
+def save_community_state():
+    tmp = COMMUNITY_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(COMMUNITY, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(COMMUNITY_FILE)
+
+def _challenge_fingerprint(challenge):
+    fields = (
+        challenge.get("objective_id"), challenge.get("category"),
+        challenge.get("difficulty_id"), challenge.get("duration_hours"),
+        challenge.get("min_participants"), challenge.get("max_participants"),
+        challenge.get("target"), challenge.get("stages"),
+        challenge.get("reward", {}).get("type"), challenge.get("reward", {}).get("amount"),
+        challenge.get("penalty", {}).get("type"), challenge.get("penalty", {}).get("amount"),
+        challenge.get("scoring"), challenge.get("winner_rule"),
+    )
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
+def generate_challenge():
+    """Generate a validated challenge from a large compositional parameter space."""
+    objective_id, objective_name, objective_desc, suggested_category = random.choice(CHALLENGE_OBJECTIVES)
+    category = suggested_category if random.random() < 0.72 else random.choice(list(CHALLENGE_CATEGORIES))
+    difficulty_id = random.choices(
+        list(CHALLENGE_DIFFICULTIES),
+        weights=[12, 20, 25, 20, 12, 7, 4], k=1
+    )[0]
+    difficulty_name, level = CHALLENGE_DIFFICULTIES[difficulty_id]
+    duration = random.choice(CHALLENGE_DURATIONS)
+    min_p, max_p = random.choice(CHALLENGE_PARTICIPANTS)
+    if objective_id in ("checkin", "streak"):
+        target = max(1, min(14, round(duration / 24 * (0.35 + level * 0.18))))
+    else:
+        target = random.choice([3, 5, 7, 10, 12, 15, 20, 25, 30, 40, 50]) * max(1, level // 2)
+    stages = random.choice([1, 1, 2, 2, 3, 4, 5])
+    scoring = random.choice(["highest_score", "first_to_target", "completion_count"])
+    winner_rule = {
+        "highest_score": "بیشترین امتیاز معتبر تا پایان زمان",
+        "first_to_target": "اولین شرکت‌کننده‌ای که هدف را تکمیل کند",
+        "completion_count": "بیشترین تعداد تکمیل معتبر مراحل",
+    }[scoring]
+    reward = dict(random.choice(CHALLENGE_REWARDS))
+    penalty = dict(random.choice(CHALLENGE_PENALTIES))
+    # High-risk penalties are not randomly attached to low-stakes/easy challenges.
+    if level <= 2 and penalty["amount"] > 5:
+        penalty = dict(CHALLENGE_PENALTIES[0])
+    title_parts = [
+        "رقابت", "ماموریت", "آزمون", "مسابقه", "نبرد امتیازی",
+        "مسیر پیشرفت", "چالش ویژه", "ماراتن",
+    ]
+    title = f"{random.choice(title_parts)} {objective_name} · {random.choice(['آلفا', 'بتا', 'دلتا', 'سیگما', 'ویژه', 'پیشرفته'])}"
+    challenge = {
+        "id": uuid.uuid4().hex[:12],
+        "title": title,
+        "description": objective_desc,
+        "objective_id": objective_id,
+        "category": category,
+        "category_name": CHALLENGE_CATEGORIES[category],
+        "difficulty_id": difficulty_id,
+        "difficulty": difficulty_name,
+        "duration_hours": duration,
+        "min_participants": min_p,
+        "max_participants": max_p,
+        "target": target,
+        "stages": stages,
+        "scoring": scoring,
+        "winner_rule": winner_rule,
+        "reward": reward,
+        "penalty": penalty,
+        "status": "proposed",
+        "created_at": time.time(),
+        "starts_at": None,
+        "ends_at": None,
+        "participants": {},
+        "results": {},
+        "evaluation_note": "این نسخه از امتیاز و ثبت فعالیت داخلی استفاده می‌کند؛ آمار اختصاصی بازی فقط در صورت وجود منبع معتبر قابل اتصال است.",
+        "fingerprint": None,
+    }
+    challenge["fingerprint"] = _challenge_fingerprint(challenge)
+    return challenge
+
+def generate_unique_challenges(count=3):
+    existing = {c.get("fingerprint") for c in COMMUNITY["challenges"].values()}
+    proposals = []
+    attempts = 0
+    while len(proposals) < count and attempts < count * 100:
+        attempts += 1
+        item = generate_challenge()
+        if item["fingerprint"] in existing or any(x["fingerprint"] == item["fingerprint"] for x in proposals):
+            continue
+        proposals.append(item)
+    return proposals
+
+def challenge_card(c):
+    reward = c.get("reward", {}).get("label", "بدون جایزه")
+    penalty = c.get("penalty", {}).get("label", "بدون جریمه")
+    return (
+        f"🏆 {c.get('title')}\n"
+        f"دسته: {c.get('category_name')} · سختی: {c.get('difficulty')}\n"
+        f"مدت: {c.get('duration_hours')} ساعت\n"
+        f"شرکت‌کنندگان: {c.get('min_participants')} تا {c.get('max_participants')}\n"
+        f"هدف: {c.get('description')} (هدف عددی: {c.get('target')})\n"
+        f"مراحل: {c.get('stages')} · امتیازدهی: {c.get('winner_rule')}\n"
+        f"🎁 جایزه: {reward}\n"
+        f"⚠️ جریمه: {penalty}"
+    )
+
+def owner_challenge_panel():
+    active_id = COMMUNITY.get("active_challenge")
+    active = COMMUNITY["challenges"].get(active_id) if active_id else None
+    text = "🏆 مدیریت هوشمند چالش‌ها\n━━━━━━━━━━━━━━━━━━\n"
+    if active and active.get("status") == "active":
+        text += (
+            f"چالش فعال: {active['title']}\n"
+            f"شرکت‌کنندگان: {len(active.get('participants', {}))}\n"
+            f"پایان: {datetime.fromtimestamp(active['ends_at']).strftime('%Y-%m-%d %H:%M')}\n"
+        )
+    else:
+        text += "در حال حاضر چالش فعالی وجود ندارد.\n"
+    rows = [
+        [Button.inline("🎲 سه پیشنهاد هوشمند", data=b"ch_propose")],
+        [Button.inline("🎯 یک چالش تصادفی", data=b"ch_random")],
+        [Button.inline("📊 مشاهده چالش فعال", data=b"ch_active")],
+        [Button.inline("📚 تاریخچه چالش‌ها", data=b"ch_history")],
+        [Button.inline("⬅️ پنل مالک", data=b"menu")],
+    ]
+    return text, rows
+
+def proposal_panel(proposals):
+    text = "🧠 سه پیشنهاد متفاوت برای فعال‌سازی\n━━━━━━━━━━━━━━━━━━\n"
+    rows = []
+    for i, c in enumerate(proposals, 1):
+        text += f"\n{i}) {challenge_card(c)}\n━━━━━━━━━━━━━━━━━━\n"
+        rows.append([Button.inline(f"✅ فعال‌کردن پیشنهاد {i}", data=f"ch_activate:{c['id']}".encode())])
+    rows.append([Button.inline("🔄 تولید سه پیشنهاد دیگر", data=b"ch_propose")])
+    rows.append([Button.inline("⬅️ بازگشت", data=b"ch_menu")])
+    return text, rows
+
+def evaluate_challenge_result(challenge):
+    participants = challenge.get("participants", {})
+    if len(participants) < int(challenge.get("min_participants", 1)):
+        return [], "تعداد شرکت‌کنندگان به حداقل لازم نرسید."
+    scoring = challenge.get("scoring", "highest_score")
+    if scoring == "first_to_target":
+        target = int(challenge.get("target", 1))
+        qualified = [(uid, data) for uid, data in participants.items() if int(data.get("score", 0)) >= target and data.get("reached_target_at")]
+        if not qualified:
+            return [], f"هیچ‌کس به هدف {target} نرسید."
+        first_time = min(float(data["reached_target_at"]) for _, data in qualified)
+        winners = [uid for uid, data in qualified if float(data["reached_target_at"]) == first_time]
+        return winners, f"برنده براساس رسیدن زودتر به هدف {target} تعیین شد."
+    top = max((int(data.get("score", 0)) for data in participants.values()), default=0)
+    if top <= 0:
+        return [], "هیچ فعالیت امتیازداری ثبت نشده است."
+    winners = [uid for uid, data in participants.items() if int(data.get("score", 0)) == top]
+    rule = "بیشترین تعداد فعالیت تکمیل‌شده" if scoring == "completion_count" else "بیشترین امتیاز معتبر"
+    return winners, f"برنده براساس {rule} تعیین شد؛ امتیاز: {top}."
+
+def user_challenge_panel(user_id):
+    active_id = COMMUNITY.get("active_challenge")
+    c = COMMUNITY["challenges"].get(active_id) if active_id else None
+    if not c or c.get("status") != "active":
+        return "🏆 چالش‌ها و ایونت‌ها\n━━━━━━━━━━━━━━━━━━\nفعلاً چالش فعالی وجود ندارد.", [
+            [Button.inline("🎉 مشاهده ایونت جاری", data=b"ev_current")],
+            [Button.inline("⬅️ بازگشت", data=b"menu")],
+        ]
+    joined = str(user_id) in c.get("participants", {})
+    participant_count = len(c.get("participants", {}))
+    profile = _community_user(user_id)
+    text = (
+        "🏆 چالش فعال\n━━━━━━━━━━━━━━━━━━\n"
+        f"{challenge_card(c)}\n\n"
+        f"امتیاز داخلی شما: {profile.get('points', 0)}\n"
+        f"نشان‌ها: {len(profile.get('badges', []))} · عنوان‌ها: {len(profile.get('titles', []))}\n"
+        f"شرکت‌کنندگان فعلی: {participant_count}\n"
+        f"زمان باقی‌مانده: {max(0, int((c['ends_at'] - time.time()) / 3600))} ساعت\n"
+        f"وضعیت شما: {'شرکت کرده‌ای' if joined else 'هنوز شرکت نکرده‌ای'}"
+    )
+    rows = []
+    if not joined:
+        rows.append([Button.inline("🙋 شرکت در چالش", data=f"ch_join:{c['id']}".encode())])
+    else:
+        rows.append([Button.inline("✅ ثبت فعالیت روزانه (+۱ امتیاز)", data=f"ch_checkin:{c['id']}".encode())])
+    rows.extend([
+        [Button.inline("🎉 مشاهده ایونت جاری", data=b"ev_current")],
+        [Button.inline("⬅️ بازگشت", data=b"menu")],
+    ])
+    return text, rows
+
+def owner_event_panel():
+    active_id = COMMUNITY.get("active_event")
+    active = COMMUNITY["events"].get(active_id) if active_id else None
+    text = "🎉 مدیریت ایونت‌ها و جشنواره‌ها\n━━━━━━━━━━━━━━━━━━\n"
+    if active and active.get("status") == "active":
+        text += f"ایونت فعال: {active.get('name')}\nتم: {active.get('theme')}\n"
+        text += f"رنگ‌بندی: {active.get('color')}\n"
+    else:
+        text += "ایونت فعالی وجود ندارد.\n"
+    rows = []
+    for key, preset in EVENT_PRESETS.items():
+        state = COMMUNITY["events"].get(key, {})
+        label = "🟢 فعال" if state.get("status") == "active" else "⚪ فعال‌سازی"
+        rows.append([Button.inline(f"{label} · {preset['name']}", data=f"ev_toggle:{key}".encode())])
+    rows.extend([
+        [Button.inline("⛔ پایان ایونت جاری", data=b"ev_stop")],
+        [Button.inline("📜 تاریخچه ایونت‌ها", data=b"ev_history")],
+        [Button.inline("🎊 مدیریت جشنواره‌ها", data=b"fe_menu")],
+        [Button.inline("⬅️ پنل مالک", data=b"menu")],
+    ])
+    return text, rows
+
+def current_event_text():
+    key = COMMUNITY.get("active_event")
+    ev = COMMUNITY["events"].get(key) if key else None
+    if not ev or ev.get("status") != "active":
+        return "🎉 در حال حاضر ایونت مناسبتی فعالی وجود ندارد."
+    return (
+        f"🎉 ایونت فعال: {ev.get('name')}\n"
+        f"🎨 تم: {ev.get('theme')}\n"
+        f"🎨 رنگ‌بندی: {ev.get('color')}\n"
+        f"📌 {ev.get('description')}\n"
+        f"🎁 مزیت مناسبتی: {ev.get('bonus_label')}\n"
+        "توجه: این نسخه تم و امتیازهای داخلی را مدیریت می‌کند؛ تغییرات اقتصادی بازی فقط پس از اتصال به داده معتبر بازی قابل اعمال است."
+    )
+
+def _community_user(user_id):
+    key = str(int(user_id))
+    return COMMUNITY["users"].setdefault(key, {"points": 0, "badges": [], "titles": [], "history": []})
+
+def owner_festival_panel():
+    text = "🎊 مدیریت جشنواره‌ها\n━━━━━━━━━━━━━━━━━━\n"
+    active = [f for f in COMMUNITY.get("festivals", {}).values() if f.get("status") == "active"]
+    if active:
+        f = active[-1]
+        text += f"جشنواره فعال: {f.get('name')}\nمراحل: {len(f.get('stages', []))}\n"
+    else:
+        text += "جشنواره فعالی وجود ندارد.\n"
+    rows = [
+        [Button.inline("✨ ساخت جشنواره سه‌مرحله‌ای پیشنهادی", data=b"fe_create")],
+        [Button.inline("📋 وضعیت جشنواره", data=b"fe_status")],
+        [Button.inline("⛔ پایان جشنواره فعال", data=b"fe_stop")],
+        [Button.inline("⬅️ بازگشت", data=b"ev_menu")],
+    ]
+    return text, rows
+
+async def community_watcher():
+    """Recoverable timer for challenge/event expiry; persistent state survives restarts."""
+    while True:
+        try:
+            async with COMMUNITY_LOCK:
+                now = time.time()
+                cid = COMMUNITY.get("active_challenge")
+                c = COMMUNITY.get("challenges", {}).get(cid) if cid else None
+                if c and c.get("status") == "active" and now >= float(c.get("ends_at") or 0):
+                    winners, evaluation_note = evaluate_challenge_result(c)
+                    c["status"] = "completed" if winners else "ended_no_winner"
+                    c["winners"] = winners
+                    c["result_note"] = evaluation_note
+                    if winners:
+                        reward = c.get("reward", {})
+                        if reward.get("type") == "points":
+                            for uid in winners:
+                                u = _community_user(int(uid)); marker = f"challenge:{c['id']}"
+                                if marker not in u["history"]:
+                                    u["points"] += int(reward.get("amount", 0)); u["history"].append(marker)
+                        elif reward.get("type") in ("badge", "title"):
+                            for uid in winners:
+                                u = _community_user(int(uid)); bucket = "badges" if reward["type"] == "badge" else "titles"
+                                value = f"{c['title']} · {c['id']}"
+                                if value not in u[bucket]: u[bucket].append(value)
+                        penalty = c.get("penalty", {})
+                        if penalty.get("type") == "points" and int(penalty.get("amount", 0)) > 0:
+                            for uid in c.get("participants", {}):
+                                if uid not in winners:
+                                    u = _community_user(int(uid)); marker = f"penalty:{c['id']}"
+                                    if marker not in u["history"]:
+                                        u["points"] = max(0, int(u.get("points", 0)) - int(penalty.get("amount", 0)))
+                                        u["history"].append(marker)
+                    c["ended_at"] = now
+                    COMMUNITY["active_challenge"] = None
+                    COMMUNITY["history"].append({"type": "challenge_auto_ended", "id": c["id"], "at": now, "status": c["status"]})
+                    save_community_state()
+                    result = f"⏰ چالش به پایان رسید: {c['title']}\nوضعیت: {c['status']}\n{c.get('result_note', '')}"
+                    if winners: result += "\nبرندگان: " + ", ".join(winners)
+                    await notify(OWNER_ID, result)
+                key = COMMUNITY.get("active_event")
+                ev = COMMUNITY.get("events", {}).get(key) if key else None
+                if ev and ev.get("status") == "active" and ev.get("ends_at") and now >= float(ev["ends_at"]):
+                    ev["status"] = "ended"; ev["ended_at"] = now; COMMUNITY["active_event"] = None
+                    COMMUNITY["history"].append({"type": "event_auto_ended", "id": key, "at": now})
+                    save_community_state(); await notify(OWNER_ID, f"⏰ ایونت {ev.get('name')} به پایان رسید.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            print("[COMMUNITY WATCHER ERROR]", repr(error))
+        await asyncio.sleep(30)
+async def _handle_community_callback_unlocked(event, user_id, action, argument):
+    role = role_of(user_id)
+    is_owner = role == "owner"
+    if action in ("ch_menu", "ch_propose", "ch_random", "ch_active", "ch_history", "ch_activate", "ch_stop"):
+        if not is_owner:
+            return "⛔ مدیریت چالش‌ها فقط در اختیار مالک است."
+        if action == "ch_menu":
+            t, r = owner_challenge_panel()
+            await show(event, t, r); return None
+        if action in ("ch_propose", "ch_random"):
+            proposals = generate_unique_challenges(3 if action == "ch_propose" else 1)
+            if not proposals:
+                return "فعلاً ترکیب تازه‌ای پیدا نشد؛ دوباره امتحان کن."
+            COMMUNITY["proposals"] = {c["id"]: c for c in proposals}
+            save_community_state()
+            if action == "ch_random":
+                c = proposals[0]
+                t = "🎲 پیشنهاد تصادفی آماده شد:\n\n" + challenge_card(c)
+                r = [[Button.inline("✅ فعال‌سازی این چالش", data=f"ch_activate:{c['id']}".encode())],
+                     [Button.inline("🔄 پیشنهاد دیگری", data=b"ch_random")],
+                     [Button.inline("⬅️ بازگشت", data=b"ch_menu")]]
+            else:
+                t, r = proposal_panel(proposals)
+            await show(event, t, r); return None
+        if action == "ch_activate":
+            c = COMMUNITY["proposals"].get(argument)
+            if not c:
+                return "این پیشنهاد منقضی شده است؛ پیشنهادهای تازه بساز."
+            active_id = COMMUNITY.get("active_challenge")
+            active = COMMUNITY["challenges"].get(active_id) if active_id else None
+            if active and active.get("status") == "active":
+                return "ابتدا چالش فعلی را پایان بده یا متوقف کن."
+            c["status"] = "active"
+            c["starts_at"] = time.time()
+            c["ends_at"] = c["starts_at"] + int(c["duration_hours"]) * 3600
+            c["participants"] = {}
+            COMMUNITY["challenges"][c["id"]] = c
+            COMMUNITY["active_challenge"] = c["id"]
+            COMMUNITY["history"].append({"type": "challenge_activated", "id": c["id"], "at": time.time(), "by": int(user_id)})
+            save_community_state()
+            await notify(OWNER_ID, "🏆 چالش جدید فعال شد:\n\n" + challenge_card(c))
+            t, r = owner_challenge_panel()
+            await show(event, "✅ چالش فعال شد.\n\n" + t, r); return None
+        if action == "ch_active":
+            active_id = COMMUNITY.get("active_challenge")
+            c = COMMUNITY["challenges"].get(active_id) if active_id else None
+            if not c:
+                return "چالش فعالی وجود ندارد."
+            rows = [[Button.inline("🏁 پایان و محاسبه نتیجه", data=f"ch_stop:{c['id']}".encode())],
+                    [Button.inline("⬅️ بازگشت", data=b"ch_menu")]]
+            await show(event, challenge_card(c) + f"\n\nشرکت‌کنندگان: {len(c.get('participants', {}))}", rows); return None
+        if action == "ch_stop":
+            c = COMMUNITY["challenges"].get(argument)
+            if not c or c.get("status") != "active":
+                return "چالش فعال پیدا نشد."
+            winners, evaluation_note = evaluate_challenge_result(c)
+            c["status"] = "completed" if winners else "ended_no_winner"
+            c["winners"] = winners
+            c["result_note"] = evaluation_note
+            if winners:
+                reward = c.get("reward", {})
+                if reward.get("type") == "points":
+                    for uid in winners:
+                        u = _community_user(int(uid)); marker = f"challenge:{c['id']}"
+                        if marker not in u["history"]:
+                            u["points"] += int(reward.get("amount", 0)); u["history"].append(marker)
+                elif reward.get("type") in ("badge", "title"):
+                    for uid in winners:
+                        u = _community_user(int(uid))
+                        bucket = "badges" if reward["type"] == "badge" else "titles"
+                        value = f"{c['title']} · {c['id']}"
+                        if value not in u[bucket]: u[bucket].append(value)
+                penalty = c.get("penalty", {})
+                if penalty.get("type") == "points" and int(penalty.get("amount", 0)) > 0:
+                    for uid in c.get("participants", {}):
+                        if uid not in winners:
+                            u = _community_user(int(uid)); marker = f"penalty:{c['id']}"
+                            if marker not in u["history"]:
+                                u["points"] = max(0, int(u.get("points", 0)) - int(penalty.get("amount", 0)))
+                                u["history"].append(marker)
+            c["ended_at"] = time.time()
+            COMMUNITY["active_challenge"] = None
+            COMMUNITY["history"].append({"type": "challenge_ended", "id": c["id"], "at": time.time(), "status": c["status"]})
+            save_community_state()
+            summary = f"🏁 نتیجه چالش: {c['title']}\nوضعیت: {c['status']}\n{c.get('result_note', '')}"
+            if winners: summary += "\nبرندگان: " + ", ".join(winners)
+            await notify(OWNER_ID, summary)
+            await show(event, summary, [[Button.inline("⬅️ مدیریت چالش‌ها", data=b"ch_menu")]])
+            return None
+        if action == "ch_history":
+            items = COMMUNITY.get("history", [])[-15:]
+            text = "📚 تاریخچه چالش‌ها\n━━━━━━━━━━━━━━━━━━\n"
+            text += "\n".join(f"• {x.get('type')} · {x.get('id')} · {datetime.fromtimestamp(x.get('at', time.time())).strftime('%m-%d %H:%M')}" for x in items if str(x.get("type", "")).startswith("challenge")) or "هنوز سابقه‌ای ثبت نشده است."
+            await show(event, text, [[Button.inline("⬅️ بازگشت", data=b"ch_menu")]]); return None
+    if action in ("ch_join", "ch_checkin", "ev_current"):
+        if action == "ev_current":
+            await show(event, current_event_text(), [[Button.inline("⬅️ بازگشت", data=b"ch_user")]])
+            return None
+        c = COMMUNITY["challenges"].get(argument)
+        if not c or c.get("status") != "active":
+            return "این چالش دیگر فعال نیست."
+        uid = str(int(user_id))
+        if action == "ch_join":
+            if uid in c["participants"]:
+                return "قبلاً در این چالش شرکت کرده‌ای."
+            if len(c["participants"]) >= int(c["max_participants"]):
+                return "ظرفیت این چالش تکمیل شده است."
+            c["participants"][uid] = {"joined_at": time.time(), "score": 0, "checkins": [], "stages": []}
+            save_community_state()
+            await notify(OWNER_ID, f"🙋 کاربر {user_id} به چالش «{c['title']}» پیوست.")
+            t, r = user_challenge_panel(user_id)
+            await show(event, "✅ با موفقیت به چالش پیوستی.\n\n" + t, r); return None
+        participant = c["participants"].get(uid)
+        if not participant:
+            return "ابتدا باید در چالش شرکت کنی."
+        if time.time() > c.get("ends_at", 0):
+            return "زمان چالش تمام شده؛ منتظر اعلام نتیجه باش."
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if today in participant.get("checkins", []):
+            return "امروز قبلاً فعالیتت ثبت شده است."
+        participant.setdefault("checkins", []).append(today)
+        participant["score"] = int(participant.get("score", 0)) + 1
+        if participant["score"] >= int(c.get("target", 1)) and not participant.get("reached_target_at"):
+            participant["reached_target_at"] = time.time()
+        save_community_state()
+        t, r = user_challenge_panel(user_id)
+        await show(event, "✅ فعالیت امروز ثبت شد و ۱ امتیاز گرفتی.\n\n" + t, r); return None
+    if action in ("fe_menu", "fe_create", "fe_status", "fe_stop"):
+        if not is_owner:
+            return "⛔ مدیریت جشنواره‌ها فقط در اختیار مالک است."
+        if action == "fe_menu":
+            t, r = owner_festival_panel(); await show(event, t, r); return None
+        if action == "fe_create":
+            stages = []
+            for index in range(3):
+                stage = generate_challenge()
+                stage["status"] = "festival_stage_template"
+                stages.append({"number": index + 1, "title": stage["title"], "objective": stage["description"], "difficulty": stage["difficulty"], "duration_hours": stage["duration_hours"], "target": stage["target"]})
+            fid = uuid.uuid4().hex[:10]
+            festival = {"id": fid, "name": "جشنواره ترکیبی Mafia Empire", "status": "active", "created_at": time.time(), "created_by": int(user_id), "stages": stages, "current_stage": 1, "note": "مراحل به‌صورت قالب پیشنهادی ساخته شده‌اند؛ ارزیابی خودکار مرحله‌ای در نسخه فعلی به داده اختصاصی بازی متصل نیست."}
+            COMMUNITY["festivals"][fid] = festival
+            save_community_state()
+            body = "🎊 جشنواره ساخته و فعال شد\n━━━━━━━━━━━━━━━━━━\n" + festival["name"] + "\n"
+            for st in stages:
+                body += f"\nمرحله {st['number']}: {st['title']}\nهدف: {st['objective']}\nسختی: {st['difficulty']} · مدت: {st['duration_hours']} ساعت"
+            body += "\n\n" + festival["note"]
+            await show(event, body, [[Button.inline("📋 مدیریت جشنواره", data=b"fe_status")], [Button.inline("⬅️ بازگشت", data=b"fe_menu")]])
+            return None
+        active = [f for f in COMMUNITY.get("festivals", {}).values() if f.get("status") == "active"]
+        if not active:
+            return "جشنواره فعالی وجود ندارد."
+        festival = active[-1]
+        if action == "fe_stop":
+            festival["status"] = "ended"; festival["ended_at"] = time.time(); save_community_state()
+            t, r = owner_festival_panel(); await show(event, "⛔ جشنواره پایان یافت.\n\n" + t, r); return None
+        body = f"🎊 {festival['name']}\nوضعیت: {festival['status']}\nمراحل: {len(festival['stages'])}\n"
+        for st in festival["stages"]:
+            body += f"\nمرحله {st['number']}: {st['title']} · {st['difficulty']} · {st['duration_hours']} ساعت"
+        await show(event, body, [[Button.inline("⛔ پایان جشنواره", data=b"fe_stop")], [Button.inline("⬅️ بازگشت", data=b"fe_menu")]])
+        return None
+
+    if action in ("ev_menu", "ev_toggle", "ev_stop", "ev_history"):
+        if not is_owner:
+            return "⛔ مدیریت ایونت‌ها فقط در اختیار مالک است."
+        if action == "ev_menu":
+            t, r = owner_event_panel()
+            await show(event, t, r); return None
+        if action == "ev_toggle":
+            preset = EVENT_PRESETS.get(argument)
+            if not preset:
+                return "ایونت ناشناخته است."
+            current = COMMUNITY.get("active_event")
+            if current and current != argument:
+                old = COMMUNITY["events"].get(current, {})
+                old["status"] = "archived"
+                old["ended_at"] = time.time()
+            state = dict(preset)
+            state.update({
+                "id": argument, "status": "active",
+                "started_at": time.time(), "ended_at": None,
+                "activated_by": int(user_id),
+                "economic_effect": "فقط امتیاز و نشان داخلی؛ تغییر منابع واقعی بازی تا اتصال به داده و مکانیزم معتبر بازی غیرفعال است.",
+            })
+            COMMUNITY["events"][argument] = state
+            COMMUNITY["active_event"] = argument
+            COMMUNITY["history"].append({"type": "event_activated", "id": argument, "at": time.time()})
+            save_community_state()
+            await notify(OWNER_ID, f"🎉 ایونت {preset['name']} فعال شد.\nتم: {preset['theme']}")
+            t, r = owner_event_panel()
+            await show(event, "✅ ایونت فعال شد.\n\n" + t, r); return None
+        if action == "ev_stop":
+            key = COMMUNITY.get("active_event")
+            if not key:
+                return "ایونت فعالی وجود ندارد."
+            COMMUNITY["events"].setdefault(key, {})["status"] = "ended"
+            COMMUNITY["events"][key]["ended_at"] = time.time()
+            COMMUNITY["active_event"] = None
+            COMMUNITY["history"].append({"type": "event_ended", "id": key, "at": time.time()})
+            save_community_state()
+            t, r = owner_event_panel()
+            await show(event, "⛔ ایونت پایان یافت.\n\n" + t, r); return None
+        if action == "ev_history":
+            items = [x for x in COMMUNITY.get("history", []) if str(x.get("type", "")).startswith("event")][-15:]
+            text = "📜 تاریخچه ایونت‌ها\n━━━━━━━━━━━━━━━━━━\n"
+            text += "\n".join(f"• {x.get('id')} · {x.get('type')}" for x in items) or "هنوز ایونتی ثبت نشده است."
+            await show(event, text, [[Button.inline("⬅️ بازگشت", data=b"ev_menu")]]); return None
+    if action == "ch_user":
+        t, r = user_challenge_panel(user_id)
+        await show(event, t, r); return None
+    return None
+
+
+async def handle_community_callback(event, user_id, action, argument):
+    # Serialize state-changing actions from concurrent Telegram callbacks.
+    async with COMMUNITY_LOCK:
+        return await _handle_community_callback_unlocked(event, user_id, action, argument)
 
 
 # ---------------------------------------------------------
@@ -5434,6 +6099,8 @@ def owner_menu():
         [Button.inline("⚙️ پنل سلف من", data=b"spm")],
         [Button.inline("🔐 درخواست‌های رضایت", data=b"ac_list")],
         [Button.inline("👥 پنل دیگران", data=b"ac_others")],
+        [Button.inline("🏆 مدیریت چالش‌ها", data=b"ch_menu")],
+        [Button.inline("🎉 جشنواره‌ها و ایونت‌ها", data=b"ev_menu")],
         [Button.inline("🧪 فعال‌کردن حالت تست کاربر عادی", data=b"testmode")],
         [Button.inline(global_label, data=b"gtog")]
     ]
@@ -5462,7 +6129,12 @@ def menu_for(user_id):
     if role == "admin":
         return admin_menu(user_id)
 
-    return user_menu(user_id)
+    text, rows = user_menu(user_id)
+    if COMMUNITY.get("active_event"):
+        active_event = COMMUNITY["events"].get(COMMUNITY["active_event"], {})
+        if active_event.get("status") == "active":
+            text += f"\n\n🎉 ایونت فعال: {active_event.get('name')} {active_event.get('theme', '')}"
+    return text, rows
 
 
 def accounts_panel():
@@ -7092,6 +7764,10 @@ async def attempt_code(event, user_id, code):
 async def dispatch_callback(event, user_id, action, argument):
 
     """اگر رشته‌ای برگرداند، به‌صورت هشدار به کاربر نشان داده می‌شود."""
+
+    if action.startswith(("ch_", "ev_", "fe_")):
+        result = await handle_community_callback(event, user_id, action, argument)
+        return result
 
     if action == "supportapp":
         await send_support_webapp_button(user_id)
@@ -9563,6 +10239,7 @@ async def main():
 
     watcher = asyncio.create_task(expiry_watcher())
     backup_task = asyncio.create_task(auto_backup_loop())
+    community_task = asyncio.create_task(community_watcher())
     web_runner = await start_support_web_server()
 
     message = (
@@ -9607,6 +10284,7 @@ async def main():
 
         watcher.cancel()
         backup_task.cancel()
+        community_task.cancel()
         await web_runner.cleanup()
 
 
