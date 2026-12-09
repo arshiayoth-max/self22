@@ -579,8 +579,11 @@ def get_owner_user_client():
 
 
 class ProxyFinder:
-    def __init__(self, state):
+    def __init__(self, state, bot=None, owner_id=None, engine=None):
         self.state = state
+        self.bot = bot
+        self.owner_id = int(owner_id) if owner_id is not None else None
+        self.engine = engine
         self.lock = asyncio.Lock()
 
     def cfg(self):
@@ -588,6 +591,12 @@ class ProxyFinder:
         cfg.setdefault("results", [])
         cfg.setdefault("last_scan", 0)
         cfg.setdefault("last_error", "")
+        cfg.setdefault("publish_enabled", False)
+        cfg.setdefault("publish_interval", 900)
+        cfg.setdefault("last_publish", 0)
+        cfg["publish_interval"] = max(300, min(86400, int(cfg.get("publish_interval", 900) or 900)))
+        cfg["publish_enabled"] = bool(cfg.get("publish_enabled", False))
+        cfg["last_publish"] = float(cfg.get("last_publish", 0) or 0)
         cfg["results"] = cfg["results"][:300]
         return cfg
 
@@ -615,19 +624,24 @@ class ProxyFinder:
                     q = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
                     host, port, secret = q.get("server", [""])[0], int(q.get("port", [0])[0]), q.get("secret", [""])[0]
                     kind = "MTProto"
+                    username, password = "", ""
                 elif raw.startswith("socks5://"):
                     u = urllib.parse.urlparse(raw)
                     host, port, secret, kind = u.hostname or "", u.port or 0, "", "SOCKS5"
+                    username = urllib.parse.unquote(u.username or "")
+                    password = urllib.parse.unquote(u.password or "")
                 else:
                     u = urllib.parse.urlparse(raw)
                     host, port, secret, kind = u.hostname or "", u.port or 0, urllib.parse.parse_qs(u.query).get("secret", [""])[0], "MTProto"
+                    username, password = "", ""
                 if host and 1 <= port <= 65535:
-                    parsed.append({"type": kind, "host": host, "port": port, "secret": secret, "source": "public"})
+                    parsed.append({"type": kind, "host": host, "port": port, "secret": secret,
+                                   "username": username, "password": password, "source": "public"})
             except Exception:
                 continue
         unique = {}
         for item in parsed:
-            key = (item["type"], item["host"].lower(), item["port"], item["secret"])
+            key = (item["type"], item["host"].lower(), item["port"], item["secret"], item.get("username", ""), item.get("password", ""))
             unique[key] = item
         return list(unique.values())
 
@@ -712,6 +726,127 @@ class ProxyFinder:
         except Exception:
             return None
 
+    @staticmethod
+    def connection_url(item):
+        host = str(item.get("host", ""))
+        port = int(item.get("port", 0))
+        if item.get("type") == "MTProto":
+            query = urllib.parse.urlencode({"server": host, "port": port, "secret": str(item.get("secret", ""))})
+            return "https://t.me/proxy?" + query
+        query = {"server": host, "port": port}
+        if item.get("username"):
+            query["user"] = str(item["username"])
+        if item.get("password"):
+            query["pass"] = str(item["password"])
+        return "tg://socks?" + urllib.parse.urlencode(query)
+
+    async def retest_best(self, limit=15):
+        """Re-test every stored candidate immediately before publishing; return fastest N."""
+        cfg = self.cfg()
+        if self.lock.locked():
+            return [], {"busy": True, "tested": 0}
+        candidates = list(cfg.get("results", []))
+        if not candidates:
+            scan_result = await self.scan()
+            if scan_result.get("busy"):
+                return [], {"busy": True, "tested": 0}
+            candidates = list(self.cfg().get("results", []))
+        semaphore = asyncio.Semaphore(30)
+
+        async def guarded_test(item):
+            async with semaphore:
+                return await self._test_one(item)
+
+        tested = await asyncio.gather(*(guarded_test(item) for item in candidates), return_exceptions=True)
+        valid = [x for x in tested if isinstance(x, dict)]
+        valid.sort(key=lambda x: float(x.get("latency_ms", 10**9)))
+        best = valid[:max(1, min(15, int(limit)))]
+        cfg["results"] = valid[:100]
+        cfg["last_retest"] = int(time.time())
+        return best, {"busy": False, "tested": len(candidates), "available": len(valid)}
+
+    def _proxy_posts(self, items):
+        stamp = datetime.now().strftime("%Y/%m/%d  %H:%M:%S")
+        header = [
+            "🚀 <b>فهرست ۱۵ پروکسی برتر تلگرام</b>",
+            "<i>مرتب‌شده بر اساس کمترین زمان پاسخ</i>",
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            f"🕒 <code>{stamp}</code>",
+            f"📡 تعداد پروکسی‌های انتخاب‌شده: <b>{len(items)}</b>",
+            "",
+        ]
+        footer = [
+            "<i>پینگ، زمان برقراری اتصال TCP تا سرور است؛ تضمین‌کنندهٔ سرعت اینترنت، حریم خصوصی یا پایداری بلندمدت نیست.</i>",
+            "<i>پیش از انتشار، همهٔ گزینه‌های ذخیره‌شده دوباره آزمایش شده‌اند.</i>",
+        ]
+        posts = []
+        current_lines = list(header)
+        current_buttons = []
+        for index, item in enumerate(items, 1):
+            host = html.escape(str(item.get("host", "—")))
+            port = int(item.get("port", 0))
+            kind = html.escape(str(item.get("type", "Proxy")))
+            ping = float(item.get("latency_ms", 0))
+            link = self.connection_url(item)
+            block = [
+                f"<b>#{index:02d}  {kind} | {host}</b>",
+                f"🔌 پورت: <code>{port}</code>   ⚡ پینگ TCP: <b>{ping:.1f} ms</b>",
+            ]
+            if item.get("type") == "MTProto":
+                block.append("🔐 رمز/Secret: <code>" + html.escape(str(item.get("secret") or "—")) + "</code>")
+            else:
+                block.append("👤 نام کاربری: <code>" + html.escape(str(item.get("username") or "—")) + "</code>")
+                block.append("🔐 رمز عبور: <code>" + html.escape(str(item.get("password") or "—")) + "</code>")
+            block.extend([
+                f'🔗 لینک اتصال: <a href="{html.escape(link, quote=True)}">{html.escape(link)}</a>',
+                "━━━━━━━━━━━━━━━━━━━━━━",
+                "",
+            ])
+            candidate = "\n".join(current_lines + block + footer)
+            if current_buttons and len(candidate) > 3500:
+                posts.append(("\n".join(current_lines + footer), current_buttons))
+                current_lines = list(header)
+                current_buttons = []
+            current_lines.extend(block)
+            current_buttons.append([Button.url(f"🔗 اتصال به پروکسی #{index:02d}", link)])
+        if current_buttons:
+            posts.append(("\n".join(current_lines + footer), current_buttons))
+        return posts
+
+    async def publish_best(self):
+        if self.bot is None or self.engine is None:
+            return {"sent": 0, "failed": 0, "reason": "publisher_not_configured"}
+        best, test_info = await self.retest_best(15)
+        if test_info.get("busy"):
+            return {"sent": 0, "failed": 0, "reason": "scan_busy"}
+        if not best:
+            return {"sent": 0, "failed": 0, "tested": test_info.get("tested", 0), "reason": "no_working_proxies"}
+        cfg = self.engine.cfg()
+        mode = cfg.get("publish_mode", "owner")
+        destinations = []
+        if mode in ("owner", "both") and self.owner_id:
+            destinations.append((self.owner_id, "پیوی مالک"))
+        if mode in ("targets", "both"):
+            destinations.extend((int(x["peer_id"]), x.get("title") or str(x["peer_id"])) for x in cfg.get("publish_targets", []))
+        if not destinations:
+            return {"sent": 0, "failed": 0, "tested": test_info.get("tested", 0), "reason": "no_destinations"}
+        posts = self._proxy_posts(best)
+        sent = failed = 0
+        for peer_id, title in destinations:
+            destination_ok = True
+            for message, buttons in posts:
+                try:
+                    await self.bot.send_message(peer_id, message, buttons=buttons, parse_mode="html", link_preview=False)
+                    sent += 1
+                except Exception as exc:
+                    failed += 1
+                    destination_ok = False
+                    print("[PROXY FINDER PUBLISH ERROR]", str(peer_id), title, type(exc).__name__, str(exc)[:300])
+                    break
+        return {"sent": sent, "failed": failed, "tested": test_info.get("tested", 0),
+                "available": len(best), "posts_per_destination": len(posts),
+                "reason": None if sent else "send_failed"}
+
     async def scan(self):
         if self.lock.locked():
             return {"busy": True, "tested": 0, "found": 0}
@@ -729,7 +864,7 @@ class ProxyFinder:
                 print("[PROXY FINDER WEB]", type(exc).__name__, str(exc)[:200])
             unique = {}
             for item in telegram + web:
-                key = (item["type"], item["host"].lower(), item["port"], item["secret"])
+                key = (item["type"], item["host"].lower(), item["port"], item["secret"], item.get("username", ""), item.get("password", ""))
                 unique[key] = item
             candidates = list(unique.values())[:150]
             tested = await asyncio.gather(*(self._test_one(x) for x in candidates))
@@ -879,8 +1014,14 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
                 "\nآزمایش فعلی، دسترسی TCP به میزبان و پورت را می‌سنجد؛ تضمین‌کنندهٔ کارکرد کامل پروتکل یا امنیت ارائه‌دهنده نیست.")
         if cfgf.get("last_error"):
             text += "\n\n⚠️ " + html.escape(cfgf["last_error"])
+        text += ("\nانتشار خودکار پروکسی‌ها: " + ("🟢 فعال" if cfgf.get("publish_enabled") else "🔴 غیرفعال") +
+                 f"\nفاصله انتشار: هر {int(cfgf.get('publish_interval', 900)) // 60} دقیقه")
         rows = [[Button.inline("🔎 جست‌وجو و آزمایش منابع", data=b"proxy_finder_scan")],
-                [Button.inline("📋 نمایش بهترین نتایج", data=b"proxy_finder_results")],
+                [Button.inline("📋 نمایش ۱۵ نتیجه برتر", data=b"proxy_finder_results")],
+                [Button.inline("📣 انتشار ۱۵ پروکسی برتر همین الان", data=b"proxy_finder_publish_now")],
+                [Button.inline("🟢 فعال‌کردن انتشار خودکار" if not cfgf.get("publish_enabled") else "🔴 خاموش‌کردن انتشار خودکار", data=b"proxy_finder_publish_toggle")],
+                [Button.inline("⏱ هر ۵ دقیقه", data=b"proxy_finder_publish_interval:300"), Button.inline("⏱ هر ۱۵ دقیقه", data=b"proxy_finder_publish_interval:900")],
+                [Button.inline("⏱ هر ۳۰ دقیقه", data=b"proxy_finder_publish_interval:1800"), Button.inline("⏱ هر ۱ ساعت", data=b"proxy_finder_publish_interval:3600")],
                 [Button.inline("🧹 پاک‌کردن نتایج", data=b"proxy_finder_clear")],
                 [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")]]
         await show(event, text, rows); return None
@@ -902,14 +1043,46 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         lines = ["🛰️ <b>پروکسی‌های دارای پاسخ TCP</b>", "━━━━━━━━━━━━━━━━━━"]
         for i, item in enumerate(items[:15], 1):
             endpoint = f"{item['host']}:{item['port']}"
-            lines.append(f"{i}. <b>{item['type']}</b> — <code>{html.escape(endpoint)}</code> — {item['latency_ms']} ms")
-            if item.get("secret"):
-                lines.append("   secret: <code>" + html.escape(item["secret"][:80]) + "</code>")
+            lines.append(f"{i}. <b>{item['type']}</b> — <code>{html.escape(endpoint)}</code> — {float(item['latency_ms']):.1f} ms")
+            if item.get("type") == "MTProto" and item.get("secret"):
+                lines.append("   رمز: <code>" + html.escape(str(item["secret"])[:120]) + "</code>")
+            elif item.get("type") == "SOCKS5":
+                lines.append("   نام کاربری: <code>" + html.escape(str(item.get("username") or "—")) + "</code> | رمز: <code>" + html.escape(str(item.get("password") or "—")) + "</code>")
+            lines.append(f'   <a href="{html.escape(PROXYFINDER.connection_url(item), quote=True)}">لینک اتصال</a>')
         if not items:
             lines.append("هنوز نتیجه‌ای نیست؛ ابتدا جست‌وجو را اجرا کن.")
         lines.append("\n⚠️ TCP_OK فقط یعنی پورت پاسخ داده؛ کیفیت، پایداری، حریم خصوصی و کارکرد واقعی پروکسی تأیید نشده است.")
         await show(event, "\n".join(lines), [[Button.inline("🔄 جست‌وجوی دوباره", data=b"proxy_finder_scan")], [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
         return None
+    if action == "proxy_finder_publish_now":
+        if PROXYFINDER is None:
+            return "ماژول کشف پروکسی آماده نیست."
+        await event.answer("در حال آزمایش مجدد و مرتب‌سازی ۱۵ پروکسی برتر…", alert=False)
+        result = await PROXYFINDER.publish_best()
+        save_state()
+        if result.get("reason") == "no_working_proxies":
+            note = "⚠️ پس از آزمایش مجدد، پروکسی قابل‌انتشاری پیدا نشد. ابتدا جست‌وجو را اجرا کن."
+        elif result.get("reason") == "no_destinations":
+            note = "⚠️ مقصد انتشار تنظیم نشده است؛ حالت انتشار و مقصدها را در تنظیمات انتشار مشخص کن."
+        else:
+            note = (f"📣 نتیجه انتشار پروکسی‌ها\nآزمایش‌شده: {result.get('tested', 0)}\n"
+                    f"انتخاب‌شده: {result.get('available', 0)}\nارسال موفق: {result.get('sent', 0)}\nناموفق: {result.get('failed', 0)}")
+        await show(event, note, [[Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        return None
+    if action == "proxy_finder_publish_toggle":
+        if PROXYFINDER:
+            fcfg = PROXYFINDER.cfg()
+            fcfg["publish_enabled"] = not fcfg.get("publish_enabled", False)
+            save_state()
+        return await proxy_owner_callback(event, user_id, "proxy_finder", None, engine, state, owner_id, flows, clear_flow, show, save_state)
+    if action == "proxy_finder_publish_interval":
+        if PROXYFINDER:
+            try:
+                PROXYFINDER.cfg()["publish_interval"] = max(300, min(86400, int(argument or 900)))
+                save_state()
+            except (TypeError, ValueError):
+                pass
+        return await proxy_owner_callback(event, user_id, "proxy_finder", None, engine, state, owner_id, flows, clear_flow, show, save_state)
     if action == "proxy_finder_clear":
         if PROXYFINDER:
             PROXYFINDER.cfg()["results"] = []
@@ -1061,6 +1234,16 @@ async def proxy_background_loop(engine, state, save_state):
                 print("[SERVICEWATCH PUBLISH ERROR]", type(exc).__name__)
             cfg["last_publish"] = time.time()
             state["servicewatch"] = cfg
+        if PROXYFINDER is not None:
+            fcfg = PROXYFINDER.cfg()
+            now = time.time()
+            if fcfg.get("publish_enabled") and now - fcfg.get("last_publish", 0) >= fcfg.get("publish_interval", 900):
+                try:
+                    result = await PROXYFINDER.publish_best()
+                    print("[PROXY FINDER AUTO PUBLISH]", result)
+                except Exception as exc:
+                    print("[PROXY FINDER AUTO PUBLISH ERROR]", type(exc).__name__, str(exc)[:250])
+                fcfg["last_publish"] = time.time()
         save_state()
         await asyncio.sleep(15)
 
@@ -12252,7 +12435,7 @@ async def main():
 
     global PROXYHUNTER, PROXYFINDER
     PROXYHUNTER = ProxyHunter(DATA_DIR, STATE, bot, OWNER_ID)
-    PROXYFINDER = ProxyFinder(STATE)
+    PROXYFINDER = ProxyFinder(STATE, bot=bot, owner_id=OWNER_ID, engine=PROXYHUNTER)
     proxy_task = asyncio.create_task(proxy_background_loop(PROXYHUNTER, STATE, save_bot_state))
 
     broken = []
