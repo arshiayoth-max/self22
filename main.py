@@ -23,7 +23,7 @@ from aiohttp import ClientSession, web
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from telethon import TelegramClient, events, connection, Button, utils
+from telethon import TelegramClient, events, connection, Button, utils, functions
 from telethon.sessions import StringSession
 from cryptography.fernet import Fernet
 
@@ -62,6 +62,8 @@ DEFAULT_PROXY_CONFIG = {
     "publish_targets": [],
     "last_publish": 0,
     "last_scan": 0,
+    "auto_discovery": True,
+    "last_discovery": 0,
 }
 
 
@@ -96,6 +98,8 @@ def proxy_config(state):
     cfg["publish_enabled"] = bool(cfg.get("publish_enabled", False))
     cfg["last_publish"] = float(cfg.get("last_publish", 0) or 0)
     cfg["last_scan"] = float(cfg.get("last_scan", 0) or 0)
+    cfg["auto_discovery"] = bool(cfg.get("auto_discovery", True))
+    cfg["last_discovery"] = float(cfg.get("last_discovery", 0) or 0)
     return cfg
 
 
@@ -172,6 +176,72 @@ class ProxyHunter:
         cfg["sources"].append({"kind": kind, "value": value, "title": str(title or value)[:120], "enabled": True})
         self.state["servicewatch"] = cfg
         return sid
+
+    async def discover_public_persian_status_channels(self):
+        """Discover public Persian Telegram channels about service/outage status only.
+
+        This intentionally does not search for, read, extract, validate, rank, or
+        distribute proxy/VPN configurations. Only public channels with Persian
+        titles and status/outage terminology are eligible.
+        """
+        cfg = self.cfg()
+        if len(cfg["sources"]) >= 300:
+            return {"added": 0, "found": 0, "reason": "capacity"}
+
+        queries = (
+            "اختلال اینترنت", "وضعیت سرویس", "قطعی سرویس", "اطلاعیه اختلال",
+            "اختلال شبکه", "وضعیت سامانه", "قطعی سامانه", "اطلاعیه خدمات"
+        )
+        status_terms = (
+            "اختلال", "قطعی", "وضعیت", "اطلاعیه", "پایداری", "سرویس",
+            "سامانه", "شبکه", "پشتیبانی", "status", "outage", "service"
+        )
+        excluded_terms = (
+            "پروکسی", "فیلترشکن", "وی پی ان", "vpn", "proxy", "v2ray",
+            "کانفیگ", "config", "تونل", "فیلتر شکن"
+        )
+        persian_re = re.compile(r"[\u0600-\u06FF]")
+        existing = {str(x.get("value", "")).lower() for x in cfg["sources"] if x.get("kind") == "telegram"}
+        discovered = {}
+
+        for query in queries:
+            try:
+                result = await asyncio.wait_for(
+                    self.bot(functions.contacts.SearchRequest(q=query, limit=30)), timeout=20
+                )
+            except Exception as exc:
+                print("[SERVICEWATCH DISCOVERY QUERY ERROR]", query, type(exc).__name__)
+                continue
+            for chat in getattr(result, "chats", []) or []:
+                username = getattr(chat, "username", None)
+                title = str(getattr(chat, "title", "") or "").strip()
+                if not username or not title or not persian_re.search(title):
+                    continue
+                # Restrict discovery to public broadcast channels, not users or private chats.
+                if not bool(getattr(chat, "broadcast", False)):
+                    continue
+                normalized = (title + " " + str(username)).casefold()
+                if any(term.casefold() in normalized for term in excluded_terms):
+                    continue
+                if not any(term.casefold() in normalized for term in status_terms):
+                    continue
+                value = "@" + username
+                if value.lower() in existing:
+                    continue
+                discovered[value.lower()] = {"kind": "telegram", "value": value,
+                    "title": title[:120], "enabled": True, "discovered_by": "auto_fa_status"}
+
+        added = 0
+        for key, item in discovered.items():
+            if len(cfg["sources"]) >= 300:
+                break
+            if key not in existing:
+                cfg["sources"].append(item)
+                existing.add(key)
+                added += 1
+        cfg["last_discovery"] = time.time()
+        self.state["servicewatch"] = cfg
+        return {"added": added, "found": len(discovered), "reason": None}
 
     def remove_source(self, index):
         cfg = self.cfg()
@@ -407,6 +477,7 @@ def proxy_sources_panel(engine):
         lines.append(f"… و {len(sources)-30} منبع دیگر")
     rows = [
         [Button.inline("➕ افزودن وب‌سایت", data=b"proxy_addsource"), Button.inline("➕ افزودن کانال تلگرام", data=b"proxy_addtelegram")],
+        [Button.inline("🇮🇷 کشف خودکار کانال‌های عمومی فارسی", data=b"proxy_discover_fa")],
         [Button.inline("🔎 بررسی همه منابع", data=b"proxy_scan")],
     ]
     for i, item in enumerate(sources[:20]):
@@ -494,6 +565,15 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         return None
     if action == "proxy_sources":
         text, rows = proxy_sources_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_discover_fa":
+        await event.answer("در حال جست‌وجوی کانال‌های عمومی فارسیِ اطلاع‌رسانی وضعیت و اختلال…", alert=False)
+        result = await engine.discover_public_persian_status_channels()
+        save_state()
+        text, rows = proxy_sources_panel(engine)
+        note = (f"🇮🇷 کشف خودکار تمام شد\nنتایج واجد شرایط: {result['found']}\nمنابع تازه اضافه‌شده: {result['added']}\n"
+                "فقط کانال عمومی با عنوان فارسی و نشانه‌های اطلاع‌رسانی وضعیت پذیرفته می‌شود؛ منابع مرتبط با پروکسی/VPN کنار گذاشته می‌شوند.\n\n")
+        await show(event, note + text, rows)
+        return None
     if action == "proxy_discover":
         result = await engine.scan(notify=False); save_state()
         text, rows = proxy_sources_panel(engine)
@@ -570,6 +650,15 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
 async def proxy_background_loop(engine, state, save_state):
     last_scan = 0.0
     while True:
+        cfg = engine.cfg()
+        now = time.time()
+        if cfg.get("auto_discovery", True) and now - cfg.get("last_discovery", 0) >= 6 * 3600:
+            try:
+                discovery = await engine.discover_public_persian_status_channels()
+                if discovery.get("added"):
+                    print("[SERVICEWATCH FA DISCOVERY]", discovery)
+            except Exception as exc:
+                print("[SERVICEWATCH DISCOVERY ERROR]", type(exc).__name__)
         cfg = engine.cfg()
         now = time.time()
         if cfg["enabled"] and cfg["sources"] and now - last_scan >= cfg["interval"]:
