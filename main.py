@@ -18,6 +18,7 @@ import hmac
 import urllib.parse
 import uuid
 import html
+from html.parser import HTMLParser
 
 from aiohttp import ClientSession, web
 from datetime import datetime, timedelta, timezone
@@ -177,71 +178,166 @@ class ProxyHunter:
         self.state["servicewatch"] = cfg
         return sid
 
-    async def discover_public_persian_status_channels(self):
-        """Discover public Persian Telegram channels about service/outage status only.
+    async def _search_web_status_pages(self, session, query, limit=12):
+        """Search public web results for official service-status pages only."""
+        search_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
+        try:
+            async with session.get(search_url, allow_redirects=True) as response:
+                if response.status != 200:
+                    return []
+                body = await response.text(errors="ignore")
+        except Exception as exc:
+            print("[SERVICEWATCH WEB DISCOVERY ERROR]", type(exc).__name__)
+            return []
 
-        This intentionally does not search for, read, extract, validate, rank, or
-        distribute proxy/VPN configurations. Only public channels with Persian
-        titles and status/outage terminology are eligible.
+        # DDG result anchors use result__a. Parse href and visible title without
+        # introducing an additional third-party HTML dependency.
+        results = []
+        pattern = re.compile(
+            r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+            re.I | re.S,
+        )
+        for href, raw_title in pattern.findall(body):
+            href = html.unescape(href.strip())
+            title = re.sub(r"<[^>]+>", " ", raw_title)
+            title = re.sub(r"\s+", " ", html.unescape(title)).strip()
+            parsed = urllib.parse.urlparse(href)
+            if "duckduckgo.com/l/?" in href:
+                params = urllib.parse.parse_qs(parsed.query)
+                href = params.get("uddg", [""])[0]
+            href = urllib.parse.urldefrag(href)[0]
+            if not title or not href:
+                continue
+            try:
+                normalized = urllib.parse.urlparse(href)
+                if normalized.scheme not in ("http", "https") or not normalized.hostname:
+                    continue
+                host = normalized.hostname.lower()
+                if any(x in host for x in ("duckduckgo.com", "google.com", "bing.com")):
+                    continue
+                # Keep candidates whose result title or URL indicates a status
+                # page, incident feed, service health page, or uptime dashboard.
+                haystack = (title + " " + href).casefold()
+                if not any(term in haystack for term in (
+                    "status", "statuspage", "incident", "outage", "uptime", "service health",
+                    "وضعیت", "اختلال", "قطعی", "سلامت سرویس", "پایداری"
+                )):
+                    continue
+                results.append((href, title[:120]))
+                if len(results) >= limit:
+                    break
+            except Exception:
+                continue
+        return results
+
+    async def discover_public_status_sources(self):
+        """Discover public multilingual status channels and service-status websites.
+
+        This is a ServiceWatch feature: it only indexes status/outage information
+        sources. It deliberately excludes proxy/VPN/configuration feeds and does
+        not collect or test connection endpoints.
         """
         cfg = self.cfg()
         if len(cfg["sources"]) >= 300:
-            return {"added": 0, "found": 0, "reason": "capacity"}
+            return {"added": 0, "found": 0, "websites": 0, "telegram": 0, "reason": "capacity"}
 
-        queries = (
-            "اختلال اینترنت", "وضعیت سرویس", "قطعی سرویس", "اطلاعیه اختلال",
-            "اختلال شبکه", "وضعیت سامانه", "قطعی سامانه", "اطلاعیه خدمات"
+        status_queries = (
+            # Persian queries
+            "وضعیت سرویس آنلاین", "صفحه وضعیت سرویس", "اطلاعیه اختلال سرویس",
+            "وضعیت سامانه قطعی اختلال", "پایداری خدمات آنلاین",
+            # English queries
+            "official service status page", "service status dashboard",
+            "official outage incident status page", "cloud service uptime status",
+            "website API status incident page",
         )
         status_terms = (
-            "اختلال", "قطعی", "وضعیت", "اطلاعیه", "پایداری", "سرویس",
-            "سامانه", "شبکه", "پشتیبانی", "status", "outage", "service"
+            "status", "outage", "incident", "uptime", "service health", "service status",
+            "وضعیت", "اختلال", "قطعی", "اطلاعیه", "پایداری", "سرویس", "سامانه", "شبکه",
         )
         excluded_terms = (
-            "پروکسی", "فیلترشکن", "وی پی ان", "vpn", "proxy", "v2ray",
-            "کانفیگ", "config", "تونل", "فیلتر شکن"
+            "پروکسی", "فیلترشکن", "وی پی ان", "vpn", "proxy", "v2ray", "کانفیگ",
+            "config", "تونل", "فیلتر شکن", "free proxy", "proxy list",
         )
-        persian_re = re.compile(r"[\u0600-\u06FF]")
-        existing = {str(x.get("value", "")).lower() for x in cfg["sources"] if x.get("kind") == "telegram"}
+        existing = {
+            (str(x.get("kind", "")), str(x.get("value", "")).strip().lower())
+            for x in cfg["sources"]
+        }
         discovered = {}
+        telegram_queries = (
+            "وضعیت سرویس", "اختلال سرویس", "اطلاعیه اختلال", "قطعی سامانه",
+            "وضعیت شبکه", "service status", "service outage", "status updates",
+            "incident updates", "network status", "system status",
+        )
 
-        for query in queries:
+        # Telegram public broadcast channels: Persian and non-Persian titles are
+        # both eligible; requiring Persian text was the main cause of missed hits.
+        for query in telegram_queries:
             try:
                 result = await asyncio.wait_for(
-                    self.bot(functions.contacts.SearchRequest(q=query, limit=30)), timeout=20
+                    self.bot(functions.contacts.SearchRequest(q=query, limit=50)), timeout=20
                 )
             except Exception as exc:
-                print("[SERVICEWATCH DISCOVERY QUERY ERROR]", query, type(exc).__name__)
+                print("[SERVICEWATCH TELEGRAM DISCOVERY ERROR]", query, type(exc).__name__)
                 continue
             for chat in getattr(result, "chats", []) or []:
                 username = getattr(chat, "username", None)
                 title = str(getattr(chat, "title", "") or "").strip()
-                if not username or not title or not persian_re.search(title):
+                if not username or not title or not bool(getattr(chat, "broadcast", False)):
                     continue
-                # Restrict discovery to public broadcast channels, not users or private chats.
-                if not bool(getattr(chat, "broadcast", False)):
+                haystack = (title + " " + str(username)).casefold()
+                if any(term.casefold() in haystack for term in excluded_terms):
                     continue
-                normalized = (title + " " + str(username)).casefold()
-                if any(term.casefold() in normalized for term in excluded_terms):
-                    continue
-                if not any(term.casefold() in normalized for term in status_terms):
+                if not any(term.casefold() in haystack for term in status_terms):
                     continue
                 value = "@" + username
-                if value.lower() in existing:
-                    continue
-                discovered[value.lower()] = {"kind": "telegram", "value": value,
-                    "title": title[:120], "enabled": True, "discovered_by": "auto_fa_status"}
+                key = ("telegram", value.lower())
+                if key not in existing:
+                    discovered[key] = {
+                        "kind": "telegram", "value": value, "title": title[:120],
+                        "enabled": True, "discovered_by": "auto_multilingual_status",
+                    }
 
-        added = 0
+        # Public web search for Persian and international status pages.
+        timeout = aiohttp.ClientTimeout(total=18, connect=7)
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; ServiceWatch/1.0)"}
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for query in status_queries:
+                for url, title in await self._search_web_status_pages(session, query, limit=10):
+                    haystack = (title + " " + url).casefold()
+                    if any(term.casefold() in haystack for term in excluded_terms):
+                        continue
+                    if not await _public_source_url(url):
+                        continue
+                    key = ("website", url.lower())
+                    if key not in existing:
+                        discovered[key] = {
+                            "kind": "website", "value": url, "title": title[:120],
+                            "enabled": True, "discovered_by": "auto_multilingual_status",
+                        }
+
+        added = websites_added = telegram_added = 0
         for key, item in discovered.items():
             if len(cfg["sources"]) >= 300:
                 break
-            if key not in existing:
-                cfg["sources"].append(item)
-                existing.add(key)
-                added += 1
+            if key in existing:
+                continue
+            cfg["sources"].append(item)
+            existing.add(key)
+            added += 1
+            if item["kind"] == "website":
+                websites_added += 1
+            else:
+                telegram_added += 1
         cfg["last_discovery"] = time.time()
         self.state["servicewatch"] = cfg
-        return {"added": added, "found": len(discovered), "reason": None}
+        return {
+            "added": added, "found": len(discovered), "websites": websites_added,
+            "telegram": telegram_added, "reason": None,
+        }
+
+    # Backwards-compatible alias for the previous Persian-only implementation.
+    async def discover_public_persian_status_channels(self):
+        return await self.discover_public_status_sources()
 
     def remove_source(self, index):
         cfg = self.cfg()
@@ -477,7 +573,7 @@ def proxy_sources_panel(engine):
         lines.append(f"… و {len(sources)-30} منبع دیگر")
     rows = [
         [Button.inline("➕ افزودن وب‌سایت", data=b"proxy_addsource"), Button.inline("➕ افزودن کانال تلگرام", data=b"proxy_addtelegram")],
-        [Button.inline("🇮🇷 کشف خودکار کانال‌های عمومی فارسی", data=b"proxy_discover_fa")],
+        [Button.inline("🌍 کشف خودکار منابع فارسی و خارجی", data=b"proxy_discover_auto")],
         [Button.inline("🔎 بررسی همه منابع", data=b"proxy_scan")],
     ]
     for i, item in enumerate(sources[:20]):
@@ -565,13 +661,17 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         return None
     if action == "proxy_sources":
         text, rows = proxy_sources_panel(engine); await show(event, text, rows); return None
-    if action == "proxy_discover_fa":
-        await event.answer("در حال جست‌وجوی کانال‌های عمومی فارسیِ اطلاع‌رسانی وضعیت و اختلال…", alert=False)
-        result = await engine.discover_public_persian_status_channels()
+    if action in ("proxy_discover_fa", "proxy_discover_auto"):
+        await event.answer("در حال کشف منابع عمومی فارسی و بین‌المللیِ وضعیت سرویس‌ها…", alert=False)
+        result = await engine.discover_public_status_sources()
         save_state()
         text, rows = proxy_sources_panel(engine)
-        note = (f"🇮🇷 کشف خودکار تمام شد\nنتایج واجد شرایط: {result['found']}\nمنابع تازه اضافه‌شده: {result['added']}\n"
-                "فقط کانال عمومی با عنوان فارسی و نشانه‌های اطلاع‌رسانی وضعیت پذیرفته می‌شود؛ منابع مرتبط با پروکسی/VPN کنار گذاشته می‌شوند.\n\n")
+        note = (
+            f"🌍 کشف خودکار تمام شد\nنتایج واجد شرایط: {result['found']}\n"
+            f"منابع تازه اضافه‌شده: {result['added']}\n"
+            f"🌐 وب‌سایت‌ها: {result.get('websites', 0)} | 📣 تلگرام: {result.get('telegram', 0)}\n"
+            "جست‌وجو شامل عبارت‌های فارسی و انگلیسی است؛ فقط منابع اطلاع‌رسانی وضعیت سرویس‌ها ثبت می‌شوند.\n\n"
+        )
         await show(event, note + text, rows)
         return None
     if action == "proxy_discover":
@@ -654,9 +754,9 @@ async def proxy_background_loop(engine, state, save_state):
         now = time.time()
         if cfg.get("auto_discovery", True) and now - cfg.get("last_discovery", 0) >= 6 * 3600:
             try:
-                discovery = await engine.discover_public_persian_status_channels()
+                discovery = await engine.discover_public_status_sources()
                 if discovery.get("added"):
-                    print("[SERVICEWATCH FA DISCOVERY]", discovery)
+                    print("[SERVICEWATCH MULTILINGUAL DISCOVERY]", discovery)
             except Exception as exc:
                 print("[SERVICEWATCH DISCOVERY ERROR]", type(exc).__name__)
         cfg = engine.cfg()
