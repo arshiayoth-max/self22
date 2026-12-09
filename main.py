@@ -436,7 +436,9 @@ class ProxyHunter:
             if notify and cfg.get("notify") and changed:
                 try:
                     report, _ = self.status_message(limit=50)
-                    await self.bot.send_message(self.owner_id, "🔔 <b>تغییر وضعیت سرویس‌ها</b>\n\n" + (report or "گزارشی موجود نیست."), parse_mode="html", link_preview=False)
+                    notice = "🔔 <b>تغییر وضعیت سرویس‌ها</b>\n\n" + (report or "گزارشی موجود نیست.")
+                    for offset in range(0, len(notice), 3900):
+                        await self.bot.send_message(self.owner_id, notice[offset:offset+3900], parse_mode="html", link_preview=False)
                 except Exception as exc:
                     print("[SERVICEWATCH NOTIFY ERROR]", type(exc).__name__)
             return {"busy": False, "total": len(results), "up": up, "down": down, "changed": changed}
@@ -509,22 +511,236 @@ class ProxyHunter:
             destinations.extend((int(x["peer_id"]), x.get("title") or str(x["peer_id"]), True) for x in cfg.get("publish_targets", []))
         if not destinations:
             return {"sent": 0, "failed": 0, "pinned": 0, "reason": "no_destinations"}
-        sent = failed = pinned = 0
+        sent = failed = pinned = sent_chunks = 0
+        # Telegram messages have a 4096-character limit. Keep a safety margin and
+        # split only between lines so long reports do not fail as one oversized post.
+        chunks, current = [], ""
+        for line in message.splitlines(keepends=True):
+            if current and len(current) + len(line) > 3900:
+                chunks.append(current)
+                current = ""
+            if len(line) > 3900:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                chunks.extend(line[i:i+3900] for i in range(0, len(line), 3900))
+            else:
+                current += line
+        if current:
+            chunks.append(current)
         for peer_id, title, may_pin in destinations:
-            try:
-                sent_msg = await self.bot.send_message(peer_id, message, buttons=buttons, parse_mode="html", link_preview=False)
+            destination_ok = True
+            last_sent = None
+            for chunk in chunks:
+                try:
+                    last_sent = await self.bot.send_message(
+                        peer_id, chunk, parse_mode="html", link_preview=False
+                    )
+                    sent_chunks += 1
+                except Exception as exc:
+                    failed += 1
+                    destination_ok = False
+                    print("[SERVICEWATCH PUBLISH ERROR]", str(peer_id), type(exc).__name__, str(exc)[:300])
+                    break
+            if destination_ok:
                 sent += 1
-                if may_pin:
-                    try:
-                        await self.bot.pin_message(peer_id, sent_msg, notify=False)
-                        pinned += 1
-                    except Exception as pin_error:
-                        print("[SERVICEWATCH PIN SKIPPED]", str(peer_id), type(pin_error).__name__)
-            except Exception as exc:
-                failed += 1
-                print("[SERVICEWATCH PUBLISH ERROR]", str(peer_id), type(exc).__name__)
-        return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None}
+            if destination_ok and may_pin and last_sent is not None:
+                try:
+                    await self.bot.pin_message(peer_id, last_sent, notify=False)
+                    pinned += 1
+                except Exception as pin_error:
+                    print("[SERVICEWATCH PIN SKIPPED]", str(peer_id), type(pin_error).__name__, str(pin_error)[:200])
+        return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None, "chunks": sent_chunks}
 
+
+
+# =========================================================
+# PROXY FINDER — فقط با سشن اکانت مالک
+# =========================================================
+
+PROXY_FINDER_QUERIES = (
+    "mtproto proxy", "telegram proxy", "socks5 proxy", "proxy list",
+    "پروکسی تلگرام", "پروکسی MTProto", "فهرست پروکسی",
+)
+
+
+def get_owner_user_client():
+    """Return only the explicitly registered owner user session; never a user self."""
+    candidates = []
+    for account_id, meta in accounts_meta.items():
+        if meta.get("kind") != "owner":
+            continue
+        if int(meta.get("bot_user") or -1) != int(OWNER_ID):
+            continue
+        account = accounts.get(account_id)
+        if account and account.authorized and account.client:
+            candidates.append((account_id, account.client))
+    return candidates[0][1] if candidates else None
+
+
+class ProxyFinder:
+    def __init__(self, state):
+        self.state = state
+        self.lock = asyncio.Lock()
+
+    def cfg(self):
+        cfg = self.state.setdefault("proxy_finder", {})
+        cfg.setdefault("results", [])
+        cfg.setdefault("last_scan", 0)
+        cfg.setdefault("last_error", "")
+        cfg["results"] = cfg["results"][:300]
+        return cfg
+
+    @staticmethod
+    def _extract(text):
+        found = []
+        text = html.unescape(str(text or ""))
+        patterns = [
+            r'(?:https?://)?t\.me/proxy\?[^\s<>"\']+',
+            r'tg://proxy\?[^\s<>"\']+',
+            r'socks5://[^\s<>"\']+',
+            r'(?P<host>(?:\d{1,3}\.){3}\d{1,3}|[a-zA-Z0-9.-]+)\s*[:|]\s*(?P<port>\d{2,5})\s+(?:secret|رمز)\s*[:=]\s*(?P<secret>[0-9a-fA-F]{16,})',
+        ]
+        for pattern in patterns[:3]:
+            found.extend(re.findall(pattern, text, flags=re.I))
+        for match in re.finditer(patterns[3], text, flags=re.I):
+            found.append(f"mtproto://{match.group('host')}:{match.group('port')}?secret={match.group('secret')}")
+        parsed = []
+        for raw in found:
+            try:
+                raw = raw.strip(".,);]}")
+                if raw.startswith("t.me/proxy"):
+                    raw = "https://" + raw
+                if raw.startswith("https://t.me/proxy") or raw.startswith("tg://proxy"):
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
+                    host, port, secret = q.get("server", [""])[0], int(q.get("port", [0])[0]), q.get("secret", [""])[0]
+                    kind = "MTProto"
+                elif raw.startswith("socks5://"):
+                    u = urllib.parse.urlparse(raw)
+                    host, port, secret, kind = u.hostname or "", u.port or 0, "", "SOCKS5"
+                else:
+                    u = urllib.parse.urlparse(raw)
+                    host, port, secret, kind = u.hostname or "", u.port or 0, urllib.parse.parse_qs(u.query).get("secret", [""])[0], "MTProto"
+                if host and 1 <= port <= 65535:
+                    parsed.append({"type": kind, "host": host, "port": port, "secret": secret, "source": "public"})
+            except Exception:
+                continue
+        unique = {}
+        for item in parsed:
+            key = (item["type"], item["host"].lower(), item["port"], item["secret"])
+            unique[key] = item
+        return list(unique.values())
+
+    async def _search_web(self, session, query):
+        url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
+        try:
+            async with session.get(url, timeout=15, allow_redirects=True) as resp:
+                if resp.status != 200:
+                    return []
+                body = await resp.text(errors="ignore")
+        except Exception as exc:
+            print("[PROXY FINDER WEB SEARCH]", type(exc).__name__, str(exc)[:200])
+            return []
+        links = re.findall(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"', body, re.I)
+        pages = []
+        for link in links[:8]:
+            link = html.unescape(link)
+            parsed = urllib.parse.urlparse(link)
+            if "duckduckgo.com/l/" in link:
+                link = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
+            if link and await _public_source_url(link):
+                pages.append(link)
+        return pages
+
+    async def _collect_web(self):
+        timeout = aiohttp.ClientTimeout(total=18, connect=6)
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; ProxySourceResearch/1.0)"}
+        results = []
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for query in ("public MTProto proxy list", "public SOCKS5 proxy list", "لیست پروکسی تلگرام MTProto"):
+                for page in await self._search_web(session, query):
+                    try:
+                        async with session.get(page, allow_redirects=False) as resp:
+                            if resp.status != 200 or "text" not in resp.headers.get("Content-Type", "text/plain"):
+                                continue
+                            body = await resp.text(errors="ignore")
+                            results.extend(self._extract(body))
+                    except Exception as exc:
+                        print("[PROXY FINDER PAGE]", type(exc).__name__)
+        return results
+
+    async def _collect_telegram(self):
+        owner = get_owner_user_client()
+        if owner is None:
+            raise RuntimeError("سشن اکانت مالک متصل نیست؛ هیچ سشن دیگری استفاده نمی‌شود.")
+        results = []
+        for query in PROXY_FINDER_QUERIES:
+            try:
+                found = await asyncio.wait_for(owner(functions.contacts.SearchRequest(q=query, limit=25)), timeout=20)
+                for chat in getattr(found, "chats", []) or []:
+                    username = getattr(chat, "username", None)
+                    if not username:
+                        continue
+                    try:
+                        async for msg in owner.iter_messages(chat, limit=35):
+                            results.extend(self._extract(getattr(msg, "message", "")))
+                            for entity in getattr(msg, "entities", []) or []:
+                                url = getattr(entity, "url", None)
+                                if url:
+                                    results.extend(self._extract(url))
+                    except Exception as exc:
+                        print("[PROXY FINDER CHANNEL]", username, type(exc).__name__)
+            except Exception as exc:
+                print("[PROXY FINDER SEARCH]", query, type(exc).__name__)
+        return results
+
+    async def _test_one(self, item):
+        host, port = item["host"], int(item["port"])
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            if not infos or any(not ipaddress.ip_address(x[4][0]).is_global for x in infos):
+                return None
+            started = time.perf_counter()
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3.5)
+            latency = round((time.perf_counter() - started) * 1000, 1)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return {**item, "latency_ms": latency, "status": "TCP_OK", "tested_at": int(time.time())}
+        except Exception:
+            return None
+
+    async def scan(self):
+        if self.lock.locked():
+            return {"busy": True, "tested": 0, "found": 0}
+        async with self.lock:
+            cfg = self.cfg()
+            cfg["last_error"] = ""
+            telegram = web = []
+            try:
+                telegram = await self._collect_telegram()
+            except Exception as exc:
+                cfg["last_error"] = str(exc)[:250]
+            try:
+                web = await self._collect_web()
+            except Exception as exc:
+                print("[PROXY FINDER WEB]", type(exc).__name__, str(exc)[:200])
+            unique = {}
+            for item in telegram + web:
+                key = (item["type"], item["host"].lower(), item["port"], item["secret"])
+                unique[key] = item
+            candidates = list(unique.values())[:150]
+            tested = await asyncio.gather(*(self._test_one(x) for x in candidates))
+            valid = [x for x in tested if x]
+            valid.sort(key=lambda x: x["latency_ms"])
+            cfg["results"] = valid[:100]
+            cfg["last_scan"] = time.time()
+            return {"busy": False, "found": len(candidates), "tested": len(valid), "telegram": len(telegram), "web": len(web)}
+
+
+PROXYFINDER = None
 
 def proxy_main_menu(engine):
     cfg = engine.cfg()
@@ -547,6 +763,7 @@ def proxy_main_menu(engine):
         [Button.inline("📊 وضعیت سرویس‌ها", data=b"proxy_best"), Button.inline("📜 تاریخچه", data=b"proxy_history")],
         [Button.inline("🌐 مدیریت منابع", data=b"proxy_sources"), Button.inline("⚙️ تنظیمات", data=b"proxy_settings")],
         [Button.inline("📣 انتشار گزارش", data=b"proxy_publish")],
+        [Button.inline("🛰️ کشف و تست پروکسی‌ها", data=b"proxy_finder")],
         [Button.inline("⏸ خاموش‌کردن پایش" if cfg["enabled"] else "▶️ روشن‌کردن پایش", data=b"proxy_toggle")],
         [Button.inline("⬅️ پنل مالک", data=b"menu")],
     ]
@@ -559,26 +776,42 @@ def proxy_best_panel(engine):
     return text, rows
 
 
-def proxy_sources_panel(engine):
+def proxy_sources_panel(engine, page=0):
     cfg = engine.cfg()
     sources = cfg["sources"]
     websites = [x for x in sources if x["kind"] == "website"]
     channels = [x for x in sources if x["kind"] == "telegram"]
-    lines = ["🌐 <b>منابع پایش ServiceWatch</b>", "━━━━━━━━━━━━━━━━━━", f"مجموع منابع: {len(sources)} / ۳۰۰", f"وب‌سایت‌ها: {len(websites)}", f"کانال‌ها/گروه‌های تلگرام: {len(channels)}", ""]
-    for i, item in enumerate(sources[:30], 1):
+    page_size = 15
+    max_page = max(0, (len(sources) - 1) // page_size)
+    page = max(0, min(int(page), max_page))
+    start = page * page_size
+    visible = sources[start:start + page_size]
+    lines = ["🌐 <b>منابع پایش ServiceWatch</b>", "━━━━━━━━━━━━━━━━━━",
+             f"مجموع منابع: {len(sources)} / ۳۰۰", f"وب‌سایت‌ها: {len(websites)}",
+             f"کانال‌ها/گروه‌های تلگرام: {len(channels)}", f"صفحه: {page + 1} از {max_page + 1}", ""]
+    for offset, item in enumerate(visible):
+        index = start + offset
         kind = "🌐 سایت" if item["kind"] == "website" else "📣 تلگرام"
-        lines.append(f"{i}. {kind} — <b>{html.escape(str(item.get('title') or item['value']))}</b>")
+        lines.append(f"{index + 1}. {kind} — <b>{html.escape(str(item.get('title') or item['value']))}</b>")
         lines.append(f"   <code>{html.escape(str(item['value'])[:140])}</code>")
-    if len(sources) > 30:
-        lines.append(f"… و {len(sources)-30} منبع دیگر")
+    if not sources:
+        lines.append("هنوز منبعی ثبت نشده است.")
     rows = [
         [Button.inline("➕ افزودن وب‌سایت", data=b"proxy_addsource"), Button.inline("➕ افزودن کانال تلگرام", data=b"proxy_addtelegram")],
         [Button.inline("🌍 کشف خودکار منابع فارسی و خارجی", data=b"proxy_discover_auto")],
         [Button.inline("🔎 بررسی همه منابع", data=b"proxy_scan")],
     ]
-    for i, item in enumerate(sources[:20]):
+    for offset, item in enumerate(visible):
+        index = start + offset
         title = str(item.get("title") or item["value"])[:18]
-        rows.append([Button.inline(f"🗑 حذف {title}", data=f"proxy_delsource:{i}".encode())])
+        rows.append([Button.inline(f"🗑 حذف {index + 1}: {title}", data=f"proxy_delsource:{index}".encode())])
+    nav = []
+    if page > 0:
+        nav.append(Button.inline("⬅️ قبلی", data=f"proxy_sources:{page - 1}".encode()))
+    if page < max_page:
+        nav.append(Button.inline("بعدی ➡️", data=f"proxy_sources:{page + 1}".encode()))
+    if nav:
+        rows.append(nav)
     rows.append([Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")])
     return "\n".join(lines), rows
 
@@ -635,6 +868,54 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
     cfg = engine.cfg()
     if action == "proxy_menu":
         text, rows = proxy_main_menu(engine); await show(event, text, rows); return None
+    if action == "proxy_finder":
+        cfgf = PROXYFINDER.cfg() if PROXYFINDER else {}
+        results = cfgf.get("results", [])
+        last = time.strftime("%Y-%m-%d %H:%M", time.localtime(cfgf.get("last_scan", 0))) if cfgf.get("last_scan") else "هنوز اجرا نشده"
+        owner_ready = get_owner_user_client() is not None
+        text = ("🛰️ <b>کشف و آزمایش پروکسی‌ها</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"اکانت جست‌وجو: {'🟢 اکانت مالک متصل' if owner_ready else '🔴 سشن مالک متصل نیست'}\n"
+                f"پروکسی‌های پاسخ‌گو: {len(results)}\nآخرین اجرا: {last}\n"
+                "\nآزمایش فعلی، دسترسی TCP به میزبان و پورت را می‌سنجد؛ تضمین‌کنندهٔ کارکرد کامل پروتکل یا امنیت ارائه‌دهنده نیست.")
+        if cfgf.get("last_error"):
+            text += "\n\n⚠️ " + html.escape(cfgf["last_error"])
+        rows = [[Button.inline("🔎 جست‌وجو و آزمایش منابع", data=b"proxy_finder_scan")],
+                [Button.inline("📋 نمایش بهترین نتایج", data=b"proxy_finder_results")],
+                [Button.inline("🧹 پاک‌کردن نتایج", data=b"proxy_finder_clear")],
+                [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")]]
+        await show(event, text, rows); return None
+    if action == "proxy_finder_scan":
+        if PROXYFINDER is None:
+            return "ماژول کشف پروکسی آماده نیست."
+        await event.answer("در حال جست‌وجو با اکانت مالک و آزمایش اتصال‌ها…", alert=False)
+        result = await PROXYFINDER.scan()
+        save_state()
+        cfgf = PROXYFINDER.cfg()
+        note = ("⏳ یک جست‌وجوی دیگر در حال اجراست." if result.get("busy") else
+                f"✅ بررسی تمام شد\nموارد استخراج‌شده: {result.get('found', 0)}\nپاسخ‌گو از نظر TCP: {result.get('tested', 0)}\nاز تلگرام: {result.get('telegram', 0)} | از وب: {result.get('web', 0)}")
+        if cfgf.get("last_error"):
+            note += "\n⚠️ " + html.escape(cfgf["last_error"])
+        await show(event, note, [[Button.inline("📋 نتایج", data=b"proxy_finder_results")], [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        return None
+    if action == "proxy_finder_results":
+        items = PROXYFINDER.cfg().get("results", []) if PROXYFINDER else []
+        lines = ["🛰️ <b>پروکسی‌های دارای پاسخ TCP</b>", "━━━━━━━━━━━━━━━━━━"]
+        for i, item in enumerate(items[:15], 1):
+            endpoint = f"{item['host']}:{item['port']}"
+            lines.append(f"{i}. <b>{item['type']}</b> — <code>{html.escape(endpoint)}</code> — {item['latency_ms']} ms")
+            if item.get("secret"):
+                lines.append("   secret: <code>" + html.escape(item["secret"][:80]) + "</code>")
+        if not items:
+            lines.append("هنوز نتیجه‌ای نیست؛ ابتدا جست‌وجو را اجرا کن.")
+        lines.append("\n⚠️ TCP_OK فقط یعنی پورت پاسخ داده؛ کیفیت، پایداری، حریم خصوصی و کارکرد واقعی پروکسی تأیید نشده است.")
+        await show(event, "\n".join(lines), [[Button.inline("🔄 جست‌وجوی دوباره", data=b"proxy_finder_scan")], [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        return None
+    if action == "proxy_finder_clear":
+        if PROXYFINDER:
+            PROXYFINDER.cfg()["results"] = []
+            save_state()
+        await show(event, "✅ نتایج پاک شد.", [[Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        return None
     if action == "proxy_scan":
         await event.answer("در حال بررسی وب‌سایت‌ها و کانال‌های ثبت‌شده…")
         result = await engine.scan(notify=False)
@@ -660,7 +941,9 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         await show(event, "\n".join(lines), [[Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")]])
         return None
     if action == "proxy_sources":
-        text, rows = proxy_sources_panel(engine); await show(event, text, rows); return None
+        try: page = int(argument or 0)
+        except (TypeError, ValueError): page = 0
+        text, rows = proxy_sources_panel(engine, page); await show(event, text, rows); return None
     if action in ("proxy_discover_fa", "proxy_discover_auto"):
         await event.answer("در حال کشف منابع عمومی فارسی و بین‌المللیِ وضعیت سرویس‌ها…", alert=False)
         result = await engine.discover_public_status_sources()
@@ -6380,11 +6663,15 @@ async def safe_delete(event):
 
 
 async def show(event, text, buttons):
-
     try:
         await event.edit(text, buttons=buttons)
-    except Exception:
-        await event.respond(text, buttons=buttons)
+    except Exception as edit_error:
+        try:
+            await event.respond(text, buttons=buttons)
+        except Exception as respond_error:
+            print("[PANEL SHOW ERROR]", type(edit_error).__name__, str(edit_error)[:180],
+                  "|", type(respond_error).__name__, str(respond_error)[:180])
+            raise
 
 
 async def clear_flow(user_id):
@@ -11963,8 +12250,9 @@ async def main():
     load_access_records()
     migrate_legacy()
 
-    global PROXYHUNTER
+    global PROXYHUNTER, PROXYFINDER
     PROXYHUNTER = ProxyHunter(DATA_DIR, STATE, bot, OWNER_ID)
+    PROXYFINDER = ProxyFinder(STATE)
     proxy_task = asyncio.create_task(proxy_background_loop(PROXYHUNTER, STATE, save_bot_state))
 
     broken = []
