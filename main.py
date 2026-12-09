@@ -40,169 +40,78 @@ from telethon.errors import (
 
 
 
-# ProxyHunter dependencies (integrated into this single file)
+# ServiceWatch dependencies (integrated into this single file)
 import aiohttp
 import ipaddress
 import socket
 import sqlite3
-from urllib.parse import parse_qs, unquote, urlparse
 
 
 # =========================================================
-# PROXYHUNTER — встроенный модуль, отдельный .py не требуется
+# SERVICEWATCH — پایش سلامت وب‌سایت‌ها و کانال‌های تحت مدیریت مالک
 # =========================================================
-
-# منابع پایه به‌صورت خودکار اضافه می‌شوند؛ مالک نیازی به واردکردن URL ندارد.
-# منابع شامل فهرست‌های عمومی وب/GitHub و پیش‌نمایش عمومی کانال‌های فارسی و خارجی‌اند.
-AUTO_PROXY_SOURCES = [
-    # فهرست‌های عمومی با داده‌های تازه و قابل پردازش
-    "https://iwizard7.github.io/MTProxy_list/working.txt",
-    "https://iwizard7.github.io/MTProxy_list/stable.txt",
-    "https://iwizard7.github.io/MTProxy_list/best.txt",
-    "https://raw.githubusercontent.com/SoliSpirit/mtproto/master/all_proxies.txt",
-    "https://raw.githubusercontent.com/Argh94/Proxy-List/main/MTProto.txt",
-    "https://raw.githubusercontent.com/onlymeoneme/mtproto/refs/heads/main/all_proxies_list.txt",
-    "https://raw.githubusercontent.com/shablin/mtproto-proxy/refs/heads/main/data/valid_proxy.txt",
-    "https://zakky8.github.io/mtproto-proxy-pro/all_proxies.txt",
-    # کانال‌های عمومی فارسی
-    "https://t.me/s/proxymtel",
-    "https://t.me/s/mtpproxyirani",
-    "https://t.me/s/iMTProto",
-    "https://t.me/s/PinkProxy",
-    "https://t.me/s/Proxy_Qavi",
-    "https://t.me/s/ProxyDotNet",
-    "https://t.me/s/darkproxy",
-    "https://t.me/s/iProxyem",
-    "https://t.me/s/proxyir01",
-    "https://t.me/s/proxyiranis",
-    "https://t.me/s/ProxyDaemi",
-    "https://t.me/s/MTP_roto",
-    "https://t.me/s/ProxyMTProto_tel",
-    # کانال‌های عمومی بین‌المللی/چندزبانه
-    "https://t.me/s/proxy_telegramt",
-    "https://t.me/s/ProxyMTProto",
-    "https://t.me/s/proxy_mtm",
-    "https://t.me/s/MTPROTO_MTPROXY_Telegram",
-    "https://t.me/s/TelMTProto",
-    "https://t.me/s/Myporoxy",
-    "https://t.me/s/TProxyRU",
-    "https://t.me/s/mtp4tg",
-]
 
 DEFAULT_PROXY_CONFIG = {
     "enabled": True,
     "notify": True,
-    "interval": 600,
-    "max_latency_ms": 900,
-    "auto_discovery": True,
-    "last_discovery": 0,
+    "interval": 300,
     "sources": [],
     "publish_enabled": False,
     "publish_interval": 600,
     "publish_mode": "owner",
     "publish_targets": [],
     "last_publish": 0,
+    "last_scan": 0,
 }
 
 
 def proxy_config(state):
-    cfg = state.setdefault("proxyhunter", {})
+    """Legacy function name retained so the rest of the bot needs minimal edits."""
+    legacy = state.get("proxyhunter", {}) if isinstance(state.get("proxyhunter", {}), dict) else {}
+    cfg = state.setdefault("servicewatch", {})
     for key, value in DEFAULT_PROXY_CONFIG.items():
-        cfg.setdefault(key, value.copy() if isinstance(value, list) else value)
-    cfg["interval"] = max(60, min(86400, int(cfg.get("interval", 600))))
-    cfg["max_latency_ms"] = max(100, min(10000, int(cfg.get("max_latency_ms", 900))))
-    # منابع پایه و منابعی که به‌صورت خودکار از فهرست‌های عمومی و موتورهای جست‌وجو کشف شده‌اند نگهداری می‌شوند.
-    cfg["sources"] = list(dict.fromkeys(
-        [str(x).strip() for x in cfg.get("sources", []) if str(x).strip()] + AUTO_PROXY_SOURCES
-    ))
-    cfg["auto_discovery"] = bool(cfg.get("auto_discovery", True))
-    cfg["last_discovery"] = float(cfg.get("last_discovery", 0) or 0)
-    cfg["publish_enabled"] = bool(cfg.get("publish_enabled", False))
-    cfg["publish_interval"] = max(60, min(86400, int(cfg.get("publish_interval", 600))))
+        if key not in cfg:
+            if key == "publish_targets" and legacy.get("publish_targets"):
+                cfg[key] = list(legacy.get("publish_targets", []))
+            elif key == "publish_mode" and legacy.get("publish_mode"):
+                cfg[key] = legacy.get("publish_mode")
+            elif key == "publish_interval" and legacy.get("publish_interval"):
+                cfg[key] = legacy.get("publish_interval")
+            else:
+                cfg[key] = value.copy() if isinstance(value, list) else value
+    cfg["interval"] = max(60, min(86400, int(cfg.get("interval", 300))))
+    cfg["publish_interval"] = max(300, min(86400, int(cfg.get("publish_interval", 600))))
+    cfg["sources"] = [
+        x for x in cfg.get("sources", [])
+        if isinstance(x, dict) and x.get("kind") in ("website", "telegram") and x.get("value")
+    ]
+    cfg["publish_targets"] = [
+        x for x in cfg.get("publish_targets", [])
+        if isinstance(x, dict) and str(x.get("peer_id", "")).lstrip("-").isdigit()
+    ][:30]
     if cfg.get("publish_mode") not in ("owner", "targets", "both"):
         cfg["publish_mode"] = "owner"
-    targets = cfg.get("publish_targets", [])
-    cfg["publish_targets"] = [x for x in targets if isinstance(x, dict) and str(x.get("peer_id", "")).lstrip("-").isdigit()]
+    cfg["notify"] = bool(cfg.get("notify", True))
+    cfg["enabled"] = bool(cfg.get("enabled", True))
+    cfg["publish_enabled"] = bool(cfg.get("publish_enabled", False))
     cfg["last_publish"] = float(cfg.get("last_publish", 0) or 0)
+    cfg["last_scan"] = float(cfg.get("last_scan", 0) or 0)
     return cfg
 
 
-def _db(path):
-    con = sqlite3.connect(str(path), timeout=15)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("""CREATE TABLE IF NOT EXISTS proxies (
-        proxy_key TEXT PRIMARY KEY, server TEXT NOT NULL, port INTEGER NOT NULL,
-        secret TEXT NOT NULL, reachable INTEGER NOT NULL DEFAULT 0,
-        latency_ms REAL, first_seen REAL NOT NULL, last_checked REAL NOT NULL,
-        checks INTEGER NOT NULL DEFAULT 0
-    )""")
-    con.execute("""CREATE TABLE IF NOT EXISTS scan_runs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, started_at REAL NOT NULL,
-        finished_at REAL NOT NULL, sources_count INTEGER NOT NULL,
-        found_count INTEGER NOT NULL, reachable_count INTEGER NOT NULL,
-        new_count INTEGER NOT NULL, error_count INTEGER NOT NULL DEFAULT 0
-    )""")
-    con.execute("""CREATE TABLE IF NOT EXISTS source_health (
-        source_url TEXT PRIMARY KEY, last_checked REAL NOT NULL,
-        found_count INTEGER NOT NULL DEFAULT 0, successful_scans INTEGER NOT NULL DEFAULT 0,
-        failed_scans INTEGER NOT NULL DEFAULT 0
-    )""")
-    con.commit()
-    return con
-
-
-def _candidate(server, port, secret):
-    server = unquote(str(server or "")).strip().strip("[]").rstrip(".")
-    secret = unquote(str(secret or "")).strip().lower()
-    try:
-        port = int(port)
-    except (TypeError, ValueError):
-        return None
-    if not server or len(server) > 253 or not (1 <= port <= 65535):
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9.-]+", server):
-        return None
-    # Standard hex MTProxy secrets only; unknown formats are not guessed.
-    if not re.fullmatch(r"[a-f0-9]{16,128}", secret):
-        return None
-    import hashlib
-    key = hashlib.sha256(f"{server.lower()}:{port}:{secret}".encode()).hexdigest()
-    return {"key": key, "server": server, "port": port, "secret": secret}
-
-
-def parse_mtproto(text):
-    found = {}
-    for raw in re.findall(r"(?:tg://proxy\?[^\s<>\"']+|https?://t\.me/proxy\?[^\s<>\"']+)", text or "", re.I):
-        raw = raw.rstrip(".,;)]}")
-        try:
-            query = parse_qs(urlparse(raw).query)
-            item = _candidate((query.get("server") or [""])[0], (query.get("port") or [""])[0], (query.get("secret") or [""])[0])
-            if item:
-                found[item["key"]] = item
-        except Exception:
-            continue
-    plain = re.compile(r"server\s*[:=]\s*([A-Za-z0-9.-]+).*?port\s*[:=]\s*(\d{1,5}).*?secret\s*[:=]\s*([A-Fa-f0-9]{16,128})", re.I | re.S)
-    for match in plain.finditer(text or ""):
-        item = _candidate(*match.groups())
-        if item:
-            found[item["key"]] = item
-    return list(found.values())
-
-
 async def _public_source_url(url):
-    """Reject non-public destinations to prevent source URLs reaching private services."""
+    """Allow only public HTTP(S) hosts; do not follow redirects during checks."""
     try:
-        parsed = urlparse(url)
+        parsed = urllib.parse.urlparse(str(url).strip())
         if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
             return False
         host = parsed.hostname.lower()
         if host in {"localhost", "metadata.google.internal", "metadata", "169.254.169.254"}:
             return False
-        infos = await asyncio.get_running_loop().getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-        if not infos:
-            return False
-        return all(ipaddress.ip_address(info[4][0]).is_global for info in infos)
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM
+        )
+        return bool(infos) and all(ipaddress.ip_address(info[4][0]).is_global for info in infos)
     except Exception:
         return False
 
@@ -211,376 +120,244 @@ async def validate_source_url(url):
     return await _public_source_url(url)
 
 
-async def _fetch_sources(sources):
-    timeout = aiohttp.ClientTimeout(total=14, connect=5)
-    connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; ProxyHunter/2.0; public-source-collector)"}
-    candidates, errors = {}, 0
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector, headers=headers) as session:
-        sem = asyncio.Semaphore(12)
-
-        async def fetch_one(url):
-            if not await _public_source_url(url):
-                return url, [], 1
-            async with sem:
-                try:
-                    async with session.get(url, allow_redirects=True, max_redirects=4) as response:
-                        if response.status != 200:
-                            return url, [], 1
-                        ctype = response.headers.get("Content-Type", "").lower()
-                        if not any(x in ctype for x in ("text", "json", "html", "xml", "octet-stream")):
-                            return url, [], 1
-                        body = await response.content.read(2_000_001)
-                        if len(body) > 2_000_000:
-                            return url, [], 1
-                        content = html.unescape(body.decode("utf-8", errors="ignore")).replace("&amp;", "&")
-                        return url, parse_mtproto(content), 0
-                except Exception:
-                    return url, [], 1
-
-        results = await asyncio.gather(*(fetch_one(url) for url in list(dict.fromkeys(sources))))
-        source_metrics = []
-        for url, found, error in results:
-            errors += error
-            source_metrics.append({"url": url, "found": len(found), "error": error})
-            for item in found:
-                candidates[item["key"]] = item
-    return list(candidates.values()), errors, source_metrics
-
-
-async def discover_public_proxy_sources():
-    """Discover public MTProto list files and public Telegram channel previews automatically."""
-    discovered = set(AUTO_PROXY_SOURCES)
-    timeout = aiohttp.ClientTimeout(total=18, connect=6)
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; ProxyHunter/2.1; public-source-discovery)",
-        "Accept": "text/html,application/json,application/rss+xml,*/*",
-    }
-    queries = (
-        'site:t.me/s MTProto proxy Telegram',
-        'site:t.me/s پروکسی MTProto تلگرام',
-        'site:t.me/s پروکسی تلگرام سرور پورت سکرت',
-        'site:t.me/s "tg://proxy"',
-        'site:t.me/s "New MTProto Proxy"',
-        'site:t.me/s MTProxy server port secret',
-        'site:t.me/s прокси MTProto Telegram',
-        'site:t.me/s бесплатный MTProto proxy',
-    )
-
-    def collect_channel_urls(page, provider_host=None):
-        found = set()
-        page = html.unescape(page or "").replace("\\/", "/")
-        for raw_href in re.findall(r"href=[\"']([^\"']+)[\"']", page, re.I):
-            candidate = raw_href.replace("&amp;", "&")
-            parsed = urllib.parse.urlparse(candidate)
-            if provider_host and provider_host in (parsed.hostname or ""):
-                params = urllib.parse.parse_qs(parsed.query)
-                candidate = (params.get("uddg") or params.get("url") or [candidate])[0]
-                candidate = urllib.parse.unquote(candidate)
-                parsed = urllib.parse.urlparse(candidate)
-            host = (parsed.hostname or "").lower()
-            match = re.match(r"^/s/([A-Za-z0-9_]{5,32})/?$", parsed.path or "")
-            if host in {"t.me", "www.t.me"} and match:
-                found.add(f"https://t.me/s/{match.group(1)}")
-        for raw_url in re.findall(r"https?://(?:www\.)?t\.me/s/[A-Za-z0-9_]{5,32}", page, re.I):
-            found.add(raw_url.rstrip("/"))
-        return found
-
-    try:
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            # GitHub discovery is optional; rate limits must not stop Telegram channel discovery.
-            try:
-                search_url = "https://api.github.com/search/repositories?q=telegram+MTProto+proxy+list&sort=updated&per_page=20"
-                async with session.get(search_url, headers={"Accept": "application/vnd.github+json"}) as response:
-                    payload = await response.json(content_type=None) if response.status == 200 else {}
-                repos = payload.get("items", [])[:12]
-                for repo in repos:
-                    full_name = repo.get("full_name")
-                    branch = repo.get("default_branch") or "main"
-                    if not full_name or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name):
-                        continue
-                    tree_url = f"https://api.github.com/repos/{full_name}/git/trees/{urllib.parse.quote(branch, safe='')}?recursive=1"
-                    try:
-                        async with session.get(tree_url, headers={"Accept": "application/vnd.github+json"}) as response:
-                            if response.status != 200:
-                                continue
-                            tree = await response.json(content_type=None)
-                        paths = []
-                        for node in tree.get("tree", []):
-                            path = node.get("path", "")
-                            low = path.lower()
-                            if node.get("type") != "blob" or not low.endswith((".txt", ".json", ".html", ".md")):
-                                continue
-                            if not any(word in low for word in ("proxy", "mtproto", "telegram")):
-                                continue
-                            if any(word in low for word in ("test", "example", "sample", "badge")):
-                                continue
-                            paths.append(path)
-                        for path in paths[:3]:
-                            encoded_path = "/".join(urllib.parse.quote(part, safe="") for part in path.split("/"))
-                            discovered.add(f"https://raw.githubusercontent.com/{full_name}/{urllib.parse.quote(branch, safe='')}/{encoded_path}")
-                    except Exception:
-                        continue
-            except Exception as exc:
-                print("[PROXYHUNTER GITHUB DISCOVERY ERROR]", type(exc).__name__)
-
-            candidate_channels = set()
-            for query in queries:
-                # DuckDuckGo HTML index
-                try:
-                    async with session.get("https://html.duckduckgo.com/html/", params={"q": query}) as response:
-                        if response.status == 200:
-                            page = await response.text(errors="ignore")
-                            candidate_channels.update(collect_channel_urls(page, "duckduckgo.com"))
-                except Exception:
-                    pass
-                # Bing RSS index, to broaden coverage beyond a single search provider
-                try:
-                    async with session.get("https://www.bing.com/search", params={"q": query, "format": "rss"}) as response:
-                        if response.status == 200:
-                            page = await response.text(errors="ignore")
-                            candidate_channels.update(collect_channel_urls(page, "bing.com"))
-                except Exception:
-                    pass
-
-            # Verify each candidate is a public channel preview containing proxy-related posts.
-            verify_sem = asyncio.Semaphore(8)
-            async def verify_channel(url):
-                async with verify_sem:
-                    try:
-                        async with session.get(url, allow_redirects=True, max_redirects=3) as response:
-                            if response.status != 200:
-                                return None
-                            page = html.unescape(await response.text(errors="ignore")).lower()
-                            markers = ("tg://proxy", "t.me/proxy?", "mtproto", "mtproxy", "پروکسی", "proxy server", "proxy port")
-                            if any(marker in page for marker in markers):
-                                return url
-                    except Exception:
-                        return None
-                return None
-            verified = await asyncio.gather(*(verify_channel(url) for url in sorted(candidate_channels)))
-            discovered.update(url for url in verified if url)
-    except Exception as exc:
-        print("[PROXYHUNTER DISCOVERY ERROR]", type(exc).__name__)
-    return sorted(discovered)
-
-
-async def _probe(item, sem):
-    # Never probe private, loopback, link-local, or reserved destinations.
-    try:
-        infos = await asyncio.get_running_loop().getaddrinfo(item["server"], item["port"], type=socket.SOCK_STREAM)
-        if not infos or not all(ipaddress.ip_address(info[4][0]).is_global for info in infos):
-            return False, None
-    except Exception:
-        return False, None
-    async with sem:
-        started = time.perf_counter()
-        try:
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(item["server"], item["port"]), timeout=4)
-            latency = round((time.perf_counter() - started) * 1000, 1)
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-            return True, latency
-        except Exception:
-            return False, None
-
-
 class ProxyHunter:
+    """Service health monitor; class name retained for backwards-compatible wiring."""
     def __init__(self, data_dir, state, bot, owner_id):
-        self.db_path = data_dir / "proxyhunter.sqlite3"
+        self.db_path = data_dir / "servicewatch.sqlite3"
         self.state, self.bot, self.owner_id = state, bot, int(owner_id)
         self.lock = asyncio.Lock()
-        con = _db(self.db_path)
-        con.close()
+        con = sqlite3.connect(str(self.db_path), timeout=15)
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("""CREATE TABLE IF NOT EXISTS source_checks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                value TEXT NOT NULL,
+                title TEXT NOT NULL,
+                checked_at REAL NOT NULL,
+                status TEXT NOT NULL,
+                latency_ms REAL,
+                detail TEXT DEFAULT ''
+            )""")
+            con.execute("""CREATE TABLE IF NOT EXISTS source_state (
+                source_id TEXT PRIMARY KEY,
+                last_status TEXT NOT NULL,
+                last_latency_ms REAL,
+                last_checked REAL NOT NULL,
+                fail_count INTEGER NOT NULL DEFAULT 0,
+                detail TEXT DEFAULT ''
+            )""")
+            con.commit()
+        finally:
+            con.close()
 
     def cfg(self):
         return proxy_config(self.state)
 
-    async def discover_sources(self, force=False):
+    @staticmethod
+    def source_id(kind, value):
+        return hashlib.sha256(f"{kind}:{str(value).strip().lower()}".encode()).hexdigest()[:24]
+
+    def add_source(self, kind, value, title=None):
         cfg = self.cfg()
-        now = time.time()
-        # GitHub discovery is rate-limited locally to once every 12 hours.
-        if not force and now - cfg.get("last_discovery", 0) < 12 * 3600:
-            return {"sources": len(cfg["sources"]), "added": 0}
-        discovered = await discover_public_proxy_sources()
-        before = set(cfg["sources"])
-        cfg["sources"] = list(dict.fromkeys(cfg["sources"] + discovered))[:250]
-        cfg["last_discovery"] = now
-        self.state["proxyhunter"] = cfg
-        return {"sources": len(cfg["sources"]), "added": len(set(cfg["sources"]) - before)}
+        value = str(value).strip()
+        if kind not in ("website", "telegram") or not value:
+            raise ValueError("منبع نامعتبر است.")
+        sid = self.source_id(kind, value)
+        if any(self.source_id(x["kind"], x["value"]) == sid for x in cfg["sources"]):
+            raise ValueError("این منبع قبلاً ثبت شده است.")
+        if len(cfg["sources"]) >= 300:
+            raise ValueError("حداکثر ۳۰۰ منبع قابل ثبت است.")
+        cfg["sources"].append({"kind": kind, "value": value, "title": str(title or value)[:120], "enabled": True})
+        self.state["servicewatch"] = cfg
+        return sid
+
+    def remove_source(self, index):
+        cfg = self.cfg()
+        if not 0 <= int(index) < len(cfg["sources"]):
+            raise IndexError("منبع پیدا نشد.")
+        item = cfg["sources"].pop(int(index))
+        self.state["servicewatch"] = cfg
+        return item
+
+    async def _check_website(self, source, session):
+        value = source["value"]
+        if not await _public_source_url(value):
+            return {"status": "INVALID", "latency": None, "detail": "آدرس عمومی معتبر نیست"}
+        started = time.perf_counter()
+        try:
+            # Redirects are intentionally not followed, preventing redirect-based SSRF.
+            async with session.get(value, allow_redirects=False) as response:
+                latency = round((time.perf_counter() - started) * 1000, 1)
+                status = "UP" if 200 <= response.status < 400 else "DOWN"
+                detail = f"HTTP {response.status}"
+                return {"status": status, "latency": latency, "detail": detail}
+        except Exception as exc:
+            return {"status": "DOWN", "latency": None, "detail": type(exc).__name__}
+
+    async def _check_telegram(self, source):
+        started = time.perf_counter()
+        try:
+            value = source["value"]
+            peer = int(value) if str(value).lstrip("-").isdigit() else value
+            entity = await asyncio.wait_for(self.bot.get_entity(peer), timeout=12)
+            messages = await asyncio.wait_for(self.bot.get_messages(entity, limit=1), timeout=12)
+            latency = round((time.perf_counter() - started) * 1000, 1)
+            last = messages[0] if messages else None
+            last_at = getattr(last, "date", None)
+            detail = "دسترسی برقرار است"
+            if last_at:
+                detail += "؛ آخرین پیام: " + last_at.strftime("%Y-%m-%d %H:%M UTC")
+            return {"status": "UP", "latency": latency, "detail": detail}
+        except Exception as exc:
+            return {"status": "DOWN", "latency": None, "detail": type(exc).__name__}
 
     async def scan(self, notify=True):
         if self.lock.locked():
             return {"busy": True}
         async with self.lock:
-            started = time.time()
             cfg = self.cfg()
-            discovery = {"added": 0, "sources": len(cfg["sources"])}
-            if cfg.get("auto_discovery", True):
-                discovery = await self.discover_sources(force=False)
-                cfg = self.cfg()
-            items, errors, source_metrics = await _fetch_sources(cfg["sources"])
-            sem = asyncio.Semaphore(40)
-            results = await asyncio.gather(*(_probe(item, sem) for item in items))
-            new_fast, reachable = [], 0
-            con = _db(self.db_path)
+            sources = [x for x in cfg["sources"] if x.get("enabled", True)]
+            timeout = aiohttp.ClientTimeout(total=12, connect=5)
+            connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=120)
+            headers = {"User-Agent": "MafiaEmpire-ServiceWatch/1.0"}
+            results = []
+            async with aiohttp.ClientSession(timeout=timeout, connector=connector, headers=headers) as session:
+                sem = asyncio.Semaphore(12)
+                async def run_one(source):
+                    async with sem:
+                        if source["kind"] == "website":
+                            result = await self._check_website(source, session)
+                        else:
+                            result = await self._check_telegram(source)
+                        return source, result
+                results = await asyncio.gather(*(run_one(x) for x in sources), return_exceptions=False)
+
+            now = time.time()
+            up = down = changed = 0
+            con = sqlite3.connect(str(self.db_path), timeout=15)
             try:
-                for item, (ok, latency) in zip(items, results):
-                    old = con.execute("SELECT 1 FROM proxies WHERE proxy_key=?", (item["key"],)).fetchone()
-                    now = time.time()
-                    con.execute("""INSERT INTO proxies
-                        (proxy_key,server,port,secret,reachable,latency_ms,first_seen,last_checked,checks)
-                        VALUES (?,?,?,?,?,?,?,?,1)
-                        ON CONFLICT(proxy_key) DO UPDATE SET
-                        reachable=excluded.reachable,latency_ms=excluded.latency_ms,
-                        last_checked=excluded.last_checked,checks=proxies.checks+1""",
-                        (item["key"], item["server"], item["port"], item["secret"], int(ok), latency, now, now))
-                    if ok:
-                        reachable += 1
-                        if not old:
-                            new_fast.append((item, latency))
-                finished = time.time()
-                for metric in source_metrics:
-                    con.execute("""INSERT INTO source_health(source_url,last_checked,found_count,successful_scans,failed_scans)
-                        VALUES(?,?,?,?,?) ON CONFLICT(source_url) DO UPDATE SET
-                        last_checked=excluded.last_checked,
-                        found_count=excluded.found_count,
-                        successful_scans=source_health.successful_scans+excluded.successful_scans,
-                        failed_scans=source_health.failed_scans+excluded.failed_scans""",
-                        (metric["url"], finished, metric["found"], int(not metric["error"]), int(bool(metric["error"]))))
-                con.execute("INSERT INTO scan_runs(started_at,finished_at,sources_count,found_count,reachable_count,new_count,error_count) VALUES(?,?,?,?,?,?,?)",
-                            (started, finished, len(cfg["sources"]), len(items), reachable, len(new_fast), errors))
+                for source, result in results:
+                    sid = self.source_id(source["kind"], source["value"])
+                    old = con.execute("SELECT last_status,fail_count FROM source_state WHERE source_id=?", (sid,)).fetchone()
+                    previous = old[0] if old else None
+                    status = result["status"]
+                    if status == "UP":
+                        up += 1
+                        fail_count = 0
+                    else:
+                        down += 1
+                        fail_count = (int(old[1]) + 1) if old else 1
+                    if previous and previous != status:
+                        changed += 1
+                    detail = str(result.get("detail", ""))[:250]
+                    con.execute("""INSERT INTO source_state(source_id,last_status,last_latency_ms,last_checked,fail_count,detail)
+                        VALUES(?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET
+                        last_status=excluded.last_status,last_latency_ms=excluded.last_latency_ms,
+                        last_checked=excluded.last_checked,fail_count=excluded.fail_count,detail=excluded.detail""",
+                        (sid, status, result.get("latency"), now, fail_count, detail))
+                    con.execute("""INSERT INTO source_checks(source_id,kind,value,title,checked_at,status,latency_ms,detail)
+                        VALUES(?,?,?,?,?,?,?,?)""",
+                        (sid, source["kind"], source["value"], source.get("title", source["value"]), now,
+                         status, result.get("latency"), detail))
+                con.execute("DELETE FROM source_checks WHERE checked_at < ?", (now - 90 * 86400,))
                 con.commit()
             finally:
                 con.close()
-            if notify and cfg["notify"] and new_fast:
-                qualifying = [(x, ms) for x, ms in new_fast if ms <= cfg["max_latency_ms"]]
-                if qualifying:
-                    lines = ["🆕 <b>ProxyHunter | پروکسی‌های تازه پیدا شده</b>", "(فقط اتصال TCP بررسی شده؛ عملکرد کامل MTProto تضمین نشده است.)", ""]
-                    buttons = []
-                    for item, ms in sorted(qualifying, key=lambda x: x[1])[:8]:
-                        link = f"tg://proxy?server={item['server']}&port={item['port']}&secret={item['secret']}"
-                        lines.append(f"• <code>{html.escape(item['server'])}:{item['port']}</code> — <b>{ms} ms</b>")
-                        buttons.append([Button.url(f"🔗 اتصال | {ms} ms", link)])
-                    try:
-                        await self.bot.send_message(self.owner_id, "\n".join(lines), buttons=buttons, link_preview=False)
-                    except Exception as exc:
-                        print("[PROXYHUNTER NOTIFY ERROR]", type(exc).__name__)
-            return {"busy": False, "found": len(items), "reachable": reachable, "new": len(new_fast), "errors": errors,
-                    "sources": len(cfg["sources"]), "sources_added": discovery.get("added", 0)}
+            cfg["last_scan"] = now
+            self.state["servicewatch"] = cfg
+            if notify and cfg.get("notify") and changed:
+                try:
+                    report, _ = self.status_message(limit=50)
+                    await self.bot.send_message(self.owner_id, "🔔 <b>تغییر وضعیت سرویس‌ها</b>\n\n" + (report or "گزارشی موجود نیست."), parse_mode="html", link_preview=False)
+                except Exception as exc:
+                    print("[SERVICEWATCH NOTIFY ERROR]", type(exc).__name__)
+            return {"busy": False, "total": len(results), "up": up, "down": down, "changed": changed}
 
-    def best(self, limit=10):
-        con = _db(self.db_path)
+    def status_rows(self, limit=100):
+        active = [self.source_id(x["kind"], x["value"]) for x in self.cfg()["sources"]]
+        if not active:
+            return []
+        placeholders = ",".join("?" for _ in active)
+        con = sqlite3.connect(str(self.db_path), timeout=15)
+        con.row_factory = sqlite3.Row
         try:
-            rows = con.execute("SELECT server,port,secret,latency_ms,checks,last_checked FROM proxies WHERE reachable=1 AND latency_ms IS NOT NULL ORDER BY latency_ms ASC, checks DESC LIMIT ?", (limit,)).fetchall()
-            return [dict(row) for row in rows]
+            query = f"""SELECT s.source_id,s.last_status,s.last_latency_ms,s.last_checked,s.fail_count,s.detail,
+                c.kind,c.value,c.title FROM source_state s JOIN (
+                    SELECT source_id,kind,value,title,MAX(checked_at) AS latest FROM source_checks GROUP BY source_id
+                ) c ON c.source_id=s.source_id WHERE s.source_id IN ({placeholders})
+                ORDER BY CASE s.last_status WHEN 'DOWN' THEN 0 ELSE 1 END,s.last_latency_ms ASC LIMIT ?"""
+            return [dict(x) for x in con.execute(query, (*active, int(limit))).fetchall()]
         finally:
             con.close()
 
-    def history(self, limit=10):
-        con = _db(self.db_path)
+    def history(self, limit=12):
+        con = sqlite3.connect(str(self.db_path), timeout=15)
+        con.row_factory = sqlite3.Row
         try:
-            return [dict(row) for row in con.execute("SELECT * FROM scan_runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
-        finally:
-            con.close()
-
-    def top_sources(self, limit=8):
-        con = _db(self.db_path)
-        try:
-            rows = con.execute("""SELECT source_url,last_checked,found_count,successful_scans,failed_scans
-                FROM source_health ORDER BY found_count DESC, successful_scans DESC, failed_scans ASC LIMIT ?""", (limit,)).fetchall()
-            return [dict(row) for row in rows]
+            return [dict(x) for x in con.execute("SELECT * FROM source_checks ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()]
         finally:
             con.close()
 
     def stats(self):
-        con = _db(self.db_path)
-        try:
-            row = con.execute("SELECT COUNT(*),SUM(reachable),AVG(CASE WHEN reachable=1 THEN latency_ms END) FROM proxies").fetchone()
-            scans = con.execute("SELECT COUNT(*) FROM scan_runs").fetchone()[0]
-            return {"total": row[0] or 0, "reachable": row[1] or 0, "avg": row[2], "scans": scans}
-        finally:
-            con.close()
+        rows = self.status_rows(1000)
+        up = sum(1 for x in rows if x["last_status"] == "UP")
+        down = sum(1 for x in rows if x["last_status"] != "UP")
+        latencies = [float(x["last_latency_ms"]) for x in rows if x["last_status"] == "UP" and x["last_latency_ms"] is not None]
+        return {"total": len(rows), "up": up, "down": down, "avg": (sum(latencies) / len(latencies)) if latencies else None}
 
     def checkpoint(self):
-        """Flush committed SQLite WAL data before the bot's ZIP backup is created."""
         con = sqlite3.connect(str(self.db_path), timeout=15)
         try:
             con.execute("PRAGMA wal_checkpoint(FULL)")
         finally:
             con.close()
 
-    @staticmethod
-    def _connection_link(row):
-        query = urllib.parse.urlencode({
-            "server": str(row["server"]),
-            "port": str(row["port"]),
-            "secret": str(row["secret"]),
-        })
-        return "tg://proxy?" + query
-
-    def best_message(self, limit=10):
-        rows = self.best(limit)
+    def status_message(self, limit=50):
+        rows = self.status_rows(limit)
         if not rows:
-            return None, []
-        stamp = datetime.now().strftime("%Y/%m/%d — %H:%M")
-        lines = [
-            "✨ <b>PROXYHUNTER | منتخب پروکسی‌های برتر</b>",
-            "━━━━━━━━━━━━━━━━━━━━",
-            f"🕒 <i>آخرین بررسی: {stamp}</i>",
-            "📡 <i>مرتب‌سازی بر اساس زمان برقراری اتصال TCP</i>",
-            "",
-        ]
-        buttons = []
-        medals = ("🥇", "🥈", "🥉")
-        for index, row in enumerate(rows, 1):
-            link = self._connection_link(row)
-            medal = medals[index - 1] if index <= 3 else "🔹"
-            server = html.escape(str(row["server"]))
-            secret = html.escape(str(row["secret"]))
-            latency = float(row["latency_ms"] or 0)
-            lines.extend([
-                f"{medal} <b>پروکسی شماره {index}</b>",
-                f"🌐 <b>سرور:</b> <code>{server}</code>",
-                f"🔌 <b>پورت:</b> <code>{int(row['port'])}</code>",
-                f"🔐 <b>Secret:</b> <code>{secret}</code>",
-                f"⚡ <b>زمان اتصال TCP:</b> <code>{latency:.1f} ms</code>",
-                f"🧪 <b>تعداد تست:</b> {int(row['checks'])}",
-                f'🔗 <a href="{html.escape(link, quote=True)}">اتصال مستقیم به این پروکسی</a>',
-                "━━━━━━━━━━━━━━━━━━━━",
-            ])
-            buttons.append([Button.url(f"🔗 اتصال به #{index} | {latency:.1f} ms", link)])
-        lines.append("ℹ️ <i>عدد ms زمان اتصال TCP است و الزاماً معادل پینگ ICMP یا تضمین عملکرد کامل MTProto نیست.</i>")
-        return "\n".join(lines), buttons
+            return "📡 <b>ServiceWatch | گزارش سلامت سرویس‌ها</b>\n━━━━━━━━━━━━━━━━━━\nهنوز منبعی ثبت نشده است.", []
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        lines = ["📡 <b>ServiceWatch | گزارش سلامت سرویس‌ها</b>", "━━━━━━━━━━━━━━━━━━", f"🕒 <i>بررسی: {stamp}</i>", ""]
+        for row in rows:
+            icon = "🟢" if row["last_status"] == "UP" else "🔴"
+            kind = "وب‌سایت" if row["kind"] == "website" else "کانال تلگرام"
+            latency = f"{float(row['last_latency_ms']):.1f} ms" if row["last_latency_ms"] is not None else "—"
+            lines.append(f"{icon} <b>{html.escape(str(row['title']))}</b>")
+            lines.append(f"نوع: {kind} | وضعیت: <b>{row['last_status']}</b> | زمان پاسخ: <code>{latency}</code>")
+            lines.append(f"جزئیات: {html.escape(str(row['detail'] or '—'))}")
+            lines.append("━━━━━━━━━━━━━━━━━━")
+        return "\n".join(lines), []
 
     async def publish_best(self):
         cfg = self.cfg()
-        message, buttons = self.best_message(10)
-        if not message:
-            return {"sent": 0, "failed": 0, "reason": "no_proxies"}
+        message, buttons = self.status_message(50)
+        if not cfg["sources"]:
+            return {"sent": 0, "failed": 0, "pinned": 0, "reason": "no_sources"}
         destinations = []
         mode = cfg.get("publish_mode", "owner")
         if mode in ("owner", "both"):
-            destinations.append((self.owner_id, "پیوی مالک"))
+            destinations.append((self.owner_id, "پیوی مالک", False))
         if mode in ("targets", "both"):
-            destinations.extend((int(item["peer_id"]), item.get("title") or str(item["peer_id"])) for item in cfg.get("publish_targets", []))
+            destinations.extend((int(x["peer_id"]), x.get("title") or str(x["peer_id"]), True) for x in cfg.get("publish_targets", []))
         if not destinations:
-            return {"sent": 0, "failed": 0, "reason": "no_destinations"}
-        sent = failed = 0
-        for peer_id, title in destinations:
+            return {"sent": 0, "failed": 0, "pinned": 0, "reason": "no_destinations"}
+        sent = failed = pinned = 0
+        for peer_id, title, may_pin in destinations:
             try:
-                await self.bot.send_message(
-                    peer_id, message, buttons=buttons,
-                    parse_mode="html", link_preview=False
-                )
+                sent_msg = await self.bot.send_message(peer_id, message, buttons=buttons, parse_mode="html", link_preview=False)
                 sent += 1
+                if may_pin:
+                    try:
+                        await self.bot.pin_message(peer_id, sent_msg, notify=False)
+                        pinned += 1
+                    except Exception as pin_error:
+                        print("[SERVICEWATCH PIN SKIPPED]", str(peer_id), type(pin_error).__name__)
             except Exception as exc:
                 failed += 1
-                print("[PROXYHUNTER PUBLISH ERROR]", str(peer_id), type(exc).__name__)
-        return {"sent": sent, "failed": failed, "reason": None}
+                print("[SERVICEWATCH PUBLISH ERROR]", str(peer_id), type(exc).__name__)
+        return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None}
 
 
 def proxy_main_menu(engine):
@@ -588,66 +365,54 @@ def proxy_main_menu(engine):
     stats = engine.stats()
     state = "🟢 روشن" if cfg["enabled"] else "🔴 خاموش"
     avg = f"{stats['avg']:.1f} ms" if stats["avg"] is not None else "—"
+    websites = sum(1 for x in cfg["sources"] if x["kind"] == "website")
+    channels = sum(1 for x in cfg["sources"] if x["kind"] == "telegram")
+    last = time.strftime("%Y-%m-%d %H:%M", time.localtime(cfg["last_scan"])) if cfg["last_scan"] else "هنوز انجام نشده"
     text = (
-        "🔎 <b>ProxyHunter | مدیریت مالک</b>\n━━━━━━━━━━━━━━━━━━\n"
-        f"اسکن خودکار: {state}\nفاصله اسکن: {cfg['interval']} ثانیه\n"
-        f"منابع عمومی: {len(cfg['sources'])}\nکشف خودکار منابع: {'فعال' if cfg.get('auto_discovery', True) else 'غیرفعال'}\nپروکسی ثبت‌شده: {stats['total']}\n"
-        f"اتصال TCP فعال: {stats['reachable']}\nمیانگین تأخیر: {avg}\n"
-        f"تعداد اسکن‌ها: {stats['scans']}\nاعلان‌ها: {'فعال' if cfg['notify'] else 'غیرفعال'}\n\n"
-        "توجه: Ping در این نسخه با زمان برقراری اتصال TCP سنجیده می‌شود؛ تأیید کامل پروتکل MTProto نیست."
+        "📡 <b>ServiceWatch | پایش سلامت سرویس‌ها</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"پایش خودکار: {state}\nفاصله بررسی: {cfg['interval'] // 60} دقیقه\n"
+        f"🌐 وب‌سایت‌ها: {websites}\n📣 کانال‌ها/گروه‌های تلگرام: {channels}\n"
+        f"🟢 سالم: {stats['up']} | 🔴 قطع/خطادار: {stats['down']}\n"
+        f"میانگین زمان پاسخ: {avg}\nآخرین بررسی: {last}\n"
+        f"اعلان تغییر وضعیت: {'فعال' if cfg['notify'] else 'غیرفعال'}"
     )
     rows = [
-        [Button.inline("▶️ اسکن همین الان", data=b"proxy_scan")],
-        [Button.inline("🏆 بهترین پروکسی‌ها", data=b"proxy_best"), Button.inline("📜 تاریخچه", data=b"proxy_history")],
-        [Button.inline("🌐 منابع خودکار", data=b"proxy_sources"), Button.inline("⚙️ تنظیمات", data=b"proxy_settings")],
-        [Button.inline("📣 انتشار در کانال/گروه/پیوی", data=b"proxy_publish")],
-        [Button.inline("⏸ خاموش‌کردن اسکن" if cfg["enabled"] else "▶️ روشن‌کردن اسکن", data=b"proxy_toggle")],
+        [Button.inline("🔎 بررسی همه منابع", data=b"proxy_scan")],
+        [Button.inline("📊 وضعیت سرویس‌ها", data=b"proxy_best"), Button.inline("📜 تاریخچه", data=b"proxy_history")],
+        [Button.inline("🌐 مدیریت منابع", data=b"proxy_sources"), Button.inline("⚙️ تنظیمات", data=b"proxy_settings")],
+        [Button.inline("📣 انتشار گزارش", data=b"proxy_publish")],
+        [Button.inline("⏸ خاموش‌کردن پایش" if cfg["enabled"] else "▶️ روشن‌کردن پایش", data=b"proxy_toggle")],
         [Button.inline("⬅️ پنل مالک", data=b"menu")],
     ]
     return text, rows
 
 
 def proxy_best_panel(engine):
-    text, rows = engine.best_message(10)
-    if not text:
-        text = (
-            "🏆 <b>منتخب پروکسی‌های برتر</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-            "هنوز نتیجه‌ای ثبت نشده است. ابتدا یک اسکن انجام بده."
-        )
-    rows.extend([
-        [Button.inline("🔄 تازه‌سازی", data=b"proxy_best")],
-        [Button.inline("⬅️ ProxyHunter", data=b"proxy_menu")],
-    ])
+    text, rows = engine.status_message(50)
+    rows = [[Button.inline("🔄 تازه‌سازی", data=b"proxy_scan")], [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")]]
     return text, rows
 
 
 def proxy_sources_panel(engine):
     cfg = engine.cfg()
     sources = cfg["sources"]
-    last = cfg.get("last_discovery", 0)
-    last_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "هنوز اجرا نشده"
-    lines = [
-        "🌐 <b>سامانه کشف خودکار منابع</b>", "━━━━━━━━━━━━━━━━━━",
-        f"منابع ثبت‌شده: {len(sources)}", f"آخرین جست‌وجوی خودکار: {last_text}",
-        "منابع از فهرست‌های عمومی وب/GitHub و پیش‌نمایش کانال‌های عمومی فارسی و خارجی جمع‌آوری می‌شوند.",
-        "",
-        "<b>نمونه منابع فعال:</b>",
-    ]
-    for i, url in enumerate(sources[:8], 1):
-        lines.append(f"{i}. <code>{html.escape(url[:125])}</code>")
-    if len(sources) > 8:
-        lines.append(f"… و {len(sources)-8} منبع دیگر")
-    ranked = engine.top_sources(5)
-    lines.extend(["", "<b>منابع پربازده بر اساس تعداد پروکسی‌های استخراج‌شده:</b>"])
-    if ranked:
-        for i, row in enumerate(ranked, 1):
-            lines.append(f"{i}. {html.escape(row['source_url'][:95])} — {row['found_count']} مورد | موفق: {row['successful_scans']} | خطا: {row['failed_scans']}")
-    else:
-        lines.append("پس از اولین اسکن، رتبه‌بندی منابع نمایش داده می‌شود.")
+    websites = [x for x in sources if x["kind"] == "website"]
+    channels = [x for x in sources if x["kind"] == "telegram"]
+    lines = ["🌐 <b>منابع پایش ServiceWatch</b>", "━━━━━━━━━━━━━━━━━━", f"مجموع منابع: {len(sources)} / ۳۰۰", f"وب‌سایت‌ها: {len(websites)}", f"کانال‌ها/گروه‌های تلگرام: {len(channels)}", ""]
+    for i, item in enumerate(sources[:30], 1):
+        kind = "🌐 سایت" if item["kind"] == "website" else "📣 تلگرام"
+        lines.append(f"{i}. {kind} — <b>{html.escape(str(item.get('title') or item['value']))}</b>")
+        lines.append(f"   <code>{html.escape(str(item['value'])[:140])}</code>")
+    if len(sources) > 30:
+        lines.append(f"… و {len(sources)-30} منبع دیگر")
     rows = [
-        [Button.inline("🔎 کشف منابع جدید همین حالا", data=b"proxy_discover")],
-        [Button.inline("⬅️ ProxyHunter", data=b"proxy_menu")],
+        [Button.inline("➕ افزودن وب‌سایت", data=b"proxy_addsource"), Button.inline("➕ افزودن کانال تلگرام", data=b"proxy_addtelegram")],
+        [Button.inline("🔎 بررسی همه منابع", data=b"proxy_scan")],
     ]
+    for i, item in enumerate(sources[:20]):
+        title = str(item.get("title") or item["value"])[:18]
+        rows.append([Button.inline(f"🗑 حذف {title}", data=f"proxy_delsource:{i}".encode())])
+    rows.append([Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")])
     return "\n".join(lines), rows
 
 
@@ -657,173 +422,146 @@ def proxy_settings_panel(engine):
         [Button.inline("۱ دقیقه", data=b"proxy_interval:60"), Button.inline("۵ دقیقه", data=b"proxy_interval:300"), Button.inline("۱۰ دقیقه", data=b"proxy_interval:600")],
         [Button.inline("۱۵ دقیقه", data=b"proxy_interval:900"), Button.inline("۳۰ دقیقه", data=b"proxy_interval:1800"), Button.inline("۱ ساعت", data=b"proxy_interval:3600")],
         [Button.inline("🔔 اعلان روشن" if not cfg["notify"] else "🔕 اعلان خاموش", data=b"proxy_notify")],
-        [Button.inline("کشف خودکار: روشن" if not cfg.get("auto_discovery", True) else "کشف خودکار: خاموش", data=b"proxy_autodiscovery")],
-        [Button.inline("⬅️ ProxyHunter", data=b"proxy_menu")],
+        [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")],
     ]
-    text = ("⚙️ <b>تنظیمات ProxyHunter</b>\n━━━━━━━━━━━━━━━━━━\n"
-            f"فاصله اسکن: {cfg['interval']} ثانیه\n"
-            f"اعلان پروکسی جدید: {'فعال' if cfg['notify'] else 'غیرفعال'}\n"
-            f"حداکثر تأخیر اعلان: {cfg['max_latency_ms']} ms\n"
-            f"کشف خودکار منابع: {'فعال' if cfg.get('auto_discovery', True) else 'غیرفعال'}\n\n"
-            "منابع عمومی به‌صورت خودکار از وب، GitHub و پیش‌نمایش کانال‌های عمومی جمع‌آوری می‌شوند.")
+    text = ("⚙️ <b>تنظیمات ServiceWatch</b>\n━━━━━━━━━━━━━━━━━━\n"
+            f"فاصله بررسی: هر {cfg['interval'] // 60} دقیقه\n"
+            f"اعلان تغییر وضعیت: {'فعال' if cfg['notify'] else 'غیرفعال'}\n"
+            "وب‌سایت‌ها با درخواست HTTP و کانال‌های تلگرام با بررسی دسترسی و آخرین پیام پایش می‌شوند.")
     return text, rows
 
 
 def proxy_publish_panel(engine):
     cfg = engine.cfg()
     mode_labels = {"owner": "فقط پیوی مالک", "targets": "فقط کانال‌ها و گروه‌ها", "both": "پیوی مالک + کانال‌ها و گروه‌ها"}
-    mode = cfg.get("publish_mode", "owner")
     targets = cfg.get("publish_targets", [])
-    lines = [
-        "📣 <b>انتشار خودکار پروکسی‌ها</b>",
-        "━━━━━━━━━━━━━━━━━━━━",
-        f"وضعیت انتشار: {'🟢 فعال' if cfg['publish_enabled'] else '🔴 غیرفعال'}",
-        f"فاصله انتشار: هر {cfg['publish_interval'] // 60} دقیقه",
-        f"محل انتشار: {mode_labels.get(mode, mode)}",
-        f"تعداد کانال/گروه ثبت‌شده: {len(targets)}",
-        "",
-        "<b>مقصدهای ثبت‌شده:</b>",
-    ]
+    lines = ["📣 <b>انتشار خودکار گزارش سلامت</b>", "━━━━━━━━━━━━━━━━━━━━",
+             f"وضعیت انتشار: {'🟢 فعال' if cfg['publish_enabled'] else '🔴 غیرفعال'}",
+             f"فاصله انتشار: هر {cfg['publish_interval'] // 60} دقیقه",
+             f"محل انتشار: {mode_labels.get(cfg['publish_mode'], cfg['publish_mode'])}",
+             f"تعداد مقصدها: {len(targets)}", "", "<b>مقصدهای ثبت‌شده:</b>"]
     if targets:
         for i, item in enumerate(targets, 1):
             lines.append(f"{i}. {html.escape(str(item.get('title') or item['peer_id']))} — <code>{item['peer_id']}</code>")
     else:
-        lines.append("هنوز کانال یا گروهی اضافه نشده است.")
+        lines.append("هنوز مقصدی اضافه نشده است.")
     rows = [
-        [Button.inline("🟢 فعال‌کردن انتشار" if not cfg['publish_enabled'] else "🔴 خاموش‌کردن انتشار", data=b"proxy_publish_toggle")],
+        [Button.inline("🟢 فعال‌کردن انتشار" if not cfg["publish_enabled"] else "🔴 خاموش‌کردن انتشار", data=b"proxy_publish_toggle")],
         [Button.inline("👤 فقط پیوی مالک", data=b"proxy_publish_mode:owner"), Button.inline("👥 فقط کانال/گروه", data=b"proxy_publish_mode:targets")],
         [Button.inline("🔁 پیوی + کانال/گروه", data=b"proxy_publish_mode:both")],
-        [Button.inline("➕ افزودن کانال یا گروه", data=b"proxy_publish_add")],
+        [Button.inline("➕ افزودن مقصد انتشار", data=b"proxy_publish_add")],
     ]
     for i, item in enumerate(targets[:30]):
-        title = str(item.get("title") or item["peer_id"])[:24]
-        rows.append([Button.inline(f"🗑 حذف {title}", data=f"proxy_publish_remove:{i}".encode())])
+        rows.append([Button.inline(f"🗑 حذف {str(item.get('title') or item['peer_id'])[:24]}", data=f"proxy_publish_remove:{i}".encode())])
     rows.extend([
         [Button.inline("⏱ هر ۵ دقیقه", data=b"proxy_publish_interval:300"), Button.inline("⏱ هر ۱۰ دقیقه", data=b"proxy_publish_interval:600")],
         [Button.inline("⏱ هر ۱۵ دقیقه", data=b"proxy_publish_interval:900"), Button.inline("⏱ هر ۳۰ دقیقه", data=b"proxy_publish_interval:1800")],
-        [Button.inline("🚀 انتشار همین الان", data=b"proxy_publish_now")],
-        [Button.inline("⬅️ ProxyHunter", data=b"proxy_menu")],
+        [Button.inline("🚀 انتشار گزارش همین الان", data=b"proxy_publish_now")],
+        [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")],
     ])
     return "\n".join(lines), rows
 
 
 async def proxy_owner_callback(event, user_id, action, argument, engine, state, owner_id, flows, clear_flow, show, save_state):
-    # Hard identity check; role permissions and owner_full never grant this feature.
     if int(user_id) != int(owner_id):
         return "⛔ این قابلیت فقط در اختیار مالک اصلی ربات است."
     cfg = engine.cfg()
     if action == "proxy_menu":
         text, rows = proxy_main_menu(engine); await show(event, text, rows); return None
     if action == "proxy_scan":
-        await event.answer("اسکن آغاز شد؛ ممکن است کمی زمان ببرد.")
+        await event.answer("در حال بررسی وب‌سایت‌ها و کانال‌های ثبت‌شده…")
         result = await engine.scan(notify=False)
         save_state()
         if result.get("busy"):
-            await show(event, "یک اسکن دیگر در حال اجراست.", [[Button.inline("⬅️ بازگشت", data=b"proxy_menu")]])
+            await show(event, "یک بررسی دیگر در حال اجراست.", [[Button.inline("⬅️ بازگشت", data=b"proxy_menu")]])
         else:
             text, rows = proxy_main_menu(engine)
-            await show(event, f"✅ اسکن تمام شد\nیافته: {result['found']}\nTCP قابل‌دسترسی: {result['reachable']}\nجدید: {result['new']}\nخطای منبع: {result['errors']}\n\n" + text, rows)
+            await show(event, f"✅ بررسی تمام شد\nکل منابع: {result['total']}\n🟢 سالم: {result['up']}\n🔴 خطادار: {result['down']}\n🔄 تغییر وضعیت: {result['changed']}\n\n" + text, rows)
         return None
     if action == "proxy_best":
         text, rows = proxy_best_panel(engine); await show(event, text, rows); return None
     if action == "proxy_history":
-        history = engine.history(12)
-        lines = ["📜 <b>تاریخچه اسکن‌ها</b>", "━━━━━━━━━━━━━━━━━━"]
+        history = engine.history(15)
+        lines = ["📜 <b>تاریخچه بررسی منابع</b>", "━━━━━━━━━━━━━━━━━━"]
         if not history:
-            lines.append("هنوز اسکن ثبت نشده است.")
+            lines.append("هنوز بررسی ثبت نشده است.")
         for row in history:
-            dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["finished_at"]))
-            lines.append(f"\n#{row['id']} | {dt}\nمنابع: {row['sources_count']} | یافته: {row['found_count']} | TCP فعال: {row['reachable_count']} | جدید: {row['new_count']} | خطا: {row['error_count']}")
-        await show(event, "\n".join(lines), [[Button.inline("⬅️ ProxyHunter", data=b"proxy_menu")]])
+            dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["checked_at"]))
+            kind = "وب‌سایت" if row["kind"] == "website" else "تلگرام"
+            ms = f"{row['latency_ms']:.1f} ms" if row["latency_ms"] is not None else "—"
+            lines.append(f"\n{html.escape(row['title'])}\n{kind} | {row['status']} | {ms}\n{html.escape(row['detail'])}\n{dt}")
+        await show(event, "\n".join(lines), [[Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")]])
         return None
     if action == "proxy_sources":
         text, rows = proxy_sources_panel(engine); await show(event, text, rows); return None
     if action == "proxy_discover":
-        await event.answer("در حال جست‌وجوی منابع عمومی وب و GitHub…")
-        result = await engine.discover_sources(force=True)
-        save_state()
+        result = await engine.scan(notify=False); save_state()
         text, rows = proxy_sources_panel(engine)
-        await show(event, f"✅ جست‌وجوی منابع تمام شد.\nمنابع جدید: {result['added']}\nمجموع منابع: {result['sources']}\n\n" + text, rows)
+        await show(event, f"✅ بررسی منابع انجام شد: سالم {result.get('up', 0)} | خطادار {result.get('down', 0)}\n\n" + text, rows)
         return None
-    if action == "proxy_autodiscovery":
-        cfg["auto_discovery"] = not cfg.get("auto_discovery", True)
-        state["proxyhunter"] = cfg; save_state()
-        text, rows = proxy_settings_panel(engine); await show(event, text, rows); return None
     if action == "proxy_addsource":
         await clear_flow(user_id)
         flows[user_id] = {"step": "proxyhunter_add_source"}
-        await event.respond("آدرس کامل منبع عمومی را بفرست (http یا https). برای کانال عمومی می‌توانی لینک صفحه پیش‌نمایش t.me/s/نام‌کانال را وارد کنی.\nلغو: /cancel")
+        await event.respond("🌐 آدرس کامل وب‌سایت تحت مدیریتت را بفرست؛ نمونه: https://status.example.com\nفقط HTTP/HTTPS عمومی پذیرفته می‌شود.\nلغو: /cancel")
+        return None
+    if action == "proxy_addtelegram":
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "proxyhunter_add_telegram"}
+        await event.respond("📣 آیدی کانال یا گروه تلگرامی که ربات به آن دسترسی دارد را بفرست؛ نمونه: @my_channel یا -1001234567890\nبرای کانال خصوصی، ابتدا ربات را به آن اضافه کن.\nلغو: /cancel")
         return None
     if action == "proxy_delsource":
-        try: idx = int(argument)
-        except (TypeError, ValueError): return "شماره منبع نامعتبر است."
-        if not 0 <= idx < len(cfg["sources"]): return "این منبع وجود ندارد."
-        removed = cfg["sources"].pop(idx); state["proxyhunter"] = cfg
-        save_state()
-        text, rows = proxy_sources_panel(engine); await show(event, f"✅ منبع حذف شد: {html.escape(removed)}\n\n" + text, rows); return None
+        try: removed = engine.remove_source(int(argument))
+        except Exception: return "شماره منبع نامعتبر است."
+        save_state(); text, rows = proxy_sources_panel(engine)
+        await show(event, f"✅ منبع حذف شد: {html.escape(str(removed.get('title') or removed['value']))}\n\n" + text, rows); return None
     if action == "proxy_toggle":
-        cfg["enabled"] = not cfg["enabled"]; state["proxyhunter"] = cfg; save_state()
+        cfg["enabled"] = not cfg["enabled"]; state["servicewatch"] = cfg; save_state()
         text, rows = proxy_main_menu(engine); await show(event, text, rows); return None
     if action == "proxy_notify":
-        cfg["notify"] = not cfg["notify"]; state["proxyhunter"] = cfg; save_state()
+        cfg["notify"] = not cfg["notify"]; state["servicewatch"] = cfg; save_state()
         text, rows = proxy_settings_panel(engine); await show(event, text, rows); return None
     if action == "proxy_interval":
         try: value = int(argument)
-        except (TypeError, ValueError): return "فاصله اسکن نامعتبر است."
+        except (TypeError, ValueError): return "فاصله بررسی نامعتبر است."
         if value not in (60, 300, 600, 900, 1800, 3600): return "این فاصله پشتیبانی نمی‌شود."
-        cfg["interval"] = value; state["proxyhunter"] = cfg; save_state()
-        text, rows = proxy_settings_panel(engine); await show(event, "✅ فاصله اسکن ذخیره شد.\n\n" + text, rows); return None
+        cfg["interval"] = value; state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_settings_panel(engine); await show(event, "✅ فاصله بررسی ذخیره شد.\n\n" + text, rows); return None
     if action == "proxy_publish":
         text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
     if action == "proxy_publish_toggle":
-        cfg["publish_enabled"] = not cfg.get("publish_enabled", False)
-        state["proxyhunter"] = cfg; save_state()
+        cfg["publish_enabled"] = not cfg.get("publish_enabled", False); state["servicewatch"] = cfg; save_state()
         text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
     if action == "proxy_publish_mode":
-        if argument not in ("owner", "targets", "both"):
-            return "حالت انتشار نامعتبر است."
-        cfg["publish_mode"] = argument
-        state["proxyhunter"] = cfg; save_state()
+        if argument not in ("owner", "targets", "both"): return "حالت انتشار نامعتبر است."
+        cfg["publish_mode"] = argument; state["servicewatch"] = cfg; save_state()
         text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
     if action == "proxy_publish_interval":
         try: value = int(argument)
         except (TypeError, ValueError): return "فاصله انتشار نامعتبر است."
         if value not in (300, 600, 900, 1800): return "این فاصله پشتیبانی نمی‌شود."
-        cfg["publish_interval"] = value
-        state["proxyhunter"] = cfg; save_state()
+        cfg["publish_interval"] = value; state["servicewatch"] = cfg; save_state()
         text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
     if action == "proxy_publish_add":
-        await clear_flow(user_id)
-        flows[user_id] = {"step": "proxyhunter_add_target"}
-        await event.respond(
-            "📨 آیدی عددی یا آیدی عمومی کانال/گروه را بفرست؛ مثلاً <code>@my_channel</code> یا <code>-1001234567890</code>.\n"
-            "ربات باید عضو مقصد باشد و برای کانال اجازه ارسال پست داشته باشد.\nبرای لغو: /cancel",
-            parse_mode="html"
-        )
+        await clear_flow(user_id); flows[user_id] = {"step": "proxyhunter_add_target"}
+        await event.respond("📨 آیدی عددی یا آیدی عمومی کانال/گروه مقصد گزارش را بفرست؛ نمونه: @my_channel یا -1001234567890\nبرای مقصد خصوصی، ربات باید عضو باشد. برای سنجاق گزارش، ربات باید اجازه Pin داشته باشد.\nلغو: /cancel")
         return None
     if action == "proxy_publish_remove":
         try: idx = int(argument)
         except (TypeError, ValueError): return "شماره مقصد نامعتبر است."
         targets = cfg.get("publish_targets", [])
         if not 0 <= idx < len(targets): return "این مقصد وجود ندارد."
-        removed = targets.pop(idx)
-        state["proxyhunter"] = cfg; save_state()
+        removed = targets.pop(idx); state["servicewatch"] = cfg; save_state()
         text, rows = proxy_publish_panel(engine)
-        await show(event, f"✅ مقصد حذف شد: {html.escape(str(removed.get('title') or removed['peer_id']))}\n\n" + text, rows)
-        return None
+        await show(event, f"✅ مقصد حذف شد: {html.escape(str(removed.get('title') or removed['peer_id']))}\n\n" + text, rows); return None
     if action == "proxy_publish_now":
-        await event.answer("در حال انتشار فهرست پروکسی‌های برتر…")
+        await event.answer("در حال انتشار گزارش سلامت…")
         result = await engine.publish_best()
-        cfg["last_publish"] = time.time(); state["proxyhunter"] = cfg; save_state()
+        cfg["last_publish"] = time.time(); state["servicewatch"] = cfg; save_state()
         text, rows = proxy_publish_panel(engine)
-        if result.get("reason") == "no_proxies":
-            note = "❌ هنوز پروکسی قابل‌انتشاری ثبت نشده است."
-        elif result.get("reason") == "no_destinations":
-            note = "⚠️ مقصدی برای انتشار انتخاب نشده است؛ حالت انتشار یا مقصدها را تنظیم کن."
-        else:
-            note = f"✅ ارسال موفق: {result['sent']}\n⚠️ ارسال ناموفق: {result['failed']}"
-        await show(event, note + "\n\n" + text, rows)
-        return None
+        if result.get("reason") == "no_sources": note = "❌ هنوز منبعی برای پایش ثبت نشده است."
+        elif result.get("reason") == "no_destinations": note = "⚠️ مقصدی برای انتشار انتخاب نشده است."
+        else: note = f"✅ ارسال موفق: {result['sent']}\n📌 سنجاق موفق: {result['pinned']}\n⚠️ ارسال ناموفق: {result['failed']}"
+        await show(event, note + "\n\n" + text, rows); return None
     if action == "proxy_settings":
         text, rows = proxy_settings_panel(engine); await show(event, text, rows); return None
     return None
@@ -837,20 +575,20 @@ async def proxy_background_loop(engine, state, save_state):
         if cfg["enabled"] and cfg["sources"] and now - last_scan >= cfg["interval"]:
             try:
                 result = await engine.scan(notify=True)
-                print("[PROXYHUNTER SCAN]", result)
+                print("[SERVICEWATCH SCAN]", result)
             except Exception as exc:
-                print("[PROXYHUNTER ERROR]", type(exc).__name__)
+                print("[SERVICEWATCH ERROR]", type(exc).__name__)
             last_scan = time.time()
         cfg = engine.cfg()
         now = time.time()
         if cfg.get("publish_enabled") and now - cfg.get("last_publish", 0) >= cfg["publish_interval"]:
             try:
                 result = await engine.publish_best()
-                print("[PROXYHUNTER PUBLISH]", result)
+                print("[SERVICEWATCH PUBLISH]", result)
             except Exception as exc:
-                print("[PROXYHUNTER PUBLISH ERROR]", type(exc).__name__)
+                print("[SERVICEWATCH PUBLISH ERROR]", type(exc).__name__)
             cfg["last_publish"] = time.time()
-            state["proxyhunter"] = cfg
+            state["servicewatch"] = cfg
         save_state()
         await asyncio.sleep(15)
 
@@ -4845,7 +4583,7 @@ def default_state():
 
 
 STATE = default_state()
-PROXYHUNTER = None  # فقط در main و با OWNER_ID ثابت راه‌اندازی می‌شود.
+PROXYHUNTER = None  # ServiceWatch؛ فقط برای OWNER_ID ثابت راه‌اندازی می‌شود.
 
 
 def get_max_accounts():
@@ -7771,9 +7509,9 @@ def owner_menu(user_id=None):
         [Button.inline(global_label, data=b"gtog")]
     ]
 
-    # ProxyHunter is displayed only to the immutable OWNER_ID, never owner_full admins.
+    # ServiceWatch is displayed only to the immutable OWNER_ID, never owner_full admins.
     if user_id is not None and int(user_id) == int(OWNER_ID):
-        rows.insert(-1, [Button.inline("🔎 ProxyHunter | جست‌وجوی MTProto", data=b"proxy_menu")])
+        rows.insert(-1, [Button.inline("📡 ServiceWatch | پایش سرویس‌ها", data=b"proxy_menu")])
 
     text = (
         "👑 پنل مالک\n"
@@ -9224,8 +8962,8 @@ async def run_broadcast(sender_id, message, recipients):
 
 def make_backup_zip():
 
-    # ProxyHunter uses SQLite WAL; checkpoint it so the complete proxy list and
-    # scan history are safely included in the same DATA_DIR backup archive.
+    # ServiceWatch uses SQLite WAL; checkpoint it so source configuration and
+    # monitoring history are safely included in the same DATA_DIR backup archive.
     if PROXYHUNTER is not None:
         PROXYHUNTER.checkpoint()
 
@@ -9442,7 +9180,7 @@ async def dispatch_callback(event, user_id, action, argument):
 
     if action.startswith("proxy_"):
         if PROXYHUNTER is None:
-            return "ProxyHunter هنوز راه‌اندازی نشده است."
+            return "ServiceWatch هنوز راه‌اندازی نشده است."
         return await proxy_owner_callback(
             event, user_id, action, argument, PROXYHUNTER, STATE, OWNER_ID,
             flows, clear_flow, show, save_bot_state
@@ -11092,33 +10830,52 @@ async def bot_message_handler(event):
         await event.respond("لغو شد. برای منو: /start")
         return
 
-    # ---------- ProxyHunter: افزودن منبع (فقط OWNER_ID) ----------
+    # ---------- ServiceWatch: افزودن وب‌سایت تحت مدیریت مالک ----------
 
     if step == "proxyhunter_add_source":
-
         if int(user_id) != int(OWNER_ID):
             await clear_flow(user_id)
             await event.respond("⛔ فقط مالک اصلی مجاز است.")
             return
-
         source_url = text.strip()
         if len(source_url) > 500 or not await validate_source_url(source_url):
-            await event.respond("❌ آدرس معتبر و عمومی نیست. فقط URL عمومی http/https مجاز است؛ آدرس‌های داخلی و خصوصی پذیرفته نمی‌شوند. دوباره بفرست یا /cancel.")
+            await event.respond("❌ آدرس عمومی معتبر نیست. فقط URL عمومی http/https مجاز است. دوباره بفرست یا /cancel.")
             return
-
-        cfg = STATE.setdefault("proxyhunter", {})
-        sources = cfg.setdefault("sources", [])
-        if source_url in sources:
-            await event.respond("این منبع قبلاً ثبت شده است.")
+        try:
+            PROXYHUNTER.add_source("website", source_url, source_url)
+        except ValueError as exc:
+            await event.respond("❌ " + str(exc))
             return
-        if len(sources) >= 100:
-            await event.respond("حداکثر ۱۰۰ منبع می‌توانی ثبت کنی.")
-            return
-        sources.append(source_url)
         save_bot_state()
         await clear_flow(user_id)
         panel_text, rows = proxy_sources_panel(PROXYHUNTER)
-        await event.respond("✅ منبع عمومی اضافه شد.\n\n" + panel_text, buttons=rows)
+        await event.respond("✅ وب‌سایت برای پایش ثبت شد.\n\n" + panel_text, buttons=rows)
+        return
+
+    # ---------- ServiceWatch: افزودن کانال/گروه تلگرام ----------
+
+    if step == "proxyhunter_add_telegram":
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
+        raw_peer = text.strip()
+        try:
+            if not raw_peer or len(raw_peer) > 100:
+                raise ValueError("شناسه نامعتبر است.")
+            peer_arg = int(raw_peer) if raw_peer.lstrip("-").isdigit() else raw_peer
+            entity = await bot.get_entity(peer_arg)
+            peer_id = int(utils.get_peer_id(entity))
+            title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(peer_id)
+            # Confirm read access before saving; private channels require bot membership.
+            await bot.get_messages(entity, limit=1)
+            PROXYHUNTER.add_source("telegram", str(peer_id), str(title))
+            save_bot_state()
+            await clear_flow(user_id)
+            panel_text, rows = proxy_sources_panel(PROXYHUNTER)
+            await event.respond("✅ کانال/گروه تلگرام برای پایش ثبت شد.\n\n" + panel_text, buttons=rows)
+        except Exception as exc:
+            await event.respond("❌ ربات به این کانال/گروه دسترسی ندارد یا شناسه معتبر نیست. برای مقصد خصوصی ابتدا ربات را عضو کن و دوباره تلاش کن.\nلغو: /cancel\n" + html.escape(type(exc).__name__))
         return
 
     if step == "proxyhunter_add_target":
@@ -11143,7 +10900,7 @@ async def bot_message_handler(event):
                 await event.respond("حداکثر ۳۰ مقصد می‌توانی ثبت کنی.")
                 return
             targets.append({"peer_id": peer_id, "title": str(title)[:100]})
-            STATE["proxyhunter"] = cfg
+            STATE["servicewatch"] = cfg
             save_bot_state()
             await clear_flow(user_id)
             panel_text, rows = proxy_publish_panel(PROXYHUNTER)
