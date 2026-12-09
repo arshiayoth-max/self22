@@ -23,7 +23,7 @@ from aiohttp import ClientSession, web
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from telethon import TelegramClient, events, connection, Button
+from telethon import TelegramClient, events, connection, Button, utils
 from telethon.sessions import StringSession
 from cryptography.fernet import Fernet
 
@@ -97,6 +97,11 @@ DEFAULT_PROXY_CONFIG = {
     "auto_discovery": True,
     "last_discovery": 0,
     "sources": [],
+    "publish_enabled": False,
+    "publish_interval": 600,
+    "publish_mode": "owner",
+    "publish_targets": [],
+    "last_publish": 0,
 }
 
 
@@ -112,6 +117,13 @@ def proxy_config(state):
     ))
     cfg["auto_discovery"] = bool(cfg.get("auto_discovery", True))
     cfg["last_discovery"] = float(cfg.get("last_discovery", 0) or 0)
+    cfg["publish_enabled"] = bool(cfg.get("publish_enabled", False))
+    cfg["publish_interval"] = max(60, min(86400, int(cfg.get("publish_interval", 600))))
+    if cfg.get("publish_mode") not in ("owner", "targets", "both"):
+        cfg["publish_mode"] = "owner"
+    targets = cfg.get("publish_targets", [])
+    cfg["publish_targets"] = [x for x in targets if isinstance(x, dict) and str(x.get("peer_id", "")).lstrip("-").isdigit()]
+    cfg["last_publish"] = float(cfg.get("last_publish", 0) or 0)
     return cfg
 
 
@@ -501,6 +513,75 @@ class ProxyHunter:
         finally:
             con.close()
 
+    @staticmethod
+    def _connection_link(row):
+        query = urllib.parse.urlencode({
+            "server": str(row["server"]),
+            "port": str(row["port"]),
+            "secret": str(row["secret"]),
+        })
+        return "tg://proxy?" + query
+
+    def best_message(self, limit=10):
+        rows = self.best(limit)
+        if not rows:
+            return None, []
+        stamp = datetime.now().strftime("%Y/%m/%d — %H:%M")
+        lines = [
+            "✨ <b>PROXYHUNTER | منتخب پروکسی‌های برتر</b>",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"🕒 <i>آخرین بررسی: {stamp}</i>",
+            "📡 <i>مرتب‌سازی بر اساس زمان برقراری اتصال TCP</i>",
+            "",
+        ]
+        buttons = []
+        medals = ("🥇", "🥈", "🥉")
+        for index, row in enumerate(rows, 1):
+            link = self._connection_link(row)
+            medal = medals[index - 1] if index <= 3 else "🔹"
+            server = html.escape(str(row["server"]))
+            secret = html.escape(str(row["secret"]))
+            latency = float(row["latency_ms"] or 0)
+            lines.extend([
+                f"{medal} <b>پروکسی شماره {index}</b>",
+                f"🌐 <b>سرور:</b> <code>{server}</code>",
+                f"🔌 <b>پورت:</b> <code>{int(row['port'])}</code>",
+                f"🔐 <b>Secret:</b> <code>{secret}</code>",
+                f"⚡ <b>زمان اتصال TCP:</b> <code>{latency:.1f} ms</code>",
+                f"🧪 <b>تعداد تست:</b> {int(row['checks'])}",
+                f'🔗 <a href="{html.escape(link, quote=True)}">اتصال مستقیم به این پروکسی</a>',
+                "━━━━━━━━━━━━━━━━━━━━",
+            ])
+            buttons.append([Button.url(f"🔗 اتصال به #{index} | {latency:.1f} ms", link)])
+        lines.append("ℹ️ <i>عدد ms زمان اتصال TCP است و الزاماً معادل پینگ ICMP یا تضمین عملکرد کامل MTProto نیست.</i>")
+        return "\n".join(lines), buttons
+
+    async def publish_best(self):
+        cfg = self.cfg()
+        message, buttons = self.best_message(10)
+        if not message:
+            return {"sent": 0, "failed": 0, "reason": "no_proxies"}
+        destinations = []
+        mode = cfg.get("publish_mode", "owner")
+        if mode in ("owner", "both"):
+            destinations.append((self.owner_id, "پیوی مالک"))
+        if mode in ("targets", "both"):
+            destinations.extend((int(item["peer_id"]), item.get("title") or str(item["peer_id"])) for item in cfg.get("publish_targets", []))
+        if not destinations:
+            return {"sent": 0, "failed": 0, "reason": "no_destinations"}
+        sent = failed = 0
+        for peer_id, title in destinations:
+            try:
+                await self.bot.send_message(
+                    peer_id, message, buttons=buttons,
+                    parse_mode="html", link_preview=False
+                )
+                sent += 1
+            except Exception as exc:
+                failed += 1
+                print("[PROXYHUNTER PUBLISH ERROR]", str(peer_id), type(exc).__name__)
+        return {"sent": sent, "failed": failed, "reason": None}
+
 
 def proxy_main_menu(engine):
     cfg = engine.cfg()
@@ -519,6 +600,7 @@ def proxy_main_menu(engine):
         [Button.inline("▶️ اسکن همین الان", data=b"proxy_scan")],
         [Button.inline("🏆 بهترین پروکسی‌ها", data=b"proxy_best"), Button.inline("📜 تاریخچه", data=b"proxy_history")],
         [Button.inline("🌐 منابع خودکار", data=b"proxy_sources"), Button.inline("⚙️ تنظیمات", data=b"proxy_settings")],
+        [Button.inline("📣 انتشار در کانال/گروه/پیوی", data=b"proxy_publish")],
         [Button.inline("⏸ خاموش‌کردن اسکن" if cfg["enabled"] else "▶️ روشن‌کردن اسکن", data=b"proxy_toggle")],
         [Button.inline("⬅️ پنل مالک", data=b"menu")],
     ]
@@ -526,17 +608,12 @@ def proxy_main_menu(engine):
 
 
 def proxy_best_panel(engine):
-    rows_data = engine.best(10)
-    rows = []
-    if not rows_data:
-        text = "🏆 <b>بهترین پروکسی‌ها</b>\n\nهنوز نتیجه‌ای ثبت نشده است. اسکن خودکار منابع عمومی را انجام می‌دهد؛ کمی بعد دوباره بررسی کن."
-    else:
-        lines = ["🏆 <b>۱۰ پروکسی برتر بر اساس زمان اتصال TCP</b>", "━━━━━━━━━━━━━━━━━━"]
-        for i, row in enumerate(rows_data, 1):
-            link = f"tg://proxy?server={row['server']}&port={row['port']}&secret={row['secret']}"
-            lines.append(f"\n<b>{i}. {html.escape(row['server'])}:{row['port']}</b> — <b>{row['latency_ms']} ms</b>\nتعداد تست: {row['checks']}")
-            rows.append([Button.url(f"🔗 اتصال به پروکسی {i} | {row['latency_ms']} ms", link)])
-        text = "\n".join(lines)
+    text, rows = engine.best_message(10)
+    if not text:
+        text = (
+            "🏆 <b>منتخب پروکسی‌های برتر</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+            "هنوز نتیجه‌ای ثبت نشده است. ابتدا یک اسکن انجام بده."
+        )
     rows.extend([
         [Button.inline("🔄 تازه‌سازی", data=b"proxy_best")],
         [Button.inline("⬅️ ProxyHunter", data=b"proxy_menu")],
@@ -590,6 +667,44 @@ def proxy_settings_panel(engine):
             f"کشف خودکار منابع: {'فعال' if cfg.get('auto_discovery', True) else 'غیرفعال'}\n\n"
             "منابع عمومی به‌صورت خودکار از وب، GitHub و پیش‌نمایش کانال‌های عمومی جمع‌آوری می‌شوند.")
     return text, rows
+
+
+def proxy_publish_panel(engine):
+    cfg = engine.cfg()
+    mode_labels = {"owner": "فقط پیوی مالک", "targets": "فقط کانال‌ها و گروه‌ها", "both": "پیوی مالک + کانال‌ها و گروه‌ها"}
+    mode = cfg.get("publish_mode", "owner")
+    targets = cfg.get("publish_targets", [])
+    lines = [
+        "📣 <b>انتشار خودکار پروکسی‌ها</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"وضعیت انتشار: {'🟢 فعال' if cfg['publish_enabled'] else '🔴 غیرفعال'}",
+        f"فاصله انتشار: هر {cfg['publish_interval'] // 60} دقیقه",
+        f"محل انتشار: {mode_labels.get(mode, mode)}",
+        f"تعداد کانال/گروه ثبت‌شده: {len(targets)}",
+        "",
+        "<b>مقصدهای ثبت‌شده:</b>",
+    ]
+    if targets:
+        for i, item in enumerate(targets, 1):
+            lines.append(f"{i}. {html.escape(str(item.get('title') or item['peer_id']))} — <code>{item['peer_id']}</code>")
+    else:
+        lines.append("هنوز کانال یا گروهی اضافه نشده است.")
+    rows = [
+        [Button.inline("🟢 فعال‌کردن انتشار" if not cfg['publish_enabled'] else "🔴 خاموش‌کردن انتشار", data=b"proxy_publish_toggle")],
+        [Button.inline("👤 فقط پیوی مالک", data=b"proxy_publish_mode:owner"), Button.inline("👥 فقط کانال/گروه", data=b"proxy_publish_mode:targets")],
+        [Button.inline("🔁 پیوی + کانال/گروه", data=b"proxy_publish_mode:both")],
+        [Button.inline("➕ افزودن کانال یا گروه", data=b"proxy_publish_add")],
+    ]
+    for i, item in enumerate(targets[:30]):
+        title = str(item.get("title") or item["peer_id"])[:24]
+        rows.append([Button.inline(f"🗑 حذف {title}", data=f"proxy_publish_remove:{i}".encode())])
+    rows.extend([
+        [Button.inline("⏱ هر ۵ دقیقه", data=b"proxy_publish_interval:300"), Button.inline("⏱ هر ۱۰ دقیقه", data=b"proxy_publish_interval:600")],
+        [Button.inline("⏱ هر ۱۵ دقیقه", data=b"proxy_publish_interval:900"), Button.inline("⏱ هر ۳۰ دقیقه", data=b"proxy_publish_interval:1800")],
+        [Button.inline("🚀 انتشار همین الان", data=b"proxy_publish_now")],
+        [Button.inline("⬅️ ProxyHunter", data=b"proxy_menu")],
+    ])
+    return "\n".join(lines), rows
 
 
 async def proxy_owner_callback(event, user_id, action, argument, engine, state, owner_id, flows, clear_flow, show, save_state):
@@ -658,22 +773,86 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         if value not in (60, 300, 600, 900, 1800, 3600): return "این فاصله پشتیبانی نمی‌شود."
         cfg["interval"] = value; state["proxyhunter"] = cfg; save_state()
         text, rows = proxy_settings_panel(engine); await show(event, "✅ فاصله اسکن ذخیره شد.\n\n" + text, rows); return None
+    if action == "proxy_publish":
+        text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_publish_toggle":
+        cfg["publish_enabled"] = not cfg.get("publish_enabled", False)
+        state["proxyhunter"] = cfg; save_state()
+        text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_publish_mode":
+        if argument not in ("owner", "targets", "both"):
+            return "حالت انتشار نامعتبر است."
+        cfg["publish_mode"] = argument
+        state["proxyhunter"] = cfg; save_state()
+        text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_publish_interval":
+        try: value = int(argument)
+        except (TypeError, ValueError): return "فاصله انتشار نامعتبر است."
+        if value not in (300, 600, 900, 1800): return "این فاصله پشتیبانی نمی‌شود."
+        cfg["publish_interval"] = value
+        state["proxyhunter"] = cfg; save_state()
+        text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_publish_add":
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "proxyhunter_add_target"}
+        await event.respond(
+            "📨 آیدی عددی یا آیدی عمومی کانال/گروه را بفرست؛ مثلاً <code>@my_channel</code> یا <code>-1001234567890</code>.\n"
+            "ربات باید عضو مقصد باشد و برای کانال اجازه ارسال پست داشته باشد.\nبرای لغو: /cancel",
+            parse_mode="html"
+        )
+        return None
+    if action == "proxy_publish_remove":
+        try: idx = int(argument)
+        except (TypeError, ValueError): return "شماره مقصد نامعتبر است."
+        targets = cfg.get("publish_targets", [])
+        if not 0 <= idx < len(targets): return "این مقصد وجود ندارد."
+        removed = targets.pop(idx)
+        state["proxyhunter"] = cfg; save_state()
+        text, rows = proxy_publish_panel(engine)
+        await show(event, f"✅ مقصد حذف شد: {html.escape(str(removed.get('title') or removed['peer_id']))}\n\n" + text, rows)
+        return None
+    if action == "proxy_publish_now":
+        await event.answer("در حال انتشار فهرست پروکسی‌های برتر…")
+        result = await engine.publish_best()
+        cfg["last_publish"] = time.time(); state["proxyhunter"] = cfg; save_state()
+        text, rows = proxy_publish_panel(engine)
+        if result.get("reason") == "no_proxies":
+            note = "❌ هنوز پروکسی قابل‌انتشاری ثبت نشده است."
+        elif result.get("reason") == "no_destinations":
+            note = "⚠️ مقصدی برای انتشار انتخاب نشده است؛ حالت انتشار یا مقصدها را تنظیم کن."
+        else:
+            note = f"✅ ارسال موفق: {result['sent']}\n⚠️ ارسال ناموفق: {result['failed']}"
+        await show(event, note + "\n\n" + text, rows)
+        return None
     if action == "proxy_settings":
         text, rows = proxy_settings_panel(engine); await show(event, text, rows); return None
     return None
 
 
 async def proxy_background_loop(engine, state, save_state):
+    last_scan = 0.0
     while True:
         cfg = engine.cfg()
-        if cfg["enabled"] and cfg["sources"]:
+        now = time.time()
+        if cfg["enabled"] and cfg["sources"] and now - last_scan >= cfg["interval"]:
             try:
                 result = await engine.scan(notify=True)
                 print("[PROXYHUNTER SCAN]", result)
             except Exception as exc:
                 print("[PROXYHUNTER ERROR]", type(exc).__name__)
+            last_scan = time.time()
+        cfg = engine.cfg()
+        now = time.time()
+        if cfg.get("publish_enabled") and now - cfg.get("last_publish", 0) >= cfg["publish_interval"]:
+            try:
+                result = await engine.publish_best()
+                print("[PROXYHUNTER PUBLISH]", result)
+            except Exception as exc:
+                print("[PROXYHUNTER PUBLISH ERROR]", type(exc).__name__)
+            cfg["last_publish"] = time.time()
+            state["proxyhunter"] = cfg
         save_state()
-        await asyncio.sleep(engine.cfg()["interval"])
+        await asyncio.sleep(15)
 
 
 # =========================================================
@@ -10940,6 +11119,42 @@ async def bot_message_handler(event):
         await clear_flow(user_id)
         panel_text, rows = proxy_sources_panel(PROXYHUNTER)
         await event.respond("✅ منبع عمومی اضافه شد.\n\n" + panel_text, buttons=rows)
+        return
+
+    if step == "proxyhunter_add_target":
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
+        raw_target = text.strip()
+        try:
+            if not raw_target or len(raw_target) > 100:
+                raise ValueError("شناسه مقصد معتبر نیست.")
+            target_arg = int(raw_target) if raw_target.lstrip("-").isdigit() else raw_target
+            entity = await bot.get_entity(target_arg)
+            peer_id = int(utils.get_peer_id(entity))
+            title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(peer_id)
+            cfg = proxy_config(STATE)
+            targets = cfg.setdefault("publish_targets", [])
+            if any(int(item.get("peer_id", 0)) == peer_id for item in targets):
+                await event.respond("این کانال یا گروه قبلاً ثبت شده است.")
+                return
+            if len(targets) >= 30:
+                await event.respond("حداکثر ۳۰ مقصد می‌توانی ثبت کنی.")
+                return
+            targets.append({"peer_id": peer_id, "title": str(title)[:100]})
+            STATE["proxyhunter"] = cfg
+            save_bot_state()
+            await clear_flow(user_id)
+            panel_text, rows = proxy_publish_panel(PROXYHUNTER)
+            await event.respond("✅ مقصد با موفقیت اضافه شد. مطمئن شو ربات در آن عضو و مجاز به ارسال پیام است.\n\n" + panel_text, buttons=rows)
+        except Exception as exc:
+            await event.respond(
+                "❌ مقصد شناسایی نشد یا ربات به آن دسترسی ندارد. آیدی عمومی مثل @channel یا آیدی عددی -100... را بررسی کن و دوباره بفرست.\n"
+                "برای لغو /cancel\n"
+                f"<i>جزئیات: {html.escape(type(exc).__name__)}</i>",
+                parse_mode="html"
+            )
         return
 
     # ---------- سیستم دعوت کاربران ----------
