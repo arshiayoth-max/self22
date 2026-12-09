@@ -52,11 +52,50 @@ from urllib.parse import parse_qs, unquote, urlparse
 # PROXYHUNTER — встроенный модуль, отдельный .py не требуется
 # =========================================================
 
+# منابع پایه به‌صورت خودکار اضافه می‌شوند؛ مالک نیازی به واردکردن URL ندارد.
+# منابع شامل فهرست‌های عمومی وب/GitHub و پیش‌نمایش عمومی کانال‌های فارسی و خارجی‌اند.
+AUTO_PROXY_SOURCES = [
+    # فهرست‌های عمومی با داده‌های تازه و قابل پردازش
+    "https://iwizard7.github.io/MTProxy_list/working.txt",
+    "https://iwizard7.github.io/MTProxy_list/stable.txt",
+    "https://iwizard7.github.io/MTProxy_list/best.txt",
+    "https://raw.githubusercontent.com/SoliSpirit/mtproto/master/all_proxies.txt",
+    "https://raw.githubusercontent.com/Argh94/Proxy-List/main/MTProto.txt",
+    "https://raw.githubusercontent.com/onlymeoneme/mtproto/refs/heads/main/all_proxies_list.txt",
+    "https://raw.githubusercontent.com/shablin/mtproto-proxy/refs/heads/main/data/valid_proxy.txt",
+    "https://zakky8.github.io/mtproto-proxy-pro/all_proxies.txt",
+    # کانال‌های عمومی فارسی
+    "https://t.me/s/proxymtel",
+    "https://t.me/s/mtpproxyirani",
+    "https://t.me/s/iMTProto",
+    "https://t.me/s/PinkProxy",
+    "https://t.me/s/Proxy_Qavi",
+    "https://t.me/s/ProxyDotNet",
+    "https://t.me/s/darkproxy",
+    "https://t.me/s/iProxyem",
+    "https://t.me/s/proxyir01",
+    "https://t.me/s/proxyiranis",
+    "https://t.me/s/ProxyDaemi",
+    "https://t.me/s/MTP_roto",
+    "https://t.me/s/ProxyMTProto_tel",
+    # کانال‌های عمومی بین‌المللی/چندزبانه
+    "https://t.me/s/proxy_telegramt",
+    "https://t.me/s/ProxyMTProto",
+    "https://t.me/s/proxy_mtm",
+    "https://t.me/s/MTPROTO_MTPROXY_Telegram",
+    "https://t.me/s/TelMTProto",
+    "https://t.me/s/Myporoxy",
+    "https://t.me/s/TProxyRU",
+    "https://t.me/s/mtp4tg",
+]
+
 DEFAULT_PROXY_CONFIG = {
     "enabled": True,
     "notify": True,
     "interval": 600,
     "max_latency_ms": 900,
+    "auto_discovery": True,
+    "last_discovery": 0,
     "sources": [],
 }
 
@@ -67,7 +106,12 @@ def proxy_config(state):
         cfg.setdefault(key, value.copy() if isinstance(value, list) else value)
     cfg["interval"] = max(60, min(86400, int(cfg.get("interval", 600))))
     cfg["max_latency_ms"] = max(100, min(10000, int(cfg.get("max_latency_ms", 900))))
-    cfg["sources"] = list(dict.fromkeys(str(x).strip() for x in cfg.get("sources", []) if str(x).strip()))
+    # منابع پایه و منابعی که به‌صورت خودکار از فهرست‌های عمومی و موتورهای جست‌وجو کشف شده‌اند نگهداری می‌شوند.
+    cfg["sources"] = list(dict.fromkeys(
+        [str(x).strip() for x in cfg.get("sources", []) if str(x).strip()] + AUTO_PROXY_SOURCES
+    ))
+    cfg["auto_discovery"] = bool(cfg.get("auto_discovery", True))
+    cfg["last_discovery"] = float(cfg.get("last_discovery", 0) or 0)
     return cfg
 
 
@@ -86,6 +130,11 @@ def _db(path):
         finished_at REAL NOT NULL, sources_count INTEGER NOT NULL,
         found_count INTEGER NOT NULL, reachable_count INTEGER NOT NULL,
         new_count INTEGER NOT NULL, error_count INTEGER NOT NULL DEFAULT 0
+    )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS source_health (
+        source_url TEXT PRIMARY KEY, last_checked REAL NOT NULL,
+        found_count INTEGER NOT NULL DEFAULT 0, successful_scans INTEGER NOT NULL DEFAULT 0,
+        failed_scans INTEGER NOT NULL DEFAULT 0
     )""")
     con.commit()
     return con
@@ -151,36 +200,157 @@ async def validate_source_url(url):
 
 
 async def _fetch_sources(sources):
-    timeout = aiohttp.ClientTimeout(total=12, connect=5)
-    connector = aiohttp.TCPConnector(limit=12)
-    headers = {"User-Agent": "ProxyHunter/1.0 public-source-checker"}
+    timeout = aiohttp.ClientTimeout(total=14, connect=5)
+    connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; ProxyHunter/2.0; public-source-collector)"}
     candidates, errors = {}, 0
     async with aiohttp.ClientSession(timeout=timeout, connector=connector, headers=headers) as session:
-        for url in sources:
+        sem = asyncio.Semaphore(12)
+
+        async def fetch_one(url):
             if not await _public_source_url(url):
-                errors += 1
-                continue
+                return url, [], 1
+            async with sem:
+                try:
+                    async with session.get(url, allow_redirects=True, max_redirects=4) as response:
+                        if response.status != 200:
+                            return url, [], 1
+                        ctype = response.headers.get("Content-Type", "").lower()
+                        if not any(x in ctype for x in ("text", "json", "html", "xml", "octet-stream")):
+                            return url, [], 1
+                        body = await response.content.read(2_000_001)
+                        if len(body) > 2_000_000:
+                            return url, [], 1
+                        content = html.unescape(body.decode("utf-8", errors="ignore")).replace("&amp;", "&")
+                        return url, parse_mtproto(content), 0
+                except Exception:
+                    return url, [], 1
+
+        results = await asyncio.gather(*(fetch_one(url) for url in list(dict.fromkeys(sources))))
+        source_metrics = []
+        for url, found, error in results:
+            errors += error
+            source_metrics.append({"url": url, "found": len(found), "error": error})
+            for item in found:
+                candidates[item["key"]] = item
+    return list(candidates.values()), errors, source_metrics
+
+
+async def discover_public_proxy_sources():
+    """Discover public MTProto list files and public Telegram channel previews automatically."""
+    discovered = set(AUTO_PROXY_SOURCES)
+    timeout = aiohttp.ClientTimeout(total=18, connect=6)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; ProxyHunter/2.1; public-source-discovery)",
+        "Accept": "text/html,application/json,application/rss+xml,*/*",
+    }
+    queries = (
+        'site:t.me/s MTProto proxy Telegram',
+        'site:t.me/s پروکسی MTProto تلگرام',
+        'site:t.me/s پروکسی تلگرام سرور پورت سکرت',
+        'site:t.me/s "tg://proxy"',
+        'site:t.me/s "New MTProto Proxy"',
+        'site:t.me/s MTProxy server port secret',
+        'site:t.me/s прокси MTProto Telegram',
+        'site:t.me/s бесплатный MTProto proxy',
+    )
+
+    def collect_channel_urls(page, provider_host=None):
+        found = set()
+        page = html.unescape(page or "").replace("\\/", "/")
+        for raw_href in re.findall(r"href=[\"']([^\"']+)[\"']", page, re.I):
+            candidate = raw_href.replace("&amp;", "&")
+            parsed = urllib.parse.urlparse(candidate)
+            if provider_host and provider_host in (parsed.hostname or ""):
+                params = urllib.parse.parse_qs(parsed.query)
+                candidate = (params.get("uddg") or params.get("url") or [candidate])[0]
+                candidate = urllib.parse.unquote(candidate)
+                parsed = urllib.parse.urlparse(candidate)
+            host = (parsed.hostname or "").lower()
+            match = re.match(r"^/s/([A-Za-z0-9_]{5,32})/?$", parsed.path or "")
+            if host in {"t.me", "www.t.me"} and match:
+                found.add(f"https://t.me/s/{match.group(1)}")
+        for raw_url in re.findall(r"https?://(?:www\.)?t\.me/s/[A-Za-z0-9_]{5,32}", page, re.I):
+            found.add(raw_url.rstrip("/"))
+        return found
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            # GitHub discovery is optional; rate limits must not stop Telegram channel discovery.
             try:
-                async with session.get(url, allow_redirects=False) as response:
-                    if response.status != 200:
-                        errors += 1
+                search_url = "https://api.github.com/search/repositories?q=telegram+MTProto+proxy+list&sort=updated&per_page=20"
+                async with session.get(search_url, headers={"Accept": "application/vnd.github+json"}) as response:
+                    payload = await response.json(content_type=None) if response.status == 200 else {}
+                repos = payload.get("items", [])[:12]
+                for repo in repos:
+                    full_name = repo.get("full_name")
+                    branch = repo.get("default_branch") or "main"
+                    if not full_name or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name):
                         continue
-                    ctype = response.headers.get("Content-Type", "").lower()
-                    if not any(x in ctype for x in ("text", "json", "html", "xml", "octet-stream")):
-                        errors += 1
+                    tree_url = f"https://api.github.com/repos/{full_name}/git/trees/{urllib.parse.quote(branch, safe='')}?recursive=1"
+                    try:
+                        async with session.get(tree_url, headers={"Accept": "application/vnd.github+json"}) as response:
+                            if response.status != 200:
+                                continue
+                            tree = await response.json(content_type=None)
+                        paths = []
+                        for node in tree.get("tree", []):
+                            path = node.get("path", "")
+                            low = path.lower()
+                            if node.get("type") != "blob" or not low.endswith((".txt", ".json", ".html", ".md")):
+                                continue
+                            if not any(word in low for word in ("proxy", "mtproto", "telegram")):
+                                continue
+                            if any(word in low for word in ("test", "example", "sample", "badge")):
+                                continue
+                            paths.append(path)
+                        for path in paths[:3]:
+                            encoded_path = "/".join(urllib.parse.quote(part, safe="") for part in path.split("/"))
+                            discovered.add(f"https://raw.githubusercontent.com/{full_name}/{urllib.parse.quote(branch, safe='')}/{encoded_path}")
+                    except Exception:
                         continue
-                    body = await response.content.read(2_000_001)
-                    if len(body) > 2_000_000:
-                        errors += 1
-                        continue
-                    content = body.decode("utf-8", errors="ignore")
-                    # Public Telegram preview pages may HTML-escape query separators.
-                    content = html.unescape(content).replace("&amp;", "&")
-                    for item in parse_mtproto(content):
-                        candidates[item["key"]] = item
-            except Exception:
-                errors += 1
-    return list(candidates.values()), errors
+            except Exception as exc:
+                print("[PROXYHUNTER GITHUB DISCOVERY ERROR]", type(exc).__name__)
+
+            candidate_channels = set()
+            for query in queries:
+                # DuckDuckGo HTML index
+                try:
+                    async with session.get("https://html.duckduckgo.com/html/", params={"q": query}) as response:
+                        if response.status == 200:
+                            page = await response.text(errors="ignore")
+                            candidate_channels.update(collect_channel_urls(page, "duckduckgo.com"))
+                except Exception:
+                    pass
+                # Bing RSS index, to broaden coverage beyond a single search provider
+                try:
+                    async with session.get("https://www.bing.com/search", params={"q": query, "format": "rss"}) as response:
+                        if response.status == 200:
+                            page = await response.text(errors="ignore")
+                            candidate_channels.update(collect_channel_urls(page, "bing.com"))
+                except Exception:
+                    pass
+
+            # Verify each candidate is a public channel preview containing proxy-related posts.
+            verify_sem = asyncio.Semaphore(8)
+            async def verify_channel(url):
+                async with verify_sem:
+                    try:
+                        async with session.get(url, allow_redirects=True, max_redirects=3) as response:
+                            if response.status != 200:
+                                return None
+                            page = html.unescape(await response.text(errors="ignore")).lower()
+                            markers = ("tg://proxy", "t.me/proxy?", "mtproto", "mtproxy", "پروکسی", "proxy server", "proxy port")
+                            if any(marker in page for marker in markers):
+                                return url
+                    except Exception:
+                        return None
+                return None
+            verified = await asyncio.gather(*(verify_channel(url) for url in sorted(candidate_channels)))
+            discovered.update(url for url in verified if url)
+    except Exception as exc:
+        print("[PROXYHUNTER DISCOVERY ERROR]", type(exc).__name__)
+    return sorted(discovered)
 
 
 async def _probe(item, sem):
@@ -217,13 +387,30 @@ class ProxyHunter:
     def cfg(self):
         return proxy_config(self.state)
 
+    async def discover_sources(self, force=False):
+        cfg = self.cfg()
+        now = time.time()
+        # GitHub discovery is rate-limited locally to once every 12 hours.
+        if not force and now - cfg.get("last_discovery", 0) < 12 * 3600:
+            return {"sources": len(cfg["sources"]), "added": 0}
+        discovered = await discover_public_proxy_sources()
+        before = set(cfg["sources"])
+        cfg["sources"] = list(dict.fromkeys(cfg["sources"] + discovered))[:250]
+        cfg["last_discovery"] = now
+        self.state["proxyhunter"] = cfg
+        return {"sources": len(cfg["sources"]), "added": len(set(cfg["sources"]) - before)}
+
     async def scan(self, notify=True):
         if self.lock.locked():
             return {"busy": True}
         async with self.lock:
             started = time.time()
             cfg = self.cfg()
-            items, errors = await _fetch_sources(cfg["sources"])
+            discovery = {"added": 0, "sources": len(cfg["sources"])}
+            if cfg.get("auto_discovery", True):
+                discovery = await self.discover_sources(force=False)
+                cfg = self.cfg()
+            items, errors, source_metrics = await _fetch_sources(cfg["sources"])
             sem = asyncio.Semaphore(40)
             results = await asyncio.gather(*(_probe(item, sem) for item in items))
             new_fast, reachable = [], 0
@@ -244,6 +431,14 @@ class ProxyHunter:
                         if not old:
                             new_fast.append((item, latency))
                 finished = time.time()
+                for metric in source_metrics:
+                    con.execute("""INSERT INTO source_health(source_url,last_checked,found_count,successful_scans,failed_scans)
+                        VALUES(?,?,?,?,?) ON CONFLICT(source_url) DO UPDATE SET
+                        last_checked=excluded.last_checked,
+                        found_count=excluded.found_count,
+                        successful_scans=source_health.successful_scans+excluded.successful_scans,
+                        failed_scans=source_health.failed_scans+excluded.failed_scans""",
+                        (metric["url"], finished, metric["found"], int(not metric["error"]), int(bool(metric["error"]))))
                 con.execute("INSERT INTO scan_runs(started_at,finished_at,sources_count,found_count,reachable_count,new_count,error_count) VALUES(?,?,?,?,?,?,?)",
                             (started, finished, len(cfg["sources"]), len(items), reachable, len(new_fast), errors))
                 con.commit()
@@ -262,7 +457,8 @@ class ProxyHunter:
                         await self.bot.send_message(self.owner_id, "\n".join(lines), buttons=buttons, link_preview=False)
                     except Exception as exc:
                         print("[PROXYHUNTER NOTIFY ERROR]", type(exc).__name__)
-            return {"busy": False, "found": len(items), "reachable": reachable, "new": len(new_fast), "errors": errors}
+            return {"busy": False, "found": len(items), "reachable": reachable, "new": len(new_fast), "errors": errors,
+                    "sources": len(cfg["sources"]), "sources_added": discovery.get("added", 0)}
 
     def best(self, limit=10):
         con = _db(self.db_path)
@@ -276,6 +472,15 @@ class ProxyHunter:
         con = _db(self.db_path)
         try:
             return [dict(row) for row in con.execute("SELECT * FROM scan_runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+        finally:
+            con.close()
+
+    def top_sources(self, limit=8):
+        con = _db(self.db_path)
+        try:
+            rows = con.execute("""SELECT source_url,last_checked,found_count,successful_scans,failed_scans
+                FROM source_health ORDER BY found_count DESC, successful_scans DESC, failed_scans ASC LIMIT ?""", (limit,)).fetchall()
+            return [dict(row) for row in rows]
         finally:
             con.close()
 
@@ -305,7 +510,7 @@ def proxy_main_menu(engine):
     text = (
         "🔎 <b>ProxyHunter | مدیریت مالک</b>\n━━━━━━━━━━━━━━━━━━\n"
         f"اسکن خودکار: {state}\nفاصله اسکن: {cfg['interval']} ثانیه\n"
-        f"منابع: {len(cfg['sources'])}\nپروکسی ثبت‌شده: {stats['total']}\n"
+        f"منابع عمومی: {len(cfg['sources'])}\nکشف خودکار منابع: {'فعال' if cfg.get('auto_discovery', True) else 'غیرفعال'}\nپروکسی ثبت‌شده: {stats['total']}\n"
         f"اتصال TCP فعال: {stats['reachable']}\nمیانگین تأخیر: {avg}\n"
         f"تعداد اسکن‌ها: {stats['scans']}\nاعلان‌ها: {'فعال' if cfg['notify'] else 'غیرفعال'}\n\n"
         "توجه: Ping در این نسخه با زمان برقراری اتصال TCP سنجیده می‌شود؛ تأیید کامل پروتکل MTProto نیست."
@@ -313,7 +518,7 @@ def proxy_main_menu(engine):
     rows = [
         [Button.inline("▶️ اسکن همین الان", data=b"proxy_scan")],
         [Button.inline("🏆 بهترین پروکسی‌ها", data=b"proxy_best"), Button.inline("📜 تاریخچه", data=b"proxy_history")],
-        [Button.inline("🌐 مدیریت منابع", data=b"proxy_sources"), Button.inline("⚙️ تنظیمات", data=b"proxy_settings")],
+        [Button.inline("🌐 منابع خودکار", data=b"proxy_sources"), Button.inline("⚙️ تنظیمات", data=b"proxy_settings")],
         [Button.inline("⏸ خاموش‌کردن اسکن" if cfg["enabled"] else "▶️ روشن‌کردن اسکن", data=b"proxy_toggle")],
         [Button.inline("⬅️ پنل مالک", data=b"menu")],
     ]
@@ -324,7 +529,7 @@ def proxy_best_panel(engine):
     rows_data = engine.best(10)
     rows = []
     if not rows_data:
-        text = "🏆 <b>بهترین پروکسی‌ها</b>\n\nهنوز پروکسی قابل‌دسترسی ثبت نشده است. ابتدا منابع اضافه کن و اسکن بزن."
+        text = "🏆 <b>بهترین پروکسی‌ها</b>\n\nهنوز نتیجه‌ای ثبت نشده است. اسکن خودکار منابع عمومی را انجام می‌دهد؛ کمی بعد دوباره بررسی کن."
     else:
         lines = ["🏆 <b>۱۰ پروکسی برتر بر اساس زمان اتصال TCP</b>", "━━━━━━━━━━━━━━━━━━"]
         for i, row in enumerate(rows_data, 1):
@@ -340,17 +545,32 @@ def proxy_best_panel(engine):
 
 
 def proxy_sources_panel(engine):
-    sources = engine.cfg()["sources"]
-    lines = ["🌐 <b>منابع عمومی</b>", "━━━━━━━━━━━━━━━━━━"]
-    if sources:
-        for i, url in enumerate(sources, 1):
-            lines.append(f"{i}. <code>{html.escape(url[:180])}</code>")
+    cfg = engine.cfg()
+    sources = cfg["sources"]
+    last = cfg.get("last_discovery", 0)
+    last_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "هنوز اجرا نشده"
+    lines = [
+        "🌐 <b>سامانه کشف خودکار منابع</b>", "━━━━━━━━━━━━━━━━━━",
+        f"منابع ثبت‌شده: {len(sources)}", f"آخرین جست‌وجوی خودکار: {last_text}",
+        "منابع از فهرست‌های عمومی وب/GitHub و پیش‌نمایش کانال‌های عمومی فارسی و خارجی جمع‌آوری می‌شوند.",
+        "",
+        "<b>نمونه منابع فعال:</b>",
+    ]
+    for i, url in enumerate(sources[:8], 1):
+        lines.append(f"{i}. <code>{html.escape(url[:125])}</code>")
+    if len(sources) > 8:
+        lines.append(f"… و {len(sources)-8} منبع دیگر")
+    ranked = engine.top_sources(5)
+    lines.extend(["", "<b>منابع پربازده بر اساس تعداد پروکسی‌های استخراج‌شده:</b>"])
+    if ranked:
+        for i, row in enumerate(ranked, 1):
+            lines.append(f"{i}. {html.escape(row['source_url'][:95])} — {row['found_count']} مورد | موفق: {row['successful_scans']} | خطا: {row['failed_scans']}")
     else:
-        lines.append("هنوز منبعی اضافه نشده است.")
-    rows = [[Button.inline("➕ افزودن منبع URL", data=b"proxy_addsource")]]
-    for i, _ in enumerate(sources):
-        rows.append([Button.inline(f"🗑 حذف منبع {i+1}", data=f"proxy_delsource:{i}".encode())])
-    rows.append([Button.inline("⬅️ ProxyHunter", data=b"proxy_menu")])
+        lines.append("پس از اولین اسکن، رتبه‌بندی منابع نمایش داده می‌شود.")
+    rows = [
+        [Button.inline("🔎 کشف منابع جدید همین حالا", data=b"proxy_discover")],
+        [Button.inline("⬅️ ProxyHunter", data=b"proxy_menu")],
+    ]
     return "\n".join(lines), rows
 
 
@@ -360,13 +580,15 @@ def proxy_settings_panel(engine):
         [Button.inline("۱ دقیقه", data=b"proxy_interval:60"), Button.inline("۵ دقیقه", data=b"proxy_interval:300"), Button.inline("۱۰ دقیقه", data=b"proxy_interval:600")],
         [Button.inline("۱۵ دقیقه", data=b"proxy_interval:900"), Button.inline("۳۰ دقیقه", data=b"proxy_interval:1800"), Button.inline("۱ ساعت", data=b"proxy_interval:3600")],
         [Button.inline("🔔 اعلان روشن" if not cfg["notify"] else "🔕 اعلان خاموش", data=b"proxy_notify")],
+        [Button.inline("کشف خودکار: روشن" if not cfg.get("auto_discovery", True) else "کشف خودکار: خاموش", data=b"proxy_autodiscovery")],
         [Button.inline("⬅️ ProxyHunter", data=b"proxy_menu")],
     ]
     text = ("⚙️ <b>تنظیمات ProxyHunter</b>\n━━━━━━━━━━━━━━━━━━\n"
             f"فاصله اسکن: {cfg['interval']} ثانیه\n"
             f"اعلان پروکسی جدید: {'فعال' if cfg['notify'] else 'غیرفعال'}\n"
-            f"حداکثر تأخیر اعلان: {cfg['max_latency_ms']} ms\n\n"
-            "اسکن خودکار فقط وقتی روشن باشد اجرا می‌شود.")
+            f"حداکثر تأخیر اعلان: {cfg['max_latency_ms']} ms\n"
+            f"کشف خودکار منابع: {'فعال' if cfg.get('auto_discovery', True) else 'غیرفعال'}\n\n"
+            "منابع عمومی به‌صورت خودکار از وب، GitHub و پیش‌نمایش کانال‌های عمومی جمع‌آوری می‌شوند.")
     return text, rows
 
 
@@ -380,6 +602,7 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
     if action == "proxy_scan":
         await event.answer("اسکن آغاز شد؛ ممکن است کمی زمان ببرد.")
         result = await engine.scan(notify=False)
+        save_state()
         if result.get("busy"):
             await show(event, "یک اسکن دیگر در حال اجراست.", [[Button.inline("⬅️ بازگشت", data=b"proxy_menu")]])
         else:
@@ -400,6 +623,17 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         return None
     if action == "proxy_sources":
         text, rows = proxy_sources_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_discover":
+        await event.answer("در حال جست‌وجوی منابع عمومی وب و GitHub…")
+        result = await engine.discover_sources(force=True)
+        save_state()
+        text, rows = proxy_sources_panel(engine)
+        await show(event, f"✅ جست‌وجوی منابع تمام شد.\nمنابع جدید: {result['added']}\nمجموع منابع: {result['sources']}\n\n" + text, rows)
+        return None
+    if action == "proxy_autodiscovery":
+        cfg["auto_discovery"] = not cfg.get("auto_discovery", True)
+        state["proxyhunter"] = cfg; save_state()
+        text, rows = proxy_settings_panel(engine); await show(event, text, rows); return None
     if action == "proxy_addsource":
         await clear_flow(user_id)
         flows[user_id] = {"step": "proxyhunter_add_source"}
