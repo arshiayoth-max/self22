@@ -506,6 +506,7 @@ class ProxyHunter:
         proxy_items = []
         proxy_buttons = []
         proxy_tested = 0
+        included_proxy_items = []
         if PROXYFINDER is not None:
             proxy_items, proxy_info = await PROXYFINDER.retest_best(10)
             if proxy_info.get("busy"):
@@ -560,6 +561,7 @@ class ProxyHunter:
                 if len("\n".join(lines)) + len(addition) > 3750:
                     break
                 lines.extend(block + [""])
+                included_proxy_items.append(item)
                 proxy_buttons.append([Button.url(f"🔗 اتصال #{index:02d}", link)])
         else:
             lines.append("<i>در این نوبت پروکسی پاسخ‌گویی پیدا نشد.</i>")
@@ -601,6 +603,8 @@ class ProxyHunter:
             except Exception as exc:
                 failed += 1
                 print("[SERVICEWATCH PUBLISH ERROR]", str(peer_id), title, type(exc).__name__, str(exc)[:300])
+        if sent > 0 and PROXYFINDER is not None and included_proxy_items:
+            PROXYFINDER.mark_published(included_proxy_items)
         return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None,
                 "chunks": sent, "proxy_tested": proxy_tested, "proxies_included": len(proxy_buttons)}
 
@@ -626,7 +630,10 @@ class ProxyHunter:
 
 PROXY_FINDER_QUERIES = (
     "mtproto proxy", "telegram proxy", "socks5 proxy", "proxy list",
-    "پروکسی تلگرام", "پروکسی MTProto", "فهرست پروکسی",
+    "free mtproto", "public mtproto proxy", "telegram mtproxy", "mtproxy list",
+    "working telegram proxy", "telegram proxies", "socks5 list", "public socks5",
+    "پروکسی تلگرام", "پروکسی MTProto", "فهرست پروکسی", "پروکسی رایگان تلگرام",
+    "کانال پروکسی تلگرام", "پروکسی فعال", "لیست MTProto", "پروکسی socks5",
 )
 
 
@@ -655,16 +662,36 @@ class ProxyFinder:
     def cfg(self):
         cfg = self.state.setdefault("proxy_finder", {})
         cfg.setdefault("results", [])
+        cfg.setdefault("sources", [])
+        cfg.setdefault("source_cursor", 0)
+        cfg.setdefault("published_keys", [])
         cfg.setdefault("last_scan", 0)
+        cfg.setdefault("last_auto_scan", 0)
+        cfg.setdefault("scan_interval", 900)
         cfg.setdefault("last_error", "")
         cfg.setdefault("publish_enabled", False)
         cfg.setdefault("publish_interval", 900)
         cfg.setdefault("last_publish", 0)
+        cfg["scan_interval"] = max(600, min(21600, int(cfg.get("scan_interval", 900) or 900)))
         cfg["publish_interval"] = max(300, min(86400, int(cfg.get("publish_interval", 900) or 900)))
         cfg["publish_enabled"] = bool(cfg.get("publish_enabled", False))
         cfg["last_publish"] = float(cfg.get("last_publish", 0) or 0)
-        cfg["results"] = cfg["results"][:300]
+        cfg["results"] = cfg["results"][:500]
+        cfg["sources"] = cfg["sources"][:500]
         return cfg
+
+    @staticmethod
+    def fingerprint(item):
+        return "|".join((str(item.get("type", "")).upper(), str(item.get("host", "")).lower(),
+                         str(int(item.get("port", 0) or 0)), str(item.get("secret", "")),
+                         str(item.get("username", "")), str(item.get("password", ""))))
+
+    def mark_published(self, items):
+        cfg = self.cfg()
+        seen = set(cfg.get("published_keys", []))
+        for item in items:
+            seen.add(self.fingerprint(item))
+        cfg["published_keys"] = list(seen)
 
     @staticmethod
     def _extract(text):
@@ -753,25 +780,64 @@ class ProxyFinder:
         owner = get_owner_user_client()
         if owner is None:
             raise RuntimeError("سشن اکانت مالک متصل نیست؛ هیچ سشن دیگری استفاده نمی‌شود.")
-        results = []
+        cfg = self.cfg()
+        source_map = {}
+        for source in cfg.get("sources", []):
+            if isinstance(source, dict) and source.get("id"):
+                source_map[str(source["id"])] = source
+
+        # Discover channels using a broader set of queries, then revisit saved sources.
         for query in PROXY_FINDER_QUERIES:
             try:
-                found = await asyncio.wait_for(owner(functions.contacts.SearchRequest(q=query, limit=25)), timeout=20)
+                found = await asyncio.wait_for(
+                    owner(functions.contacts.SearchRequest(q=query, limit=40)), timeout=25
+                )
                 for chat in getattr(found, "chats", []) or []:
                     username = getattr(chat, "username", None)
-                    if not username:
+                    chat_id = getattr(chat, "id", None)
+                    if not username or not chat_id:
                         continue
-                    try:
-                        async for msg in owner.iter_messages(chat, limit=35):
-                            results.extend(self._extract(getattr(msg, "message", "")))
-                            for entity in getattr(msg, "entities", []) or []:
-                                url = getattr(entity, "url", None)
-                                if url:
-                                    results.extend(self._extract(url))
-                    except Exception as exc:
-                        print("[PROXY FINDER CHANNEL]", username, type(exc).__name__)
+                    source_map[str(chat_id)] = {
+                        "id": int(chat_id), "username": str(username),
+                        "title": str(getattr(chat, "title", "") or username),
+                        "added_at": source_map.get(str(chat_id), {}).get("added_at", int(time.time())),
+                        "last_seen": int(time.time()),
+                    }
             except Exception as exc:
+                # Telegram flood limits are respected: do not retry/bypass them in a tight loop.
+                if "FloodWait" in type(exc).__name__:
+                    print("[PROXY FINDER FLOOD WAIT]", getattr(exc, "seconds", "unknown"))
+                    break
                 print("[PROXY FINDER SEARCH]", query, type(exc).__name__)
+
+        cfg["sources"] = sorted(source_map.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:500]
+        results = []
+        checked = set()
+        saved_sources = cfg["sources"]
+        if saved_sources:
+            cursor = int(cfg.get("source_cursor", 0) or 0) % len(saved_sources)
+            batch = (saved_sources + saved_sources)[cursor:cursor + min(100, len(saved_sources))]
+            cfg["source_cursor"] = (cursor + len(batch)) % len(saved_sources)
+        else:
+            batch = []
+        for source in batch:
+            chat_id = int(source["id"])
+            if chat_id in checked:
+                continue
+            checked.add(chat_id)
+            try:
+                async for msg in owner.iter_messages("@" + str(source.get("username", "")).lstrip("@"), limit=80):
+                    results.extend(self._extract(getattr(msg, "message", "")))
+                    for entity in getattr(msg, "entities", []) or []:
+                        url = getattr(entity, "url", None)
+                        if url:
+                            results.extend(self._extract(url))
+            except Exception as exc:
+                if "FloodWait" in type(exc).__name__:
+                    print("[PROXY FINDER CHANNEL FLOOD WAIT]", source.get("username"), getattr(exc, "seconds", "unknown"))
+                    break
+                print("[PROXY FINDER CHANNEL]", source.get("username"), type(exc).__name__)
+        cfg["last_source_scan"] = int(time.time())
         return results
 
     async def _test_one(self, item):
@@ -807,17 +873,20 @@ class ProxyFinder:
         return "tg://socks?" + urllib.parse.urlencode(query)
 
     async def retest_best(self, limit=15):
-        """Re-test every stored candidate immediately before publishing; return fastest N."""
+        """Re-test stored candidates and return the fastest not-yet-published proxies."""
         cfg = self.cfg()
         if self.lock.locked():
             return [], {"busy": True, "tested": 0}
         candidates = list(cfg.get("results", []))
-        if not candidates:
+        if not candidates or not any(self.fingerprint(x) not in set(cfg.get("published_keys", [])) for x in candidates):
             scan_result = await self.scan()
             if scan_result.get("busy"):
                 return [], {"busy": True, "tested": 0}
-            candidates = list(self.cfg().get("results", []))
-        semaphore = asyncio.Semaphore(30)
+            cfg = self.cfg()
+            candidates = list(cfg.get("results", []))
+        published = set(cfg.get("published_keys", []))
+        candidates = [x for x in candidates if self.fingerprint(x) not in published]
+        semaphore = asyncio.Semaphore(25)
 
         async def guarded_test(item):
             async with semaphore:
@@ -827,7 +896,10 @@ class ProxyFinder:
         valid = [x for x in tested if isinstance(x, dict)]
         valid.sort(key=lambda x: float(x.get("latency_ms", 10**9)))
         best = valid[:max(1, min(15, int(limit)))]
-        cfg["results"] = valid[:100]
+        # Keep all current candidates, including previously published ones, for dedupe history.
+        by_key = {self.fingerprint(x): x for x in cfg.get("results", [])}
+        by_key.update({self.fingerprint(x): x for x in valid})
+        cfg["results"] = sorted(by_key.values(), key=lambda x: float(x.get("latency_ms", 10**9)))[:500]
         cfg["last_retest"] = int(time.time())
         return best, {"busy": False, "tested": len(candidates), "available": len(valid)}
 
@@ -837,7 +909,7 @@ class ProxyFinder:
         async with self.lock:
             cfg = self.cfg()
             cfg["last_error"] = ""
-            telegram = web = []
+            telegram, web = [], []
             try:
                 telegram = await self._collect_telegram()
             except Exception as exc:
@@ -847,16 +919,27 @@ class ProxyFinder:
             except Exception as exc:
                 print("[PROXY FINDER WEB]", type(exc).__name__, str(exc)[:200])
             unique = {}
-            for item in telegram + web:
-                key = (item["type"], item["host"].lower(), item["port"], item["secret"], item.get("username", ""), item.get("password", ""))
-                unique[key] = item
-            candidates = list(unique.values())[:150]
-            tested = await asyncio.gather(*(self._test_one(x) for x in candidates))
-            valid = [x for x in tested if x]
+            for item in list(cfg.get("results", [])) + telegram + web:
+                unique[self.fingerprint(item)] = item
+            candidates = list(unique.values())[:500]
+            semaphore = asyncio.Semaphore(25)
+
+            async def guarded_test(item):
+                async with semaphore:
+                    return await self._test_one(item)
+
+            tested = await asyncio.gather(*(guarded_test(x) for x in candidates), return_exceptions=True)
+            valid = [x for x in tested if isinstance(x, dict)]
             valid.sort(key=lambda x: x["latency_ms"])
-            cfg["results"] = valid[:100]
-            cfg["last_scan"] = time.time()
-            return {"busy": False, "found": len(candidates), "tested": len(valid), "telegram": len(telegram), "web": len(web)}
+            # Retain prior known candidates as well; unreachable ones may recover later.
+            merged = {self.fingerprint(x): x for x in candidates}
+            merged.update({self.fingerprint(x): x for x in valid})
+            cfg["results"] = sorted(merged.values(), key=lambda x: float(x.get("latency_ms", 10**9)))[:500]
+            cfg["last_scan"] = int(time.time())
+            cfg["last_auto_scan"] = int(time.time())
+            return {"busy": False, "found": len(candidates), "tested": len(valid),
+                    "telegram": len(telegram), "web": len(web),
+                    "sources": len(cfg.get("sources", []))}
 
 
 PROXYFINDER = None
@@ -996,12 +1079,14 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         owner_ready = get_owner_user_client() is not None
         text = ("🛰️ <b>کشف و آزمایش پروکسی‌ها</b>\n━━━━━━━━━━━━━━━━━━\n"
                 f"اکانت جست‌وجو: {'🟢 اکانت مالک متصل' if owner_ready else '🔴 سشن مالک متصل نیست'}\n"
-                f"پروکسی‌های پاسخ‌گو: {len(results)}\nآخرین اجرا: {last}\n"
+                f"پروکسی‌های ذخیره‌شده: {len(results)}\nمنابع تلگرامی ذخیره‌شده: {len(cfgf.get('sources', []))}\n"
+                f"استخراج خودکار: هر {int(cfgf.get('scan_interval', 900)) // 60} دقیقه\nآخرین اجرا: {last}\n"
                 "\nآزمایش فعلی، دسترسی TCP به میزبان و پورت را می‌سنجد؛ تضمین‌کنندهٔ کارکرد کامل پروتکل یا امنیت ارائه‌دهنده نیست.")
         if cfgf.get("last_error"):
             text += "\n\n⚠️ " + html.escape(cfgf["last_error"])
         text += "\n\n📣 پروکسی‌های برتر در همان <b>گزارش انتشار</b> قرار می‌گیرند؛ حداکثر ۱۰ مورد و با آزمایش مجدد پیش از هر انتشار."
         rows = [[Button.inline("🔎 جست‌وجو و آزمایش منابع", data=b"proxy_finder_scan")],
+                [Button.inline("📚 نمایش کانال‌های ذخیره‌شده", data=b"proxy_finder_sources")],
                 [Button.inline("📋 نمایش ۱۵ نتیجه برتر", data=b"proxy_finder_results")],
                 [Button.inline("⚙️ تنظیمات انتشار گزارش", data=b"proxy_publish")],
                 [Button.inline("🧹 پاک‌کردن نتایج", data=b"proxy_finder_clear")],
@@ -1015,10 +1100,25 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         save_state()
         cfgf = PROXYFINDER.cfg()
         note = ("⏳ یک جست‌وجوی دیگر در حال اجراست." if result.get("busy") else
-                f"✅ بررسی تمام شد\nموارد استخراج‌شده: {result.get('found', 0)}\nپاسخ‌گو از نظر TCP: {result.get('tested', 0)}\nاز تلگرام: {result.get('telegram', 0)} | از وب: {result.get('web', 0)}")
+                f"✅ بررسی تمام شد\nموارد بررسی‌شده: {result.get('found', 0)}\nپاسخ‌گو از نظر TCP: {result.get('tested', 0)}\n"
+                f"از تلگرام: {result.get('telegram', 0)} | از وب: {result.get('web', 0)}\nکانال‌های ذخیره‌شده: {result.get('sources', len(cfgf.get('sources', [])))}")
         if cfgf.get("last_error"):
             note += "\n⚠️ " + html.escape(cfgf["last_error"])
         await show(event, note, [[Button.inline("📋 نتایج", data=b"proxy_finder_results")], [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        return None
+    if action == "proxy_finder_sources":
+        sources = PROXYFINDER.cfg().get("sources", []) if PROXYFINDER else []
+        lines = ["📚 <b>کانال‌های ذخیره‌شده برای استخراج پروکسی</b>", "━━━━━━━━━━━━━━━━━━"]
+        for i, source in enumerate(sources[:40], 1):
+            username = str(source.get("username", "")).lstrip("@")
+            title = html.escape(str(source.get("title") or username or source.get("id")))
+            link = f"https://t.me/{urllib.parse.quote(username)}" if username else ""
+            lines.append(f"{i}. <b>{title}</b>" + (f' — <a href="{html.escape(link, quote=True)}">بازکردن</a>' if link else ""))
+        if not sources:
+            lines.append("هنوز کانالی کشف نشده است؛ جست‌وجو را اجرا کن.")
+        if len(sources) > 40:
+            lines.append(f"\nو {len(sources) - 40} منبع دیگر در فهرست ذخیره شده است.")
+        await show(event, "\n".join(lines), [[Button.inline("🔄 جست‌وجوی دوباره", data=b"proxy_finder_scan")], [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
         return None
     if action == "proxy_finder_results":
         items = PROXYFINDER.cfg().get("results", []) if PROXYFINDER else []
@@ -1183,6 +1283,17 @@ async def proxy_background_loop(engine, state, save_state):
             except Exception as exc:
                 print("[SERVICEWATCH ERROR]", type(exc).__name__)
             last_scan = time.time()
+        if PROXYFINDER is not None:
+            pfcfg = PROXYFINDER.cfg()
+            now = time.time()
+            if now - float(pfcfg.get("last_auto_scan", 0) or 0) >= pfcfg["scan_interval"]:
+                try:
+                    scan_result = await PROXYFINDER.scan()
+                    print("[PROXY FINDER AUTO SCAN]", scan_result)
+                except Exception as exc:
+                    print("[PROXY FINDER AUTO SCAN ERROR]", type(exc).__name__, str(exc)[:200])
+                pfcfg["last_auto_scan"] = int(time.time())
+
         cfg = engine.cfg()
         now = time.time()
         if cfg.get("publish_enabled") and now - cfg.get("last_publish", 0) >= cfg["publish_interval"]:
