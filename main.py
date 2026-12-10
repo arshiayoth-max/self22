@@ -515,11 +515,7 @@ class ProxyHunter:
         return "\n".join(lines), []
 
     async def publish_best(self, force=False):
-        """Publish two independent messages: service status, then proxy report.
-
-        Public V2Ray discovery results are deliberately not distributed here.
-        Owner-managed configurations can be handled separately from public feeds.
-        """
+        """Publish two messages per destination: V2Ray configs, then Telegram proxies."""
         cfg = self.cfg()
         now = time.time()
         mode = cfg.get("publish_mode", "owner")
@@ -560,6 +556,18 @@ class ProxyHunter:
             has_destinations = bool((mode in ("owner", "both")) or (mode in ("targets", "both") and cfg.get("publish_targets")))
             return {"sent": 0, "failed": 0, "pinned": 0, "reason": "not_due" if has_destinations else "no_destinations"}
 
+        # Gather the best newly discovered V2Ray/Xray configs. Never claim TCP reachability means secure.
+        config_items = []
+        if V2RAYFINDER is not None:
+            config_items = V2RAYFINDER.best_unpublished(10)
+            if not config_items:
+                try:
+                    await V2RAYFINDER.scan()
+                    config_items = V2RAYFINDER.best_unpublished(10)
+                except Exception as exc:
+                    print("[V2RAY PUBLISH SCAN ERROR]", type(exc).__name__, str(exc)[:180])
+
+        # The second message contains Telegram MTProto/SOCKS proxies only.
         proxy_items, proxy_info = ([], {"tested": 0})
         if PROXYFINDER is not None:
             proxy_items, proxy_info = await PROXYFINDER.retest_best(10)
@@ -571,38 +579,54 @@ class ProxyHunter:
         except Exception:
             local_now = datetime.now()
         stamp = local_now.strftime("%Y-%m-%d  %H:%M")
-        rows = self.status_rows(8)
-        up_count = sum(1 for row in rows if row.get("last_status") == "UP")
-        down_count = sum(1 for row in rows if row.get("last_status") != "UP")
 
-        status_lines = [
-            "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      📡 <b>SERVICEWATCH</b>",
-            "   <b>گزارش سلامت سرویس‌ها</b>", "╰━━━━━━━━━━━━━━━━━━━━━━╯",
-            f"🕒 <code>{stamp}</code>  ·  <i>گزارش خودکار</i>", "",
-            f"🟢 <b>{up_count}</b> سرویس سالم     🔴 <b>{down_count}</b> نیازمند بررسی",
-            "━━━━━━━━━━━━━━━━━━━━━━", "<b>وضعیت سرویس‌های پایش‌شده</b>", ""
+        config_lines = [
+            "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      🚀 <b>V2RAY CONFIGS</b>",
+            "   <b>بهترین کانفیگ‌های کشف‌شده</b>", "╰━━━━━━━━━━━━━━━━━━━━━━╯",
+            f"🕒 <code>{stamp}</code>",
+            f"🟢 کانفیگ‌های پاسخ‌گوی TCP: <b>{len(config_items)}</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━", ""
         ]
-        if rows:
-            for index, row in enumerate(rows, 1):
-                ok = row.get("last_status") == "UP"
-                icon = "🟢" if ok else "🔴"
-                kind = "وب" if row.get("kind") == "website" else "تلگرام"
-                latency = f"{float(row['last_latency_ms']):.1f} ms" if row.get("last_latency_ms") is not None else "—"
-                title = html.escape(str(row.get("title") or row.get("value") or "سرویس")[:62])
-                detail = html.escape(str(row.get("detail") or "")[:75])
-                status_lines.append(f"{icon} <b>{index:02d} · {title}</b>")
-                status_lines.append(f"   <code>{kind}  /  {latency}</code>" + (f"  ·  <i>{detail}</i>" if detail else ""))
-        else:
-            status_lines.append("<i>هنوز داده‌ای برای پایش ثبت نشده است.</i>")
-        status_lines.extend(["", "━━━━━━━━━━━━━━━━━━━━━━", "<i>گزارش وضعیت سرویس‌ها به‌صورت مستقل منتشر شده است.</i>", "<code>SERVICEWATCH  •  HEALTH MONITOR</code>"])
-        status_message = "\n".join(status_lines)
+        config_buttons = []
+        included_config_items = []
+        for index, item in enumerate(config_items, 1):
+            uri = str(item.get("uri") or "").strip()
+            if not uri:
+                continue
+            scheme = html.escape(str(item.get("scheme") or uri.split(":", 1)[0]).upper())
+            label = html.escape(str(item.get("label") or f"کانفیگ {index}")[:55])
+            ping = float(item.get("latency_ms") or 0)
+            # Keep the original share URI intact (e.g. vmess://, vless://, trojan://, ss://).
+            safe_uri = html.escape(uri, quote=True)
+            config_lines.extend([
+                f"<b>◆ {index:02d} · {scheme}</b>  ·  ⚡ <b>{ping:.1f} ms</b>",
+                f"🏷 {label}",
+                f'🔗 <a href="{safe_uri}">اتصال / افزودن کانفیگ</a>',
+                ""
+            ])
+            included_config_items.append(item)
+            config_buttons.append([Button.url(f"🔗 اتصال کانفیگ {index:02d}", uri)])
+            if len("\n".join(config_lines)) > 3450:
+                config_lines = config_lines[:-4]
+                included_config_items.pop()
+                config_buttons.pop()
+                break
+        if not included_config_items:
+            config_lines.append("در این نوبت کانفیگ تازه و پاسخ‌گوی TCP پیدا نشد.")
+        config_lines.extend([
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "<i>پاسخ‌گویی TCP به‌تنهایی اتصال کامل یا امنیت کانفیگ را تضمین نمی‌کند.</i>"
+        ])
+        config_message = "\n".join(config_lines)
+        copy_button = [Button.inline("📋 کپی کانفیگ‌ها", data=b"v2ray_copy_configs")]
+        config_buttons.append(copy_button)
 
         proxy_lines = [
-            "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      🌐 <b>SERVICEWATCH</b>",
-            "   <b>گزارش پروکسی‌های منتخب</b>", "╰━━━━━━━━━━━━━━━━━━━━━━╯",
+            "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      🌐 <b>TELEGRAM PROXIES</b>",
+            "   <b>پروکسی‌های منتخب تلگرام</b>", "╰━━━━━━━━━━━━━━━━━━━━━━╯",
             f"🕒 <code>{stamp}</code>",
-            f"🧪 آزمایش‌شده در این نوبت: <b>{proxy_tested}</b>",
-            "━━━━━━━━━━━━━━━━━━━━━━", "<i>ترتیب بر اساس کمترین تأخیر TCP است؛ این آزمایش تضمین‌کننده کیفیت یا امنیت کامل اتصال نیست.</i>", ""
+            f"🧪 بررسی‌شده در این نوبت: <b>{proxy_tested}</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━", ""
         ]
         proxy_buttons = []
         included_proxy_items = []
@@ -627,36 +651,26 @@ class ProxyHunter:
                 proxy_lines = proxy_lines[:-5]
                 break
             included_proxy_items.append(item)
-            proxy_buttons.append([Button.url(f"↗️ اتصال {index:02d}", link)])
+            proxy_buttons.append([Button.url(f"↗️ اتصال پروکسی {index:02d}", link)])
         if not included_proxy_items:
-            proxy_lines.append("<i>در این نوبت پروکسی تازه‌ای برای انتشار باقی نمانده است.</i>")
-        proxy_lines.extend(["━━━━━━━━━━━━━━━━━━━━━━", "<i>این گزارش به‌صورت خودکار تولید شده است.</i>", "<code>SERVICEWATCH  •  PROXY MONITOR</code>"])
+            proxy_lines.append("در این نوبت پروکسی تازه‌ای برای انتشار باقی نمانده است.")
+        proxy_lines.extend(["━━━━━━━━━━━━━━━━━━━━━━", "<i>ترتیب بر اساس کمترین تأخیر پاسخ‌گویی TCP است.</i>"])
         proxy_message = "\n".join(proxy_lines)
-        if len(status_message) > 4090 or len(proxy_message) > 4090:
+        if len(config_message) > 4090 or len(proxy_message) > 4090:
             return {"sent": 0, "failed": 0, "pinned": 0, "reason": "report_too_long"}
 
-        # Telegram has no universally supported inline clipboard button in Telethon's
-        # current markup API. The callback returns a clean copy-ready text message.
-        cfg["last_copy_report"] = "\n".join(re.sub(r"<[^>]+>", "", x) for x in proxy_lines)
-        copy_button = [Button.inline("📋 دریافت متن قابل کپی", data=b"proxy_copy_report")]
+        # The copy button sends every exact config URI as plain text for easy selection/copying.
+        V2RAYFINDER.cfg()["last_copy_configs"] = "\n".join(str(x.get("uri") or "") for x in included_config_items) if V2RAYFINDER else ""
         sent = failed = pinned = 0
         for destination in destinations:
             peer_id = int(destination["peer_id"])
             title = str(destination["title"])
             row = destination.get("row")
-            card_path = _render_report_card(title, stamp, up_count, down_count, proxy_items, peer_id)
             try:
-                if card_path is not None:
-                    try:
-                        await self.bot.send_file(peer_id, str(card_path),
-                            caption=f"📡 <b>SERVICEWATCH</b> · گزارش اختصاصی {html.escape(title[:50])}\n🕒 <code>{stamp}</code>",
-                            parse_mode="html", force_document=False)
-                    except Exception as image_error:
-                        print("[SERVICEWATCH IMAGE SEND ERROR]", peer_id, type(image_error).__name__)
-                await self.bot.send_message(peer_id, status_message, parse_mode="html", link_preview=False)
+                sent_configs = await self.bot.send_message(peer_id, config_message,
+                    buttons=config_buttons, parse_mode="html", link_preview=False)
                 sent_proxy = await self.bot.send_message(peer_id, proxy_message,
-                    buttons=(proxy_buttons + [copy_button]) if proxy_buttons else copy_button,
-                    parse_mode="html", link_preview=False)
+                    buttons=proxy_buttons or None, parse_mode="html", link_preview=False)
                 sent += 1
                 if row is None:
                     cfg["owner_last_publish"] = now
@@ -673,20 +687,17 @@ class ProxyHunter:
                         if row is not None: row["last_pinned_id"] = int(sent_proxy.id)
                     except Exception as pin_error:
                         print("[SERVICEWATCH PIN SKIPPED]", peer_id, type(pin_error).__name__, str(pin_error)[:200])
-                if card_path is not None:
-                    try: card_path.unlink(missing_ok=True)
-                    except Exception: pass
             except Exception as exc:
                 failed += 1
                 print("[SERVICEWATCH PUBLISH ERROR]", peer_id, title, type(exc).__name__, str(exc)[:300])
-                if card_path is not None:
-                    try: card_path.unlink(missing_ok=True)
-                    except Exception: pass
         if sent > 0 and PROXYFINDER is not None and included_proxy_items:
             PROXYFINDER.mark_published(included_proxy_items)
+        if sent > 0 and V2RAYFINDER is not None and included_config_items:
+            V2RAYFINDER.mark_published(included_config_items)
         return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None,
-                "chunks": sent * 2, "proxy_tested": proxy_tested,
-                "proxies_included": len(included_proxy_items), "destinations_due": len(destinations)}
+                "chunks": sent * 2, "configs_included": len(included_config_items),
+                "proxy_tested": proxy_tested, "proxies_included": len(included_proxy_items),
+                "destinations_due": len(destinations)}
 
     @staticmethod
     def _proxy_connection_link(item):
@@ -1772,6 +1783,14 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
     if action == "proxy_copy_report":
         copy_text = str(engine.cfg().get("last_copy_report") or "گزارش قابل کپی هنوز تولید نشده است.")
         # Send as plain text in bounded chunks so users can select/copy it.
+        for offset in range(0, len(copy_text), 3800):
+            await event.respond(copy_text[offset:offset+3800])
+        return None
+    if action == "v2ray_copy_configs":
+        copy_text = str(V2RAYFINDER.cfg().get("last_copy_configs") or "") if V2RAYFINDER else ""
+        if not copy_text:
+            await event.respond("در این نوبت کانفیگی برای کپی وجود ندارد.")
+            return None
         for offset in range(0, len(copy_text), 3800):
             await event.respond(copy_text[offset:offset+3800])
         return None
