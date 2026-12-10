@@ -34,7 +34,7 @@ from telethon import TelegramClient, events, connection, Button, utils, function
 from telethon.sessions import StringSession
 from cryptography.fernet import Fernet
 
-# خطاهای Handlerها در لاگ Railway دیده شوند
+# خطاهای Handlerها در لاگ Railwayدیده شوند
 logging.basicConfig(level=logging.WARNING)
 from telethon.errors import (
     SessionPasswordNeededError,
