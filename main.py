@@ -1128,24 +1128,66 @@ class V2RayFinder:
                 continue
         return list(items.values())
 
+    async def _search_web_pages(self, session, query, limit=12):
+        """Find public pages that may contain share links or subscription text."""
+        search_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
+        try:
+            async with session.get(search_url, allow_redirects=True) as response:
+                if response.status != 200:
+                    return []
+                body = await response.text(errors="ignore")
+        except Exception as exc:
+            print("[V2RAY FINDER SEARCH WEB]", type(exc).__name__)
+            return []
+
+        links = re.findall(
+            r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"',
+            body, flags=re.I | re.S,
+        )
+        pages = []
+        seen = set()
+        for raw_link in links:
+            link = html.unescape(raw_link.strip())
+            parsed = urllib.parse.urlparse(link)
+            if "duckduckgo.com/l/" in link:
+                link = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
+            link = urllib.parse.urldefrag(link)[0]
+            if not link or link in seen or not await _public_source_url(link):
+                continue
+            seen.add(link)
+            pages.append(link)
+            if len(pages) >= limit:
+                break
+        return pages
+
     async def _collect_web(self):
-        found = []
-        timeout = aiohttp.ClientTimeout(total=18, connect=6)
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; PublicConfigResearch/1.0)"}
+        found = {}
+        timeout = aiohttp.ClientTimeout(total=22, connect=7)
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; PublicConfigResearch/2.0)"}
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            for query in V2RAY_FINDER_QUERIES[:5]:
-                for page in await PROXYFINDER._search_web(session, query) if PROXYFINDER else []:
-                    if not await _public_source_url(page):
-                        continue
+            # Search every query, including Persian and English, while bounding
+            # total pages so one scan does not overwhelm public sites.
+            page_budget = 100
+            for query in V2RAY_FINDER_QUERIES:
+                if page_budget <= 0:
+                    break
+                pages = await self._search_web_pages(session, query, limit=min(10, page_budget))
+                for page in pages:
+                    page_budget -= 1
                     try:
-                        async with session.get(page, allow_redirects=False) as resp:
-                            if resp.status != 200 or "text" not in resp.headers.get("Content-Type", "text/plain").lower():
+                        async with session.get(page, allow_redirects=True) as response:
+                            if response.status != 200:
                                 continue
-                            body = await resp.text(errors="ignore")
-                            found.extend(self._extract(body, page))
-                    except Exception:
+                            content_type = response.headers.get("Content-Type", "").lower()
+                            if not any(t in content_type for t in ("text", "json", "octet-stream")):
+                                continue
+                            body = await response.text(errors="ignore")
+                            for item in self._extract(body, page):
+                                found[item["fingerprint"]] = item
+                    except Exception as exc:
+                        print("[V2RAY FINDER PAGE]", type(exc).__name__)
                         continue
-        return found
+        return list(found.values())
 
     async def _collect_telegram(self):
         owner = get_owner_user_client()
@@ -1197,24 +1239,37 @@ class V2RayFinder:
             return None
 
     async def scan(self):
-        """Recheck only configurations explicitly supplied by the owner."""
-        if self.lock.locked():
-            return {"busy": True, "found": 0, "tested": 0}
+        if self.lock.locked(): return {"busy": True, "found": 0, "tested": 0}
         async with self.lock:
-            cfg = self.cfg()
-            owned = cfg.setdefault("owned_configs", [])
-            checked = await asyncio.gather(*(self._test_one(item) for item in owned[:100]), return_exceptions=True)
-            updated = []
-            for old, result in zip(owned[:100], checked):
-                if isinstance(result, dict):
-                    updated.append(result)
-                else:
-                    updated.append({**old, "status": "TCP_FAILED", "latency_ms": None, "tested_at": int(time.time())})
-            cfg["owned_configs"] = updated
+            cfg = self.cfg(); cfg["last_error"] = ""
+            telegram = web_items = []
+            try: telegram = await self._collect_telegram()
+            except Exception as exc: cfg["last_error"] = str(exc)[:220]
+            try: web_items = await self._collect_web()
+            except Exception as exc: print("[V2RAY FINDER WEB]", type(exc).__name__)
+            merged = {x.get("fingerprint") or hashlib.sha256(str(x.get("uri", "")).encode()).hexdigest(): x for x in cfg["results"]}
+            for item in telegram + web_items:
+                merged[item["fingerprint"]] = item
+            fresh_keys = [x["fingerprint"] for x in telegram + web_items if x.get("fingerprint")]
+            fresh_candidates = [merged[k] for k in dict.fromkeys(fresh_keys) if k in merged]
+            old_candidates = [x for k, x in merged.items() if k not in set(fresh_keys)]
+            candidates = (fresh_candidates + old_candidates)[:1000]
+            sem = asyncio.Semaphore(15)
+            async def test(item):
+                async with sem: return await self._test_one(item)
+            checked = await asyncio.gather(*(test(x) for x in candidates), return_exceptions=True)
+            valid = [x for x in checked if isinstance(x, dict)]
+            valid_keys = {x["fingerprint"] for x in valid}
+            for item in candidates:
+                if item["fingerprint"] not in valid_keys:
+                    item["status"] = "TCP_FAILED"
+                    item["latency_ms"] = None
+            merged.update({x["fingerprint"]: x for x in valid})
+            cfg["results"] = sorted(merged.values(), key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:1000]
             cfg["last_scan"] = cfg["last_auto_scan"] = int(time.time())
-            return {"busy": False, "found": len(owned),
-                    "tested": sum(1 for item in updated if item.get("status") == "TCP_OK"),
-                    "owned": len(updated)}
+            return {"busy": False, "found": len(telegram) + len(web_items), "tested": len(valid),
+                    "telegram": len(telegram), "web": len(web_items), "sources": len(cfg["sources"])}
+
 
     async def add_owned_config(self, raw):
         """Validate and TCP-check a single owner-provided share link."""
@@ -1821,19 +1876,19 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         vcfg = V2RAYFINDER.cfg(); results = vcfg.get("results", [])
         good = sum(1 for x in results if x.get("status") == "TCP_OK")
         last = time.strftime("%Y-%m-%d %H:%M", time.localtime(vcfg.get("last_scan", 0))) if vcfg.get("last_scan") else "هنوز اجرا نشده"
-        owned = vcfg.get("owned_configs", [])
-        owned_good = sum(1 for x in owned if x.get("status") == "TCP_OK")
-        text = ("🛡️ <b>V2Ray | مدیریت سرورهای تحت مالکیت</b>\n━━━━━━━━━━━━━━━━━━\n"
-                f"کانفیگ‌های ثبت‌شده توسط مالک: {len(owned)} | TCP پاسخ‌گو: {owned_good}\n"
-                f"آخرین بررسی: {last}\n\n"
+        text = ("🚀 <b>V2Ray Finder | کانفیگ‌یاب خودکار</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"وضعیت: {'🟢 فعال' if vcfg.get('enabled') else '🔴 خاموش'}\n"
+                f"کانفیگ ذخیره‌شده: {len(results)} | TCP پاسخ‌گو: {good}\n"
+                f"کانال‌های تلگرامی کشف‌شده: {len(vcfg.get('sources', []))}\n"
+                f"بررسی خودکار: هر {vcfg.get('scan_interval', 3600)//60} دقیقه\nآخرین بررسی: {last}\n\n"
+                "منابع: جست‌وجوی وب و کانال‌های عمومی تلگرام\n"
                 "پروتکل‌ها: VLESS، VMess، Trojan و Shadowsocks\n"
-                "فقط لینک‌هایی که مالک خودش وارد می‌کند نگهداری و بررسی می‌شوند.\n"
                 "⚠️ TCP_OK فقط پاسخ‌گویی پورت را نشان می‌دهد؛ اتصال واقعی پروتکل و امنیت ارائه‌دهنده تأیید نشده است.")
         if vcfg.get("last_error"): text += "\n\n⚠️ " + html.escape(vcfg["last_error"])
-        rows = [[Button.inline("➕ افزودن کانفیگ سرور خودم", data=b"v2ray_owned_add")],
-                [Button.inline("🔎 بررسی کانفیگ‌های خودم", data=b"v2ray_scan")],
-                [Button.inline("📋 نمایش کانفیگ‌های ثبت‌شده", data=b"v2ray_owned_results")],
-                [Button.inline("🧹 پاک‌کردن کانفیگ‌های خودم", data=b"v2ray_owned_clear")],
+        rows = [[Button.inline("🔎 جست‌وجو و تست مجدد", data=b"v2ray_scan")],
+                [Button.inline("📋 نمایش بهترین کانفیگ‌ها", data=b"v2ray_results")],
+                [Button.inline("⏯ روشن/خاموش", data=b"v2ray_toggle")],
+                [Button.inline("🧹 پاک‌کردن نتایج", data=b"v2ray_clear")],
                 [Button.inline("⬅️ بازگشت به Proxy Finder", data=b"proxy_finder")]]
         await show(event, text, rows); return None
     if action == "v2ray_toggle":
@@ -1862,11 +1917,13 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         return None
     if action == "v2ray_scan":
         if V2RAYFINDER is None: return "ماژول V2Ray Finder آماده نیست."
-        await event.answer("در حال بررسی کانفیگ‌های ثبت‌شده مالک…", alert=False)
+        await event.answer("در حال جست‌وجوی وب و کانال‌های عمومی و آزمایش کانفیگ‌ها…", alert=False)
         result = await V2RAYFINDER.scan(); save_state(); vcfg = V2RAYFINDER.cfg()
-        if result.get("busy"): note = "⏳ یک بررسی دیگر در حال اجراست."
-        else: note = (f"✅ بررسی تمام شد\nکانفیگ‌های تحت مدیریت: {result.get('found', 0)}\n"
-                      f"پاسخ‌گو از نظر TCP: {result.get('tested', 0)}")
+        if result.get("busy"): note = "⏳ یک اسکن دیگر در حال اجراست."
+        else: note = (f"✅ اسکن تمام شد\nکانفیگ‌های کشف‌شده: {result.get('found', 0)}\n"
+                      f"پاسخ‌گو از نظر TCP: {result.get('tested', 0)}\n"
+                      f"از تلگرام: {result.get('telegram', 0)} | از وب: {result.get('web', 0)}\n"
+                      f"کانال‌های کشف‌شده: {result.get('sources', 0)}")
         if vcfg.get("last_error"): note += "\n⚠️ " + html.escape(vcfg["last_error"])
         await show(event, note, [[Button.inline("📋 نتایج", data=b"v2ray_results")], [Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
         return None
