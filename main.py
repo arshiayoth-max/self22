@@ -23,6 +23,12 @@ from html.parser import HTMLParser
 from aiohttp import ClientSession, web
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except Exception:
+    Image = ImageDraw = ImageFont = None
 
 from telethon import TelegramClient, events, connection, Button, utils, functions
 from telethon.sessions import StringSession
@@ -65,6 +71,10 @@ DEFAULT_PROXY_CONFIG = {
     "last_scan": 0,
     "auto_discovery": True,
     "last_discovery": 0,
+    "managed_chats": {},
+    "group_timezone": "Asia/Tehran",
+    "activity_pause_below": 20,
+    "activity_resume_at": 50,
 }
 
 
@@ -88,6 +98,12 @@ def proxy_config(state):
         x for x in cfg.get("sources", [])
         if isinstance(x, dict) and x.get("kind") in ("website", "telegram") and x.get("value")
     ]
+    cfg.setdefault("managed_chats", {})
+    if not isinstance(cfg.get("managed_chats"), dict):
+        cfg["managed_chats"] = {}
+    cfg.setdefault("group_timezone", "Asia/Tehran")
+    cfg.setdefault("activity_pause_below", 20)
+    cfg.setdefault("activity_resume_at", 50)
     cfg["publish_targets"] = [
         x for x in cfg.get("publish_targets", [])
         if isinstance(x, dict) and str(x.get("peer_id", "")).lstrip("-").isdigit()
@@ -498,11 +514,52 @@ class ProxyHunter:
             lines.append("━━━━━━━━━━━━━━━━━━")
         return "\n".join(lines), []
 
-    async def publish_best(self):
+    async def publish_best(self, force=False):
         cfg = self.cfg()
-        # Proxy selection belongs to the existing report publisher, not to a
-        # separate proxy-finder publishing workflow. Re-test candidates before
-        # every report publication and select at most ten fastest responders.
+        now = time.time()
+        mode = cfg.get("publish_mode", "owner")
+        timezone_name = str(cfg.get("group_timezone", "Asia/Tehran"))
+
+        # Select only destinations whose own schedule and interval are due.
+        destinations = []
+        if mode in ("owner", "both"):
+            owner_interval = max(60, int(cfg.get("publish_interval", 900)))
+            if force or now - float(cfg.get("owner_last_publish", 0) or 0) >= owner_interval:
+                destinations.append({"peer_id": self.owner_id, "title": "پیوی مالک", "may_pin": False, "row": None})
+
+        if mode in ("targets", "both"):
+            registry = cfg.setdefault("managed_chats", {})
+            for target in cfg.get("publish_targets", []):
+                try:
+                    peer_id = int(target["peer_id"])
+                except Exception:
+                    continue
+                row = registry.get(str(peer_id))
+                if row is None:
+                    row = {
+                        "peer_id": peer_id, "title": target.get("title", str(peer_id)), "username": "",
+                        "kind": "group", "member_count": None, "first_seen": int(now), "last_seen": int(now),
+                        "discovered_by": "legacy_target", "enabled": True, "owner_id": None,
+                        "schedule_mode": "always", "start_time": "12:00", "end_time": "22:00",
+                        "interval_seconds": int(cfg.get("publish_interval", 3600)), "last_publish": 0,
+                        "last_pinned_id": None, "activity_paused": False, "activity_day": "",
+                        "activity_count": 0, "previous_day_count": None,
+                    }
+                    registry[str(peer_id)] = row
+                if not row.get("enabled", True) or row.get("activity_paused"):
+                    continue
+                if not group_schedule_active(row, now, timezone_name):
+                    continue
+                interval = max(60, min(86400, int(row.get("interval_seconds", cfg.get("publish_interval", 3600)) or 3600)))
+                if not force and now - float(row.get("last_publish", 0) or 0) < interval:
+                    continue
+                destinations.append({"peer_id": peer_id, "title": row.get("title") or target.get("title") or str(peer_id), "may_pin": True, "row": row})
+
+        if not destinations:
+            has_destinations = bool((mode in ("owner", "both")) or (mode in ("targets", "both") and cfg.get("publish_targets")))
+            return {"sent": 0, "failed": 0, "pinned": 0, "reason": "not_due" if has_destinations else "no_destinations"}
+
+        # Proxy selection: keep the report fresh and avoid already-published entries.
         proxy_items = []
         proxy_buttons = []
         proxy_tested = 0
@@ -513,100 +570,133 @@ class ProxyHunter:
                 return {"sent": 0, "failed": 0, "pinned": 0, "reason": "proxy_test_busy"}
             proxy_tested = int(proxy_info.get("tested", 0))
 
-        stamp = datetime.now().strftime("%Y-%m-%d  %H:%M")
-        lines = [
-            "📡 <b>گزارش وضعیت سرویس‌ها و پروکسی‌های برتر</b>",
-            "━━━━━━━━━━━━━━━━━━━━━━",
-            f"🕒 <code>{stamp}</code>",
-            "",
-            "<b>📊 وضعیت سرویس‌ها</b>",
-        ]
+        try:
+            local_now = datetime.now(ZoneInfo(timezone_name))
+        except Exception:
+            local_now = datetime.now()
+        stamp = local_now.strftime("%Y-%m-%d  %H:%M")
         rows = self.status_rows(8)
-        if rows:
-            for row in rows:
-                icon = "🟢" if row["last_status"] == "UP" else "🔴"
-                kind = "وب‌سایت" if row["kind"] == "website" else "کانال تلگرام"
-                latency = f"{float(row['last_latency_ms']):.1f} ms" if row["last_latency_ms"] is not None else "—"
-                title = html.escape(str(row.get("title") or row.get("value") or "سرویس")[:70])
-                detail = html.escape(str(row.get("detail") or "—")[:90])
-                lines.append(f"{icon} <b>{title}</b>")
-                lines.append(f"{kind} · {row['last_status']} · <code>{latency}</code>")
-                if detail and detail != "—":
-                    lines.append(f"<i>{detail}</i>")
-        else:
-            lines.append("<i>هنوز وضعیت سرویس ثبت نشده است.</i>")
+        up_count = sum(1 for row in rows if row.get("last_status") == "UP")
+        down_count = sum(1 for row in rows if row.get("last_status") != "UP")
 
-        lines.extend(["", "━━━━━━━━━━━━━━━━━━━━━━", "🚀 <b>۱۰ پروکسی برتر بر اساس کمترین پینگ</b>"])
+        lines = [
+            "╭━━━━━━━━━━━━━━━━━━━━━━╮",
+            "      📡 <b>SERVICEWATCH</b>",
+            "   <b>گزارش هوشمند شبکه و پروکسی</b>",
+            "╰━━━━━━━━━━━━━━━━━━━━━━╯",
+            f"🕒 <code>{stamp}</code>  ·  <i>گزارش خودکار</i>",
+            "",
+            f"🟢 <b>{up_count}</b> سرویس سالم     🔴 <b>{down_count}</b> نیازمند بررسی",
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "<b>01  /  وضعیت سرویس‌ها</b>",
+        ]
+        if rows:
+            for index, row in enumerate(rows, 1):
+                ok = row.get("last_status") == "UP"
+                icon = "🟢" if ok else "🔴"
+                kind = "وب" if row.get("kind") == "website" else "تلگرام"
+                latency = f"{float(row['last_latency_ms']):.1f} ms" if row.get("last_latency_ms") is not None else "—"
+                title = html.escape(str(row.get("title") or row.get("value") or "سرویس")[:62])
+                detail = html.escape(str(row.get("detail") or "")[:75])
+                lines.append(f"{icon} <b>{index:02d} · {title}</b>")
+                lines.append(f"   <code>{kind}  /  {latency}</code>" + (f"  ·  <i>{detail}</i>" if detail else ""))
+        else:
+            lines.append("<i>هنوز داده‌ای برای پایش ثبت نشده است.</i>")
+
+        lines.extend(["", "━━━━━━━━━━━━━━━━━━━━━━", "<b>02  /  پروکسی‌های منتخب</b>",
+                      "<i>مرتب‌شده بر اساس کمترین تأخیر TCP؛ پاسخ‌گویی کامل پروتکل تضمین نشده است.</i>", ""])
         if proxy_items:
             for index, item in enumerate(proxy_items, 1):
                 host = html.escape(str(item.get("host") or "—"))
                 port = int(item.get("port", 0) or 0)
-                kind = html.escape(str(item.get("type") or "Proxy"))
+                kind = html.escape(str(item.get("type") or "PROXY"))
                 ping = float(item.get("latency_ms", 0) or 0)
                 link = self._proxy_connection_link(item)
-                block = [
-                    f"<b>{index:02d} · {kind}</b>  <code>{host}:{port}</code>",
-                    f"⚡ پینگ: <b>{ping:.1f} ms</b>",
-                ]
+                lines.append(f"<b>◆ {index:02d}  {kind}</b>")
+                lines.append(f"<code>{host}:{port}</code>   ·   ⚡ <b>{ping:.1f} ms</b>")
                 if item.get("type") == "MTProto":
-                    block.append("🔐 Secret: <code>" + html.escape(str(item.get("secret") or "—")) + "</code>")
+                    lines.append("🔐 Secret: <code>" + html.escape(str(item.get("secret") or "—")) + "</code>")
                 else:
                     if item.get("username"):
-                        block.append("👤 کاربر: <code>" + html.escape(str(item.get("username"))) + "</code>")
+                        lines.append("👤 User: <code>" + html.escape(str(item.get("username"))) + "</code>")
                     if item.get("password"):
-                        block.append("🔐 رمز: <code>" + html.escape(str(item.get("password"))) + "</code>")
-                block.append(f'🔗 <a href="{html.escape(link, quote=True)}">اتصال مستقیم</a>')
-                # Keep the complete publication inside one Telegram message.
-                addition = "\n".join(block + [""])
-                if len("\n".join(lines)) + len(addition) > 3750:
+                        lines.append("🔐 Pass: <code>" + html.escape(str(item.get("password"))) + "</code>")
+                lines.append(f'↗️ <a href="{html.escape(link, quote=True)}">اتصال به پروکسی</a>')
+                lines.append("")
+                if len("\n".join(lines)) > 3500:
                     break
-                lines.extend(block + [""])
                 included_proxy_items.append(item)
-                proxy_buttons.append([Button.url(f"🔗 اتصال #{index:02d}", link)])
+                proxy_buttons.append([Button.url(f"↗️ اتصال {index:02d}", link)])
         else:
-            lines.append("<i>در این نوبت پروکسی پاسخ‌گویی پیدا نشد.</i>")
+            lines.append("<i>در این نوبت پروکسی تازه‌ای برای انتشار باقی نمانده است.</i>")
 
         lines.extend([
             "━━━━━━━━━━━━━━━━━━━━━━",
-            "✨ <i>گزارش به‌روزشده؛ فهرست پروکسی‌ها پیش از انتشار دوباره آزمایش شده است.</i>",
+            "<i>این گزارش به‌صورت خودکار تولید شده است.</i>",
+            "<i>برای حفظ کیفیت، پروکسی‌های منتشرشده در گزارش‌های بعدی تکرار نمی‌شوند.</i>",
+            "<code> SERVICEWATCH  •  NETWORK INTELLIGENCE </code>",
         ])
         message = "\n".join(lines)
-        # The builder reserves room for the footer and stops adding proxy blocks
-        # before the Telegram single-message limit; never split this publication.
         if len(message) > 4090:
             print("[SERVICEWATCH REPORT TOO LONG]", len(message))
             return {"sent": 0, "failed": 0, "pinned": 0, "reason": "report_too_long"}
 
-        destinations = []
-        mode = cfg.get("publish_mode", "owner")
-        if mode in ("owner", "both"):
-            destinations.append((self.owner_id, "پیوی مالک", False))
-        if mode in ("targets", "both"):
-            destinations.extend((int(x["peer_id"]), x.get("title") or str(x["peer_id"]), True) for x in cfg.get("publish_targets", []))
-        if not destinations:
-            return {"sent": 0, "failed": 0, "pinned": 0, "reason": "no_destinations"}
-
         sent = failed = pinned = 0
-        for peer_id, title, may_pin in destinations:
+        for destination in destinations:
+            peer_id = int(destination["peer_id"])
+            title = str(destination["title"])
+            row = destination.get("row")
+            card_path = _render_report_card(title, stamp, up_count, down_count, proxy_items, peer_id)
             try:
+                if card_path is not None:
+                    try:
+                        await self.bot.send_file(
+                            peer_id, str(card_path),
+                            caption=f"📡 <b>SERVICEWATCH</b>  ·  گزارش اختصاصی {html.escape(title[:50])}\n🕒 <code>{stamp}</code>",
+                            parse_mode="html", force_document=False
+                        )
+                    except Exception as image_error:
+                        print("[SERVICEWATCH IMAGE SEND ERROR]", peer_id, type(image_error).__name__)
                 sent_message = await self.bot.send_message(
                     peer_id, message, buttons=proxy_buttons or None,
                     parse_mode="html", link_preview=False
                 )
                 sent += 1
-                if may_pin:
+                if row is None:
+                    cfg["owner_last_publish"] = now
+                else:
+                    row["last_publish"] = now
+                if destination.get("may_pin"):
                     try:
                         await self.bot.pin_message(peer_id, sent_message, notify=False)
                         pinned += 1
+                        old_pin = row.get("last_pinned_id") if row else None
+                        if old_pin and int(old_pin) != int(sent_message.id):
+                            try:
+                                await self.bot.unpin_message(peer_id, int(old_pin))
+                            except Exception as unpin_error:
+                                print("[SERVICEWATCH OLD PIN SKIPPED]", peer_id, type(unpin_error).__name__, str(unpin_error)[:160])
+                        if row is not None:
+                            row["last_pinned_id"] = int(sent_message.id)
                     except Exception as pin_error:
-                        print("[SERVICEWATCH PIN SKIPPED]", str(peer_id), type(pin_error).__name__, str(pin_error)[:200])
+                        print("[SERVICEWATCH PIN SKIPPED]", peer_id, type(pin_error).__name__, str(pin_error)[:200])
+                if row is not None:
+                    row["last_publish"] = now
+                if card_path is not None:
+                    try: card_path.unlink(missing_ok=True)
+                    except Exception: pass
             except Exception as exc:
                 failed += 1
-                print("[SERVICEWATCH PUBLISH ERROR]", str(peer_id), title, type(exc).__name__, str(exc)[:300])
+                print("[SERVICEWATCH PUBLISH ERROR]", peer_id, title, type(exc).__name__, str(exc)[:300])
+                if card_path is not None:
+                    try: card_path.unlink(missing_ok=True)
+                    except Exception: pass
+
         if sent > 0 and PROXYFINDER is not None and included_proxy_items:
             PROXYFINDER.mark_published(included_proxy_items)
         return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None,
-                "chunks": sent, "proxy_tested": proxy_tested, "proxies_included": len(proxy_buttons)}
+                "chunks": sent, "proxy_tested": proxy_tested, "proxies_included": len(proxy_buttons),
+                "destinations_due": len(destinations)}
 
     @staticmethod
     def _proxy_connection_link(item):
@@ -1033,6 +1123,335 @@ def proxy_settings_panel(engine):
     return text, rows
 
 
+def _servicewatch_cfg(engine):
+    return engine.cfg()
+
+
+def _group_record(cfg, peer_id):
+    return cfg.setdefault("managed_chats", {}).get(str(int(peer_id)))
+
+
+def register_managed_chat(chat, source="update"):
+    """Persist a group/channel discovered from a real bot update or a dialog scan."""
+    if PROXYHUNTER is None or chat is None:
+        return None
+    try:
+        peer_id = int(utils.get_peer_id(chat))
+    except Exception:
+        return None
+    title = str(getattr(chat, "title", None) or getattr(chat, "username", None) or peer_id)[:120]
+    username = str(getattr(chat, "username", "") or "")
+    broadcast = bool(getattr(chat, "broadcast", False))
+    count = getattr(chat, "participants_count", None)
+    cfg = PROXYHUNTER.cfg()
+    registry = cfg.setdefault("managed_chats", {})
+    old = registry.get(str(peer_id), {})
+    now = int(time.time())
+    row = {
+        **old,
+        "peer_id": peer_id,
+        "title": title,
+        "username": username,
+        "kind": "channel" if broadcast else "group",
+        "member_count": int(count) if count is not None else old.get("member_count"),
+        "first_seen": int(old.get("first_seen", now)),
+        "last_seen": now,
+        "discovered_by": source,
+        "membership_status": old.get("membership_status", "member"),
+        "enabled": bool(old.get("enabled", any(int(x.get("peer_id", 0)) == peer_id for x in cfg.get("publish_targets", [])))),
+        "owner_id": old.get("owner_id"),
+        "schedule_mode": old.get("schedule_mode", "always"),
+        "start_time": old.get("start_time", "12:00"),
+        "end_time": old.get("end_time", "22:00"),
+        "interval_seconds": int(old.get("interval_seconds", 3600)),
+        "last_publish": float(old.get("last_publish", 0) or 0),
+        "last_pinned_id": old.get("last_pinned_id"),
+        "activity_paused": bool(old.get("activity_paused", False)),
+        "activity_day": old.get("activity_day", ""),
+        "activity_count": int(old.get("activity_count", 0) or 0),
+        "previous_day_count": old.get("previous_day_count"),
+    }
+    registry[str(peer_id)] = row
+    return row
+
+
+
+async def refresh_managed_chats_from_bot():
+    """Best-effort inventory. Telegram may not expose historical dialogs to bot accounts."""
+    if PROXYHUNTER is None:
+        return {"added": 0, "checked": 0, "warning": "not_ready"}
+    cfg = PROXYHUNTER.cfg()
+    before = len(cfg.get("managed_chats", {}))
+    checked = 0
+    # Existing configured targets are always revalidated and imported.
+    for target in cfg.get("publish_targets", []):
+        try:
+            entity = await bot.get_entity(int(target["peer_id"]))
+            row = register_managed_chat(entity, source="saved_target")
+            if row is not None:
+                row["enabled"] = True
+            checked += 1
+        except Exception as exc:
+            print("[GROUP RESTORE TARGET]", target.get("peer_id"), type(exc).__name__)
+    # Some Telethon/Telegram combinations permit dialog enumeration for bots;
+    # if not, live updates will rebuild the registry without losing saved rows.
+    try:
+        async for dialog in bot.iter_dialogs(limit=None):
+            entity = getattr(dialog, "entity", None)
+            if entity is not None and (getattr(entity, "megagroup", False) or getattr(entity, "broadcast", False)
+                                       or getattr(entity, "gigagroup", False) or getattr(dialog, "is_group", False)
+                                       or getattr(dialog, "is_channel", False)):
+                row = register_managed_chat(entity, source="startup_dialog_scan")
+                if row is not None:
+                    row["membership_status"] = "member"
+                checked += 1
+    except Exception as exc:
+        print("[GROUP DIALOG ENUMERATION UNAVAILABLE]", type(exc).__name__, str(exc)[:180])
+    after = len(cfg.get("managed_chats", {}))
+    return {"added": max(0, after-before), "checked": checked, "total": after}
+
+
+async def refresh_one_group(peer_id):
+    if PROXYHUNTER is None:
+        return None
+    entity = await bot.get_entity(int(peer_id))
+    await bot.get_messages(entity, limit=1)
+    row = register_managed_chat(entity, source="owner_refresh")
+    row["membership_status"] = "member"
+    try:
+        participants = await bot.get_participants(entity, limit=1)
+        total = getattr(participants, "total", None)
+        if total is not None:
+            row["member_count"] = int(total)
+    except Exception:
+        count = getattr(entity, "participants_count", None)
+        if count is not None:
+            row["member_count"] = int(count)
+    return row
+
+
+def _activity_local_day(timestamp=None):
+    try:
+        return datetime.fromtimestamp(timestamp or time.time(), ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d")
+    except Exception:
+        return datetime.fromtimestamp(timestamp or time.time()).strftime("%Y-%m-%d")
+
+
+async def _notify_group_activity(row, enabled):
+    try:
+        if enabled:
+            message = ("🟢 <b>انتشار خودکار دوباره فعال شد</b>\n"
+                       "فعالیت گروه به حداقل ۵۰ پیام در یک روز رسید. انتشار طبق زمان‌بندی مالک از سر گرفته می‌شود.")
+        else:
+            message = ("⏸ <b>انتشار خودکار موقتاً متوقف شد</b>\n"
+                       "فعالیت گروه در روز گذشته کمتر از ۲۰ پیام بود. برای فعال‌شدن دوباره، در یک روز حداقل ۵۰ پیام لازم است.")
+        await bot.send_message(int(row["peer_id"]), message, parse_mode="html")
+    except Exception as exc:
+        print("[GROUP ACTIVITY NOTICE ERROR]", row.get("peer_id"), type(exc).__name__)
+
+
+async def record_group_activity(event):
+    if PROXYHUNTER is None:
+        return
+    try:
+        chat = await event.get_chat()
+        if chat is None:
+            return
+        row = register_managed_chat(chat, source="group_message")
+        if not row or row.get("kind") != "group":
+            return
+        if getattr(event, "out", False) or getattr(event.message, "action", None):
+            return
+        try:
+            sender = await event.get_sender()
+            if getattr(sender, "bot", False):
+                return
+        except Exception:
+            pass
+        cfg = PROXYHUNTER.cfg()
+        today = _activity_local_day()
+        previous_day = str(row.get("activity_day") or "")
+        if not previous_day:
+            row["activity_day"] = today
+            row["activity_count"] = 1
+            save_bot_state()
+            return
+        if previous_day != today:
+            yesterday_count = int(row.get("activity_count", 0) or 0)
+            row["previous_day_count"] = yesterday_count
+            if not row.get("activity_paused") and yesterday_count < int(cfg.get("activity_pause_below", 20)):
+                row["activity_paused"] = True
+                row["activity_paused_at"] = int(time.time())
+                await _notify_group_activity(row, False)
+            row["activity_day"] = today
+            row["activity_count"] = 1
+        else:
+            row["activity_count"] = int(row.get("activity_count", 0) or 0) + 1
+        if row.get("activity_paused") and int(row["activity_count"]) >= int(cfg.get("activity_resume_at", 50)):
+            row["activity_paused"] = False
+            row["activity_resumed_at"] = int(time.time())
+            await _notify_group_activity(row, True)
+        save_bot_state()
+    except Exception as exc:
+        print("[GROUP ACTIVITY TRACK ERROR]", type(exc).__name__, str(exc)[:180])
+
+
+async def evaluate_group_activity():
+    if PROXYHUNTER is None:
+        return
+    cfg = PROXYHUNTER.cfg()
+    today = _activity_local_day()
+    for row in list(cfg.get("managed_chats", {}).values()):
+        previous_day = str(row.get("activity_day") or "")
+        if previous_day and previous_day != today and not row.get("activity_paused"):
+            yesterday_count = int(row.get("activity_count", 0) or 0)
+            row["previous_day_count"] = yesterday_count
+            if yesterday_count < int(cfg.get("activity_pause_below", 20)):
+                row["activity_paused"] = True
+                row["activity_paused_at"] = int(time.time())
+                await _notify_group_activity(row, False)
+            row["activity_day"] = today
+            row["activity_count"] = 0
+    save_bot_state()
+
+def _time_value(value):
+    try:
+        hour, minute = str(value).strip().split(":", 1)
+        hour, minute = int(hour), int(minute)
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        return hour * 60 + minute
+    except Exception:
+        return None
+
+
+def group_schedule_active(row, now=None, timezone_name="Asia/Tehran"):
+    if row.get("schedule_mode", "always") == "always":
+        return True
+    try:
+        local_now = datetime.fromtimestamp(now or time.time(), ZoneInfo(timezone_name))
+    except Exception:
+        local_now = datetime.fromtimestamp(now or time.time())
+    start = _time_value(row.get("start_time", "12:00"))
+    end = _time_value(row.get("end_time", "22:00"))
+    if start is None or end is None:
+        return False
+    current = local_now.hour * 60 + local_now.minute
+    if start == end:
+        return True
+    if start < end:
+        return start <= current < end
+    return current >= start or current < end
+
+
+def _render_report_card(title, stamp, up, down, proxy_items, destination_id):
+    """Create a fresh branded PNG for each destination; gracefully fall back if Pillow is absent."""
+    if Image is None:
+        return None
+    try:
+        folder = DATA_DIR / "report_cards"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"report_{int(time.time())}_{int(destination_id)}_{uuid.uuid4().hex[:6]}.png"
+        width, height = 1200, 675
+        image = Image.new("RGB", (width, height), (9, 15, 28))
+        draw = ImageDraw.Draw(image)
+        # restrained dark / silver / cyan visual identity
+        draw.rounded_rectangle((36, 36, width-36, height-36), radius=34, outline=(49, 74, 103), width=3)
+        draw.rounded_rectangle((66, 66, width-66, 245), radius=26, fill=(17, 29, 49))
+        draw.ellipse((1010, 70, 1140, 200), fill=(15, 83, 112))
+        draw.ellipse((1044, 104, 1106, 166), fill=(42, 190, 213))
+        try:
+            regular = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 28)
+            bold = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 48)
+            small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 22)
+        except Exception:
+            regular = bold = small = ImageFont.load_default()
+        draw.text((100, 92), "SERVICEWATCH  /  LIVE REPORT", font=small, fill=(102, 207, 225))
+        draw.text((100, 130), "Network & Proxy Intelligence", font=bold, fill=(239, 245, 252))
+        draw.text((100, 205), str(title)[:48], font=regular, fill=(174, 193, 214))
+        # KPI panels
+        panels = [(70, 290, 420, 470), (445, 290, 795, 470), (820, 290, 1130, 470)]
+        values = [(str(up), "SERVICES UP", (62, 205, 153)), (str(down), "SERVICES ALERT", (245, 103, 105)),
+                  (str(len(proxy_items)), "FRESH PROXIES", (72, 190, 220))]
+        for rect, (value, label, accent) in zip(panels, values):
+            draw.rounded_rectangle(rect, radius=24, fill=(19, 34, 55), outline=(43, 66, 93), width=2)
+            draw.text((rect[0]+28, rect[1]+24), value, font=bold, fill=accent)
+            draw.text((rect[0]+28, rect[1]+112), label, font=small, fill=(180, 198, 218))
+        best_ping = min((float(x.get("latency_ms", 999999)) for x in proxy_items), default=None)
+        ping_text = f"Best response: {best_ping:.1f} ms" if best_ping is not None else "No tested proxy available"
+        draw.text((82, 525), ping_text, font=regular, fill=(205, 222, 239))
+        draw.text((82, 580), str(stamp), font=small, fill=(118, 143, 171))
+        draw.text((900, 580), "AUTO-GENERATED REPORT", font=small, fill=(118, 143, 171))
+        image.save(path, format="PNG", optimize=True)
+        return path
+    except Exception as exc:
+        print("[REPORT CARD ERROR]", type(exc).__name__, str(exc)[:160])
+        return None
+
+
+def proxy_groups_panel(engine, page=0):
+    cfg = engine.cfg()
+    registry = list(cfg.get("managed_chats", {}).values())
+    registry.sort(key=lambda x: (not bool(x.get("enabled")), str(x.get("title", "")).casefold()))
+    page_size = 8
+    max_page = max(0, (len(registry)-1)//page_size)
+    page = max(0, min(int(page), max_page))
+    start = page * page_size
+    visible = registry[start:start+page_size]
+    lines = ["🗂 <b>مدیریت گروه‌ها و کانال‌ها</b>", "━━━━━━━━━━━━━━━━━━━━━━",
+             f"ثبت‌شده: <b>{len(registry)}</b> مقصد | انتخاب‌شده برای انتشار: <b>{sum(1 for x in registry if x.get('enabled'))}</b>",
+             "گروه‌ها با اضافه‌شدن بات یا دریافت پیام شناسایی و ذخیره می‌شوند.", ""]
+    rows = []
+    for i, item in enumerate(visible, start+1):
+        status = "🟢 روشن" if item.get("enabled") else "⚫ خاموش"
+        activity = "⏸ توقف به‌علت کم‌فعالیتی" if item.get("activity_paused") else "فعالیت عادی"
+        members = item.get("member_count")
+        member_text = str(members) if members is not None else "نامشخص"
+        lines.append(f"{i}. <b>{html.escape(str(item.get('title') or item['peer_id']))}</b>")
+        lines.append(f"   {status} · 👥 {member_text} عضو · {activity}")
+        rows.append([Button.inline(f"⚙️ {str(item.get('title') or item['peer_id'])[:24]}", data=f"proxy_group:{item['peer_id']}".encode())])
+    if not visible:
+        lines.append("هنوز گروه یا کانالی از طریق بات شناسایی نشده است.")
+    nav=[]
+    if page: nav.append(Button.inline("⬅️ قبلی", data=f"proxy_groups:{page-1}".encode()))
+    if page < max_page: nav.append(Button.inline("بعدی ➡️", data=f"proxy_groups:{page+1}".encode()))
+    if nav: rows.append(nav)
+    rows.extend([[Button.inline("🔄 تازه‌سازی اطلاعات عضویت", data=b"proxy_groups_refresh")],
+                 [Button.inline("⬅️ انتشار گزارش", data=b"proxy_publish")]])
+    return "\n".join(lines), rows
+
+
+def proxy_group_detail_panel(engine, peer_id):
+    cfg = engine.cfg()
+    row = _group_record(cfg, peer_id)
+    if not row:
+        return "این گروه در فهرست منابع پیدا نشد.", [[Button.inline("⬅️ گروه‌ها", data=b"proxy_groups")]]
+    state = "🟢 روشن" if row.get("enabled") else "🔴 خاموش"
+    membership = "🟢 بات عضو است" if row.get("membership_status", "member") == "member" else "🔴 بات دیگر عضو نیست"
+    schedule = "همیشه" if row.get("schedule_mode", "always") == "always" else f"روزانه {row.get('start_time','12:00')} تا {row.get('end_time','22:00')}"
+    interval = max(60, int(row.get("interval_seconds", 3600)))
+    owner = row.get("owner_id") or "ثبت نشده"
+    members = row.get("member_count") if row.get("member_count") is not None else "نامشخص"
+    text = (f"⚙️ <b>{html.escape(str(row.get('title') or peer_id))}</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"شناسه: <code>{peer_id}</code>\nنوع: {'کانال' if row.get('kind') == 'channel' else 'گروه'}\n"
+            f"اعضا: <b>{members}</b>\nوضعیت عضویت: {membership}\nوضعیت انتشار: {state}\nمالک ثبت‌شده: <code>{owner}</code>\n"
+            f"زمان فعالیت: <b>{schedule}</b>\nفاصله انتشار: <b>{interval//60} دقیقه</b>\n"
+            f"فعالیت روزانه: {'متوقف تا رسیدن به ۵۰ پیام' if row.get('activity_paused') else 'عادی'}\n\n"
+            "قانون فعالیت گروه: کمتر از ۲۰ پیام در روز = توقف؛ رسیدن به ۵۰ پیام در یک روز = فعال‌سازی مجدد.")
+    rows = [
+        [Button.inline("🟢 روشن" if not row.get("enabled") else "🔴 خاموش", data=f"proxy_group_toggle:{peer_id}".encode())],
+        [Button.inline("♾ همیشه فعال", data=f"proxy_group_schedule:{peer_id}:always".encode()),
+         Button.inline("🕒 بازه روزانه", data=f"proxy_group_schedule:{peer_id}:window".encode())],
+        [Button.inline("🕛 شروع بازه", data=f"proxy_group_start:{peer_id}".encode()),
+         Button.inline("🕙 پایان بازه", data=f"proxy_group_end:{peer_id}".encode())],
+        [Button.inline("⏱ فاصله انتشار", data=f"proxy_group_interval:{peer_id}".encode())],
+        [Button.inline("👤 ثبت آیدی مالک گروه", data=f"proxy_group_owner:{peer_id}".encode())],
+        [Button.inline("🔄 به‌روزرسانی تعداد اعضا", data=f"proxy_group_refresh:{peer_id}".encode())],
+        [Button.inline("⬅️ فهرست گروه‌ها", data=b"proxy_groups")],
+    ]
+    return text, rows
+
+
 def proxy_publish_panel(engine):
     cfg = engine.cfg()
     mode_labels = {"owner": "فقط پیوی مالک", "targets": "فقط کانال‌ها و گروه‌ها", "both": "پیوی مالک + کانال‌ها و گروه‌ها"}
@@ -1053,7 +1472,8 @@ def proxy_publish_panel(engine):
         [Button.inline("🟢 فعال‌کردن انتشار" if not cfg["publish_enabled"] else "🔴 خاموش‌کردن انتشار", data=b"proxy_publish_toggle")],
         [Button.inline("👤 فقط پیوی مالک", data=b"proxy_publish_mode:owner"), Button.inline("👥 فقط کانال/گروه", data=b"proxy_publish_mode:targets")],
         [Button.inline("🔁 پیوی + کانال/گروه", data=b"proxy_publish_mode:both")],
-        [Button.inline("➕ افزودن مقصد انتشار", data=b"proxy_publish_add")],
+        [Button.inline("🗂 مدیریت گروه‌ها و کانال‌ها", data=b"proxy_groups")],
+        [Button.inline("➕ افزودن مقصد انتشار دستی", data=b"proxy_publish_add")],
     ]
     for i, item in enumerate(targets[:30]):
         rows.append([Button.inline(f"🗑 حذف {str(item.get('title') or item['peer_id'])[:24]}", data=f"proxy_publish_remove:{i}".encode())])
@@ -1072,6 +1492,76 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
     cfg = engine.cfg()
     if action == "proxy_menu":
         text, rows = proxy_main_menu(engine); await show(event, text, rows); return None
+    if action == "proxy_groups":
+        try: page = int(argument or 0)
+        except (TypeError, ValueError): page = 0
+        text, rows = proxy_groups_panel(engine, page)
+        await show(event, text, rows); return None
+    if action == "proxy_groups_refresh":
+        result = await refresh_managed_chats_from_bot()
+        save_state()
+        text, rows = proxy_groups_panel(engine)
+        note = (f"🔄 بررسی انجام شد.\nگروه/کانال تازه: {result.get('added', 0)}\n"
+                f"موارد بررسی‌شده: {result.get('checked', 0)}\nمجموع ثبت‌شده: {result.get('total', 0)}\n\n")
+        await show(event, note + text, rows); return None
+    if action == "proxy_group":
+        try: peer_id = int(argument)
+        except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
+        text, rows = proxy_group_detail_panel(engine, peer_id)
+        await show(event, text, rows); return None
+    if action == "proxy_group_toggle":
+        try: peer_id = int(argument)
+        except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
+        row = _group_record(cfg, peer_id)
+        if not row: return "گروه در فهرست نیست."
+        if row.get("membership_status") == "left" and not row.get("enabled"):
+            return "بات دیگر عضو این گروه نیست؛ ابتدا دوباره آن را به گروه اضافه کن و سپس تازه‌سازی را بزن."
+        row["enabled"] = not bool(row.get("enabled"))
+        targets = cfg.setdefault("publish_targets", [])
+        existing = next((x for x in targets if int(x.get("peer_id", 0)) == peer_id), None)
+        if row["enabled"] and existing is None:
+            targets.append({"peer_id": peer_id, "title": row.get("title", str(peer_id))})
+            if cfg.get("publish_mode", "owner") == "owner":
+                cfg["publish_mode"] = "both"
+        elif not row["enabled"] and existing is not None:
+            cfg["publish_targets"] = [x for x in targets if int(x.get("peer_id", 0)) != peer_id]
+        state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_group_detail_panel(engine, peer_id)
+        await show(event, "✅ وضعیت انتشار این مقصد ذخیره شد.\n\n" + text, rows); return None
+    if action == "proxy_group_schedule":
+        try: raw_id, mode = argument.split(":", 1); peer_id = int(raw_id)
+        except Exception: return "تنظیم زمان‌بندی نامعتبر است."
+        row = _group_record(cfg, peer_id)
+        if not row or mode not in ("always", "window"): return "گروه یا حالت زمان‌بندی نامعتبر است."
+        row["schedule_mode"] = mode
+        state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_group_detail_panel(engine, peer_id)
+        await show(event, "✅ زمان‌بندی ذخیره شد.\n\n" + text, rows); return None
+    if action in ("proxy_group_start", "proxy_group_end", "proxy_group_owner", "proxy_group_interval"):
+        try: peer_id = int(argument)
+        except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
+        row = _group_record(cfg, peer_id)
+        if not row: return "گروه در فهرست نیست."
+        await clear_flow(user_id)
+        step_map = {
+            "proxy_group_start": ("proxy_group_start_time", "زمان شروع را با قالب 24 ساعته بفرست؛ نمونه: 12:00"),
+            "proxy_group_end": ("proxy_group_end_time", "زمان پایان را با قالب 24 ساعته بفرست؛ نمونه: 22:00"),
+            "proxy_group_owner": ("proxy_group_owner_id", "آیدی عددی مالک گروه را بفرست؛ نمونه: 123456789"),
+            "proxy_group_interval": ("proxy_group_interval_value", "فاصله انتشار را به دقیقه بفرست (از 1 تا 1440؛ یعنی 24 ساعت)."),
+        }
+        step, prompt = step_map[action]
+        flows[user_id] = {"step": step, "peer_id": peer_id}
+        await event.respond(prompt + "\nلغو: /cancel"); return None
+    if action == "proxy_group_refresh":
+        try: peer_id = int(argument)
+        except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
+        try:
+            await refresh_one_group(peer_id)
+            save_state()
+        except Exception as exc:
+            return "به‌روزرسانی اطلاعات گروه انجام نشد: " + type(exc).__name__
+        text, rows = proxy_group_detail_panel(engine, peer_id)
+        await show(event, "🔄 اطلاعات گروه به‌روزرسانی شد.\n\n" + text, rows); return None
     if action == "proxy_finder":
         cfgf = PROXYFINDER.cfg() if PROXYFINDER else {}
         results = cfgf.get("results", [])
@@ -1086,7 +1576,7 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
             text += "\n\n⚠️ " + html.escape(cfgf["last_error"])
         text += "\n\n📣 پروکسی‌های برتر در همان <b>گزارش انتشار</b> قرار می‌گیرند؛ حداکثر ۱۰ مورد و با آزمایش مجدد پیش از هر انتشار."
         rows = [[Button.inline("🔎 جست‌وجو و آزمایش منابع", data=b"proxy_finder_scan")],
-                [Button.inline("📚 نمایش کانال‌های ذخیره‌شده", data=b"proxy_finder_sources")],
+                [Button.inline("📚 نمایش کانال‌های ذخیره‌شده", data=b"proxy_finder_sources:0")],
                 [Button.inline("📋 نمایش ۱۵ نتیجه برتر", data=b"proxy_finder_results")],
                 [Button.inline("⚙️ تنظیمات انتشار گزارش", data=b"proxy_publish")],
                 [Button.inline("🧹 پاک‌کردن نتایج", data=b"proxy_finder_clear")],
@@ -1108,17 +1598,29 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         return None
     if action == "proxy_finder_sources":
         sources = PROXYFINDER.cfg().get("sources", []) if PROXYFINDER else []
-        lines = ["📚 <b>کانال‌های ذخیره‌شده برای استخراج پروکسی</b>", "━━━━━━━━━━━━━━━━━━"]
-        for i, source in enumerate(sources[:40], 1):
+        try: page = max(0, int(argument or 0))
+        except (TypeError, ValueError): page = 0
+        page_size = 10
+        max_page = max(0, (len(sources) - 1) // page_size)
+        page = min(page, max_page)
+        start = page * page_size
+        visible = sources[start:start + page_size]
+        lines = ["📚 <b>کانال‌های ذخیره‌شده برای استخراج پروکسی</b>", "━━━━━━━━━━━━━━━━━━",
+                 f"مجموع منابع: <b>{len(sources)}</b> · صفحه {page + 1} از {max_page + 1}", ""]
+        for i, source in enumerate(visible, start + 1):
             username = str(source.get("username", "")).lstrip("@")
             title = html.escape(str(source.get("title") or username or source.get("id")))
             link = f"https://t.me/{urllib.parse.quote(username)}" if username else ""
             lines.append(f"{i}. <b>{title}</b>" + (f' — <a href="{html.escape(link, quote=True)}">بازکردن</a>' if link else ""))
         if not sources:
             lines.append("هنوز کانالی کشف نشده است؛ جست‌وجو را اجرا کن.")
-        if len(sources) > 40:
-            lines.append(f"\nو {len(sources) - 40} منبع دیگر در فهرست ذخیره شده است.")
-        await show(event, "\n".join(lines), [[Button.inline("🔄 جست‌وجوی دوباره", data=b"proxy_finder_scan")], [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        nav = []
+        if page > 0: nav.append(Button.inline("⬅️ قبلی", data=f"proxy_finder_sources:{page-1}".encode()))
+        if page < max_page: nav.append(Button.inline("بعدی ➡️", data=f"proxy_finder_sources:{page+1}".encode()))
+        buttons = [nav] if nav else []
+        buttons.extend([[Button.inline("🔄 جست‌وجوی دوباره", data=b"proxy_finder_scan")],
+                        [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        await show(event, "\n".join(lines), buttons)
         return None
     if action == "proxy_finder_results":
         items = PROXYFINDER.cfg().get("results", []) if PROXYFINDER else []
@@ -1249,12 +1751,13 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         await show(event, f"✅ مقصد حذف شد: {html.escape(str(removed.get('title') or removed['peer_id']))}\n\n" + text, rows); return None
     if action == "proxy_publish_now":
         await event.answer("در حال انتشار گزارش سلامت…")
-        result = await engine.publish_best()
+        result = await engine.publish_best(force=True)
         cfg["last_publish"] = time.time(); state["servicewatch"] = cfg; save_state()
         text, rows = proxy_publish_panel(engine)
         if result.get("reason") == "proxy_test_busy": note = "⏳ آزمایش پروکسی‌ها در حال اجراست؛ کمی بعد دوباره انتشار را بزن."
         elif result.get("reason") == "report_too_long": note = "⚠️ گزارش از محدودیت یک پیام تلگرام بیشتر شد؛ تعداد منابع پایش را کمتر کن."
         elif result.get("reason") == "no_destinations": note = "⚠️ مقصدی برای انتشار انتخاب نشده است."
+        elif result.get("reason") == "not_due": note = "⏱ در حال حاضر هیچ مقصد فعالی در زمان‌بندی انتشار نیست."
         else: note = f"✅ ارسال موفق: {result['sent']}\n📌 سنجاق موفق: {result['pinned']}\n⚠️ ارسال ناموفق: {result['failed']}"
         await show(event, note + "\n\n" + text, rows); return None
     if action == "proxy_settings":
@@ -1296,14 +1799,18 @@ async def proxy_background_loop(engine, state, save_state):
 
         cfg = engine.cfg()
         now = time.time()
-        if cfg.get("publish_enabled") and now - cfg.get("last_publish", 0) >= cfg["publish_interval"]:
+        if cfg.get("publish_enabled"):
             try:
                 result = await engine.publish_best()
-                print("[SERVICEWATCH PUBLISH]", result)
+                if result.get("sent") or result.get("failed"):
+                    print("[SERVICEWATCH PUBLISH]", result)
             except Exception as exc:
-                print("[SERVICEWATCH PUBLISH ERROR]", type(exc).__name__)
-            cfg["last_publish"] = time.time()
-            state["servicewatch"] = cfg
+                print("[SERVICEWATCH PUBLISH ERROR]", type(exc).__name__, str(exc)[:180])
+        try:
+            await evaluate_group_activity()
+        except Exception as exc:
+            print("[GROUP ACTIVITY EVALUATION ERROR]", type(exc).__name__)
+        state["servicewatch"] = cfg
         save_state()
         await asyncio.sleep(15)
 
@@ -5299,6 +5806,7 @@ def default_state():
 
 STATE = default_state()
 PROXYHUNTER = None  # ServiceWatch؛ فقط برای OWNER_ID ثابت راه‌اندازی می‌شود.
+BOT_USER_ID = None
 
 
 def get_max_accounts():
@@ -11440,6 +11948,39 @@ async def dispatch_callback(event, user_id, action, argument):
     return None
 
 
+@bot.on(events.NewMessage(incoming=True, func=lambda e: bool(e.is_group or e.is_channel)))
+async def managed_group_message_handler(event):
+    await record_group_activity(event)
+
+
+@bot.on(events.ChatAction)
+async def managed_group_action_handler(event):
+    try:
+        if not (event.is_group or event.is_channel):
+            return
+        chat = await event.get_chat()
+        if chat is None:
+            return
+        row = register_managed_chat(chat, source="chat_action")
+        actor_user_id = getattr(event, "user_id", None)
+        bot_user_id = globals().get("BOT_USER_ID")
+        if row is not None and bot_user_id and actor_user_id == bot_user_id and (event.user_left or event.user_kicked):
+            row["membership_status"] = "left"
+            row["enabled"] = False
+            peer_id = int(row["peer_id"])
+            cfg = PROXYHUNTER.cfg()
+            cfg["publish_targets"] = [x for x in cfg.get("publish_targets", []) if int(x.get("peer_id", 0)) != peer_id]
+            try:
+                await bot.send_message(OWNER_ID, f"⚠️ بات از گروه/کانال «{html.escape(str(row.get('title') or peer_id))}» خارج شد یا حذف شد؛ انتشار آن مقصد غیرفعال شد.", parse_mode="html")
+            except Exception:
+                pass
+        elif row is not None:
+            row["membership_status"] = "member"
+        save_bot_state()
+    except Exception as exc:
+        print("[GROUP CHAT ACTION ERROR]", type(exc).__name__, str(exc)[:160])
+
+
 @bot.on(events.CallbackQuery)
 async def panel_callback(event):
 
@@ -11549,6 +12090,53 @@ async def bot_message_handler(event):
         await event.respond("لغو شد. برای منو: /start")
         return
 
+    # ---------- تنظیمات مستقل گروه/کانال ----------
+
+    if step in ("proxy_group_start_time", "proxy_group_end_time", "proxy_group_owner_id", "proxy_group_interval_value"):
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
+        try:
+            peer_id = int(flow.get("peer_id"))
+        except Exception:
+            await clear_flow(user_id)
+            await event.respond("گروه انتخاب‌شده معتبر نیست؛ دوباره از پنل انتخابش کن.")
+            return
+        row = _group_record(PROXYHUNTER.cfg(), peer_id) if PROXYHUNTER else None
+        if not row:
+            await clear_flow(user_id)
+            await event.respond("این گروه دیگر در فهرست نیست.")
+            return
+        if step in ("proxy_group_start_time", "proxy_group_end_time"):
+            value = text.strip()
+            if _time_value(value) is None:
+                await event.respond("❌ زمان معتبر نیست. با قالب HH:MM بفرست؛ نمونه 12:30")
+                return
+            key = "start_time" if step == "proxy_group_start_time" else "end_time"
+            row[key] = value
+            row["schedule_mode"] = "window"
+            success = f"✅ {'زمان شروع' if key == 'start_time' else 'زمان پایان'} روی {value} تنظیم شد."
+        elif step == "proxy_group_owner_id":
+            digits = only_digits(text)
+            if not digits:
+                await event.respond("❌ آیدی عددی معتبر بفرست.")
+                return
+            row["owner_id"] = int(digits)
+            success = f"✅ آیدی مالک گروه ثبت شد: <code>{digits}</code>"
+        else:
+            digits = only_digits(text)
+            if not digits or not (1 <= int(digits) <= 1440):
+                await event.respond("❌ فاصله باید بین ۱ تا ۱۴۴۰ دقیقه باشد.")
+                return
+            row["interval_seconds"] = int(digits) * 60
+            success = f"✅ فاصله انتشار روی {digits} دقیقه تنظیم شد."
+        save_bot_state()
+        await clear_flow(user_id)
+        panel_text, rows = proxy_group_detail_panel(PROXYHUNTER, peer_id)
+        await event.respond(success + "\n\n" + panel_text, buttons=rows, parse_mode="html")
+        return
+
     # ---------- ServiceWatch: افزودن وب‌سایت تحت مدیریت مالک ----------
 
     if step == "proxyhunter_add_source":
@@ -11619,6 +12207,11 @@ async def bot_message_handler(event):
                 await event.respond("حداکثر ۳۰ مقصد می‌توانی ثبت کنی.")
                 return
             targets.append({"peer_id": peer_id, "title": str(title)[:100]})
+            managed_row = register_managed_chat(entity, source="manual_target")
+            if managed_row is not None:
+                managed_row["enabled"] = True
+            if cfg.get("publish_mode", "owner") == "owner":
+                cfg["publish_mode"] = "both"
             STATE["servicewatch"] = cfg
             save_bot_state()
             await clear_flow(user_id)
@@ -12486,6 +13079,8 @@ async def main():
     await bot.start(bot_token=BOT_TOKEN)
 
     bot_me = await bot.get_me()
+    global BOT_USER_ID
+    BOT_USER_ID = int(bot_me.id)
     print("Bot: @" + str(bot_me.username))
 
     load_bot_state()
@@ -12496,6 +13091,12 @@ async def main():
     global PROXYHUNTER, PROXYFINDER
     PROXYHUNTER = ProxyHunter(DATA_DIR, STATE, bot, OWNER_ID)
     PROXYFINDER = ProxyFinder(STATE, bot=bot, owner_id=OWNER_ID, engine=PROXYHUNTER)
+    try:
+        group_restore = await refresh_managed_chats_from_bot()
+        print("[GROUP REGISTRY RESTORE]", group_restore)
+        save_bot_state()
+    except Exception as exc:
+        print("[GROUP REGISTRY RESTORE ERROR]", type(exc).__name__, str(exc)[:180])
     proxy_task = asyncio.create_task(proxy_background_loop(PROXYHUNTER, STATE, save_bot_state))
 
     broken = []
