@@ -570,6 +570,9 @@ class ProxyHunter:
                 return {"sent": 0, "failed": 0, "pinned": 0, "reason": "proxy_test_busy"}
             proxy_tested = int(proxy_info.get("tested", 0))
 
+        v2ray_items = V2RAYFINDER.best_unpublished(3) if V2RAYFINDER is not None else []
+        included_v2ray_items = []
+
         try:
             local_now = datetime.now(ZoneInfo(timezone_name))
         except Exception:
@@ -629,6 +632,26 @@ class ProxyHunter:
                 proxy_buttons.append([Button.url(f"↗️ اتصال {index:02d}", link)])
         else:
             lines.append("<i>در این نوبت پروکسی تازه‌ای برای انتشار باقی نمانده است.</i>")
+
+        if v2ray_items:
+            v2ray_block = ["━━━━━━━━━━━━━━━━━━━━━━", "<b>03  /  کانفیگ‌های V2Ray منتخب</b>",
+                           "<i>فقط دسترسی TCP آزمایش شده؛ کارکرد پروتکل و امنیت سرویس تضمین نیست.</i>", ""]
+            footer_reserve = 360
+            for index, item in enumerate(v2ray_items, 1):
+                label = html.escape(str(item.get("label") or item.get("scheme") or "V2Ray")[:55])
+                uri = html.escape(str(item.get("uri") or ""))
+                item_lines = [f"<b>◇ {index:02d} · {html.escape(str(item.get('scheme') or 'V2RAY'))} · {label}</b>",
+                              f"<code>{uri}</code>",
+                              f"⚡ TCP: <b>{float(item.get('latency_ms') or 0):.1f} ms</b>", ""]
+                if len("\n".join(lines + v2ray_block + item_lines)) + footer_reserve > 3950:
+                    break
+                v2ray_block.extend(item_lines)
+                included_v2ray_items.append(item)
+            if included_v2ray_items:
+                lines.extend(v2ray_block)
+        elif not v2ray_items:
+            lines.extend(["━━━━━━━━━━━━━━━━━━━━━━", "<b>03  /  کانفیگ‌های V2Ray</b>",
+                          "<i>در حال حاضر کانفیگ تازه و TCP-پاسخ‌گو برای انتشار موجود نیست.</i>"])
 
         lines.extend([
             "━━━━━━━━━━━━━━━━━━━━━━",
@@ -694,6 +717,8 @@ class ProxyHunter:
 
         if sent > 0 and PROXYFINDER is not None and included_proxy_items:
             PROXYFINDER.mark_published(included_proxy_items)
+        if sent > 0 and V2RAYFINDER is not None and included_v2ray_items:
+            V2RAYFINDER.mark_published(included_v2ray_items)
         return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None,
                 "chunks": sent, "proxy_tested": proxy_tested, "proxies_included": len(proxy_buttons),
                 "destinations_due": len(destinations)}
@@ -1030,6 +1055,222 @@ class ProxyFinder:
             return {"busy": False, "found": len(candidates), "tested": len(valid),
                     "telegram": len(telegram), "web": len(web),
                     "sources": len(cfg.get("sources", []))}
+
+
+# =========================================================
+# V2RAY FINDER — جمع‌آوری خودکار کانفیگ‌های عمومی
+# =========================================================
+
+V2RAY_FINDER_QUERIES = (
+    "public v2ray configs", "free vless vmess config", "vless config list",
+    "vmess trojan shadowsocks configs", "کانفیگ V2Ray رایگان",
+    "کانفیگ VLESS", "کانفیگ VMess", "کانفیگ های V2Ray",
+)
+
+
+class V2RayFinder:
+    """Collect public V2Ray/Xray share links; only perform a TCP reachability check.
+
+    TCP_OK is not a protocol handshake and does not establish privacy or trust.
+    Configs are never executed locally.
+    """
+    SCHEMES = ("vless", "vmess", "trojan", "ss")
+
+    def __init__(self, state):
+        self.state = state
+        self.lock = asyncio.Lock()
+
+    def cfg(self):
+        cfg = self.state.setdefault("v2ray_finder", {})
+        cfg.setdefault("enabled", True)
+        cfg.setdefault("results", [])
+        cfg.setdefault("sources", [])
+        cfg.setdefault("last_scan", 0)
+        cfg.setdefault("last_auto_scan", 0)
+        cfg.setdefault("scan_interval", 3600)
+        cfg.setdefault("published_keys", [])
+        cfg.setdefault("last_error", "")
+        cfg["results"] = cfg["results"][:300]
+        cfg["sources"] = cfg["sources"][:300]
+        cfg["scan_interval"] = max(1800, min(86400, int(cfg.get("scan_interval", 3600) or 3600)))
+        cfg["enabled"] = bool(cfg.get("enabled", True))
+        return cfg
+
+    @staticmethod
+    def _decode_b64(value):
+        value = str(value or "").strip()
+        if not value:
+            return ""
+        value += "=" * ((4 - len(value) % 4) % 4)
+        try:
+            return base64.urlsafe_b64decode(value.encode()).decode("utf-8", "ignore")
+        except Exception:
+            return ""
+
+    @classmethod
+    def _extract(cls, text, source="public"):
+        text = html.unescape(str(text or ""))
+        # Subscription responses are often base64-encoded lists of share links.
+        if not re.search(r"(?:vless|vmess|trojan|ss)://", text, re.I) and len(text.strip()) < 2_000_000:
+            decoded = cls._decode_b64(re.sub(r"\s+", "", text))
+            if decoded and re.search(r"(?:vless|vmess|trojan|ss)://", decoded, re.I):
+                text += "\n" + decoded
+        pattern = r"(?:vless|vmess|trojan|ss)://[^\s<>\"']+"
+        raw_links = re.findall(pattern, text, flags=re.I)
+        items = {}
+        for raw in raw_links:
+            raw = raw.strip(".,;)]}\r\n\t")
+            scheme = raw.split(":", 1)[0].lower()
+            try:
+                host = ""; port = 0; label = ""
+                if scheme == "vmess":
+                    payload = cls._decode_b64(raw.split("://", 1)[1].split("#", 1)[0])
+                    obj = json.loads(payload) if payload else {}
+                    host = str(obj.get("add") or obj.get("host") or "")
+                    port = int(obj.get("port") or 0)
+                    label = str(obj.get("ps") or urllib.parse.unquote(urllib.parse.urlparse(raw).fragment))
+                elif scheme == "ss":
+                    u = urllib.parse.urlsplit(raw)
+                    if u.hostname and u.port:
+                        host, port = u.hostname, int(u.port)
+                    else:
+                        payload = cls._decode_b64(u.netloc or u.path)
+                        # legacy ss://base64(method:password@host:port)
+                        if "@" in payload:
+                            endpoint = urllib.parse.urlsplit("//" + payload.rsplit("@", 1)[1])
+                            host, port = endpoint.hostname or "", endpoint.port or 0
+                    label = urllib.parse.unquote(u.fragment or "")
+                else:
+                    u = urllib.parse.urlsplit(raw)
+                    host, port = u.hostname or "", int(u.port or 0)
+                    label = urllib.parse.unquote(u.fragment or "")
+                if not host or not (1 <= int(port) <= 65535) or len(raw) > 5000:
+                    continue
+                # Reject local/private literals immediately; DNS is checked again before TCP.
+                try:
+                    ip = ipaddress.ip_address(host.strip("[]"))
+                    if not ip.is_global:
+                        continue
+                except ValueError:
+                    if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", host):
+                        continue
+                key = hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()
+                items[key] = {"scheme": scheme.upper(), "host": host, "port": int(port),
+                              "uri": raw, "label": label[:100], "source": source[:180],
+                              "status": "UNCHECKED", "latency_ms": None, "fingerprint": key}
+            except Exception:
+                continue
+        return list(items.values())
+
+    async def _collect_web(self):
+        found = []
+        timeout = aiohttp.ClientTimeout(total=18, connect=6)
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; PublicConfigResearch/1.0)"}
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for query in V2RAY_FINDER_QUERIES[:5]:
+                for page in await PROXYFINDER._search_web(session, query) if PROXYFINDER else []:
+                    if not await _public_source_url(page):
+                        continue
+                    try:
+                        async with session.get(page, allow_redirects=False) as resp:
+                            if resp.status != 200 or "text" not in resp.headers.get("Content-Type", "text/plain").lower():
+                                continue
+                            body = await resp.text(errors="ignore")
+                            found.extend(self._extract(body, page))
+                    except Exception:
+                        continue
+        return found
+
+    async def _collect_telegram(self):
+        owner = get_owner_user_client()
+        if owner is None:
+            raise RuntimeError("برای جست‌وجوی خودکار کانال‌های عمومی، سشن اکانت مالک باید متصل باشد.")
+        cfg = self.cfg(); sources = {str(x.get("id")): x for x in cfg["sources"] if isinstance(x, dict) and x.get("id")}
+        for query in V2RAY_FINDER_QUERIES:
+            try:
+                result = await asyncio.wait_for(owner(functions.contacts.SearchRequest(q=query, limit=30)), timeout=25)
+                for chat in getattr(result, "chats", []) or []:
+                    username = getattr(chat, "username", None); chat_id = getattr(chat, "id", None)
+                    if username and chat_id:
+                        sources[str(chat_id)] = {"id": int(chat_id), "username": str(username),
+                            "title": str(getattr(chat, "title", "") or username), "last_seen": int(time.time())}
+            except Exception as exc:
+                if "FloodWait" in type(exc).__name__:
+                    print("[V2RAY FINDER FLOOD WAIT]", getattr(exc, "seconds", "unknown")); break
+                print("[V2RAY FINDER SEARCH]", type(exc).__name__)
+        cfg["sources"] = sorted(sources.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:300]
+        collected = []
+        # Rotate a bounded batch to reduce Telegram load and respect rate limits.
+        batch = cfg["sources"][:60]
+        for src in batch:
+            try:
+                async for msg in owner.iter_messages("@" + str(src["username"]).lstrip("@"), limit=50):
+                    collected.extend(self._extract(getattr(msg, "message", ""), "t.me/" + src["username"]))
+                    for entity in getattr(msg, "entities", []) or []:
+                        if getattr(entity, "url", None):
+                            collected.extend(self._extract(entity.url, "t.me/" + src["username"]))
+            except Exception as exc:
+                if "FloodWait" in type(exc).__name__:
+                    print("[V2RAY FINDER CHANNEL FLOOD WAIT]", getattr(exc, "seconds", "unknown")); break
+                continue
+        return collected
+
+    async def _test_one(self, item):
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(item["host"], int(item["port"]), type=socket.SOCK_STREAM)
+            if not infos or any(not ipaddress.ip_address(x[4][0]).is_global for x in infos):
+                return None
+            started = time.perf_counter()
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(item["host"], int(item["port"])), timeout=3.5)
+            latency = round((time.perf_counter() - started) * 1000, 1)
+            writer.close()
+            try: await writer.wait_closed()
+            except Exception: pass
+            return {**item, "status": "TCP_OK", "latency_ms": latency, "tested_at": int(time.time())}
+        except Exception:
+            return None
+
+    async def scan(self):
+        if self.lock.locked(): return {"busy": True, "found": 0, "tested": 0}
+        async with self.lock:
+            cfg = self.cfg(); cfg["last_error"] = ""
+            telegram = web_items = []
+            try: telegram = await self._collect_telegram()
+            except Exception as exc: cfg["last_error"] = str(exc)[:220]
+            try: web_items = await self._collect_web()
+            except Exception as exc: print("[V2RAY FINDER WEB]", type(exc).__name__)
+            merged = {x.get("fingerprint") or hashlib.sha256(str(x.get("uri", "")).encode()).hexdigest(): x for x in cfg["results"]}
+            for item in telegram + web_items: merged[item["fingerprint"]] = item
+            candidates = list(merged.values())[:300]
+            sem = asyncio.Semaphore(15)
+            async def test(item):
+                async with sem: return await self._test_one(item)
+            checked = await asyncio.gather(*(test(x) for x in candidates), return_exceptions=True)
+            valid = [x for x in checked if isinstance(x, dict)]
+            valid_keys = {x["fingerprint"] for x in valid}
+            for item in candidates:
+                if item["fingerprint"] not in valid_keys:
+                    item["status"] = "TCP_FAILED"
+                    item["latency_ms"] = None
+            merged.update({x["fingerprint"]: x for x in valid})
+            cfg["results"] = sorted(merged.values(), key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:300]
+            cfg["last_scan"] = cfg["last_auto_scan"] = int(time.time())
+            return {"busy": False, "found": len(telegram) + len(web_items), "tested": len(valid),
+                    "telegram": len(telegram), "web": len(web_items), "sources": len(cfg["sources"])}
+
+    def best_unpublished(self, limit=5):
+        cfg = self.cfg(); published = set(cfg.get("published_keys", []))
+        rows = [x for x in cfg["results"] if x.get("status") == "TCP_OK" and x.get("fingerprint") not in published]
+        rows.sort(key=lambda x: float(x.get("latency_ms") or 999999))
+        return rows[:max(1, min(5, int(limit)))]
+
+    def mark_published(self, items):
+        cfg = self.cfg(); keys = set(cfg.get("published_keys", []))
+        keys.update(x.get("fingerprint") for x in items if x.get("fingerprint"))
+        cfg["published_keys"] = list(keys)[-2000:]
+
+
+V2RAYFINDER = None
 
 
 PROXYFINDER = None
@@ -1578,10 +1819,65 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         rows = [[Button.inline("🔎 جست‌وجو و آزمایش منابع", data=b"proxy_finder_scan")],
                 [Button.inline("📚 نمایش کانال‌های ذخیره‌شده", data=b"proxy_finder_sources:0")],
                 [Button.inline("📋 نمایش ۱۵ نتیجه برتر", data=b"proxy_finder_results")],
+                [Button.inline("🚀 V2Ray Finder | کانفیگ‌یاب خودکار", data=b"v2ray_finder")],
                 [Button.inline("⚙️ تنظیمات انتشار گزارش", data=b"proxy_publish")],
                 [Button.inline("🧹 پاک‌کردن نتایج", data=b"proxy_finder_clear")],
                 [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")]]
         await show(event, text, rows); return None
+    if action == "v2ray_finder":
+        if V2RAYFINDER is None: return "ماژول V2Ray Finder آماده نیست."
+        vcfg = V2RAYFINDER.cfg(); results = vcfg.get("results", [])
+        good = sum(1 for x in results if x.get("status") == "TCP_OK")
+        last = time.strftime("%Y-%m-%d %H:%M", time.localtime(vcfg.get("last_scan", 0))) if vcfg.get("last_scan") else "هنوز اجرا نشده"
+        text = ("🚀 <b>V2Ray Finder | کانفیگ‌یاب خودکار</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"وضعیت: {'🟢 فعال' if vcfg.get('enabled') else '🔴 خاموش'}\n"
+                f"کانفیگ ذخیره‌شده: {len(results)} | TCP پاسخ‌گو: {good}\n"
+                f"منابع تلگرامی کشف‌شده: {len(vcfg.get('sources', []))}\n"
+                f"بررسی خودکار: هر {vcfg.get('scan_interval', 3600)//60} دقیقه\nآخرین بررسی: {last}\n\n"
+                "پروتکل‌ها: VLESS، VMess، Trojan و Shadowsocks\n"
+                "⚠️ TCP_OK فقط پاسخ‌گویی پورت را نشان می‌دهد؛ اتصال واقعی پروتکل و امنیت ارائه‌دهنده تأیید نشده است. کانفیگ‌ها اجرا نمی‌شوند.")
+        if vcfg.get("last_error"): text += "\n\n⚠️ " + html.escape(vcfg["last_error"])
+        rows = [[Button.inline("🔎 جست‌وجو و تست مجدد", data=b"v2ray_scan")],
+                [Button.inline("📋 نمایش بهترین کانفیگ‌ها", data=b"v2ray_results")],
+                [Button.inline("⏯ روشن/خاموش", data=b"v2ray_toggle")],
+                [Button.inline("🧹 پاک‌کردن نتایج", data=b"v2ray_clear")],
+                [Button.inline("⬅️ بازگشت به Proxy Finder", data=b"proxy_finder")]]
+        await show(event, text, rows); return None
+    if action == "v2ray_toggle":
+        if V2RAYFINDER:
+            V2RAYFINDER.cfg()["enabled"] = not V2RAYFINDER.cfg().get("enabled", True); save_state()
+        return await proxy_owner_callback(event, user_id, "v2ray_finder", "", engine, state, owner_id, flows, clear_flow, show, save_state)
+    if action == "v2ray_scan":
+        if V2RAYFINDER is None: return "ماژول V2Ray Finder آماده نیست."
+        await event.answer("در حال جست‌وجوی منابع عمومی و بررسی TCP کانفیگ‌ها…", alert=False)
+        result = await V2RAYFINDER.scan(); save_state(); vcfg = V2RAYFINDER.cfg()
+        if result.get("busy"): note = "⏳ یک اسکن دیگر در حال اجراست."
+        else: note = (f"✅ اسکن تمام شد\nکانفیگ‌های کشف‌شده: {result.get('found', 0)}\n"
+                      f"پاسخ‌گو از نظر TCP: {result.get('tested', 0)}\n"
+                      f"از تلگرام: {result.get('telegram', 0)} | از وب: {result.get('web', 0)}\n"
+                      f"کانال‌های کشف‌شده: {result.get('sources', 0)}")
+        if vcfg.get("last_error"): note += "\n⚠️ " + html.escape(vcfg["last_error"])
+        await show(event, note, [[Button.inline("📋 نتایج", data=b"v2ray_results")], [Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
+        return None
+    if action == "v2ray_results":
+        items = V2RAYFINDER.cfg().get("results", []) if V2RAYFINDER else []
+        items = sorted(items, key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:12]
+        lines = ["📋 <b>بهترین کانفیگ‌های کشف‌شده</b>", "━━━━━━━━━━━━━━━━━━"]
+        for i, item in enumerate(items, 1):
+            status = "🟢 TCP_OK" if item.get("status") == "TCP_OK" else "🔴 TCP ناموفق"
+            ping = f"{float(item.get('latency_ms')):.1f} ms" if item.get("latency_ms") is not None else "—"
+            lines.extend([f"\n<b>{i}. {html.escape(item.get('scheme', 'V2RAY'))} · {status}</b> · {ping}",
+                          f"<code>{html.escape(str(item.get('uri', ''))[:900])}</code>",
+                          f"منبع: {html.escape(str(item.get('source', 'عمومی'))[:100])}"])
+        if not items: lines.append("هنوز کانفیگی پیدا نشده؛ اسکن را اجرا کن.")
+        lines.append("\n⚠️ از کانفیگ ناشناس برای اطلاعات حساس استفاده نکن؛ TCP_OK به معنی امن یا کاملاً عملیاتی بودن نیست.")
+        await show(event, "\n".join(lines), [[Button.inline("🔄 اسکن دوباره", data=b"v2ray_scan")], [Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
+        return None
+    if action == "v2ray_clear":
+        if V2RAYFINDER: V2RAYFINDER.cfg()["results"] = []; V2RAYFINDER.cfg()["published_keys"] = []; save_state()
+        await show(event, "✅ نتایج V2Ray پاک شدند.", [[Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
+        return None
+
     if action == "proxy_finder_scan":
         if PROXYFINDER is None:
             return "ماژول کشف پروکسی آماده نیست."
@@ -1786,6 +2082,16 @@ async def proxy_background_loop(engine, state, save_state):
             except Exception as exc:
                 print("[SERVICEWATCH ERROR]", type(exc).__name__)
             last_scan = time.time()
+        if V2RAYFINDER is not None:
+            vcfg = V2RAYFINDER.cfg()
+            if vcfg.get("enabled") and now - float(vcfg.get("last_auto_scan", 0) or 0) >= vcfg["scan_interval"]:
+                try:
+                    vresult = await V2RAYFINDER.scan()
+                    print("[V2RAY FINDER AUTO SCAN]", vresult)
+                except Exception as exc:
+                    print("[V2RAY FINDER AUTO SCAN ERROR]", type(exc).__name__, str(exc)[:180])
+                vcfg["last_auto_scan"] = int(time.time())
+
         if PROXYFINDER is not None:
             pfcfg = PROXYFINDER.cfg()
             now = time.time()
@@ -10405,7 +10711,7 @@ async def dispatch_callback(event, user_id, action, argument):
 
     """اگر رشته‌ای برگرداند، به‌صورت هشدار به کاربر نشان داده می‌شود."""
 
-    if action.startswith("proxy_"):
+    if action.startswith(("proxy_", "v2ray_")):
         if PROXYHUNTER is None:
             return "ServiceWatch هنوز راه‌اندازی نشده است."
         return await proxy_owner_callback(
@@ -13088,9 +13394,10 @@ async def main():
     load_access_records()
     migrate_legacy()
 
-    global PROXYHUNTER, PROXYFINDER
+    global PROXYHUNTER, PROXYFINDER, V2RAYFINDER
     PROXYHUNTER = ProxyHunter(DATA_DIR, STATE, bot, OWNER_ID)
     PROXYFINDER = ProxyFinder(STATE, bot=bot, owner_id=OWNER_ID, engine=PROXYHUNTER)
+    V2RAYFINDER = V2RayFinder(STATE)
     try:
         group_restore = await refresh_managed_chats_from_bot()
         print("[GROUP REGISTRY RESTORE]", group_restore)
