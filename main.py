@@ -34,7 +34,7 @@ from telethon import TelegramClient, events, connection, Button, utils, function
 from telethon.sessions import StringSession
 from cryptography.fernet import Fernet
 
-# خطاهای Handlerها در لاگ Railwayدیده شوند
+# خطاهای Handlerها در لاگ Railway دیده شوند
 logging.basicConfig(level=logging.WARNING)
 from telethon.errors import (
     SessionPasswordNeededError,
@@ -515,18 +515,20 @@ class ProxyHunter:
         return "\n".join(lines), []
 
     async def publish_best(self, force=False):
+        """Publish two independent messages: service status, then proxy report.
+
+        Public V2Ray discovery results are deliberately not distributed here.
+        Owner-managed configurations can be handled separately from public feeds.
+        """
         cfg = self.cfg()
         now = time.time()
         mode = cfg.get("publish_mode", "owner")
         timezone_name = str(cfg.get("group_timezone", "Asia/Tehran"))
-
-        # Select only destinations whose own schedule and interval are due.
         destinations = []
         if mode in ("owner", "both"):
             owner_interval = max(60, int(cfg.get("publish_interval", 900)))
             if force or now - float(cfg.get("owner_last_publish", 0) or 0) >= owner_interval:
                 destinations.append({"peer_id": self.owner_id, "title": "پیوی مالک", "may_pin": False, "row": None})
-
         if mode in ("targets", "both"):
             registry = cfg.setdefault("managed_chats", {})
             for target in cfg.get("publish_targets", []):
@@ -554,25 +556,16 @@ class ProxyHunter:
                 if not force and now - float(row.get("last_publish", 0) or 0) < interval:
                     continue
                 destinations.append({"peer_id": peer_id, "title": row.get("title") or target.get("title") or str(peer_id), "may_pin": True, "row": row})
-
         if not destinations:
             has_destinations = bool((mode in ("owner", "both")) or (mode in ("targets", "both") and cfg.get("publish_targets")))
             return {"sent": 0, "failed": 0, "pinned": 0, "reason": "not_due" if has_destinations else "no_destinations"}
 
-        # Proxy selection: keep the report fresh and avoid already-published entries.
-        proxy_items = []
-        proxy_buttons = []
-        proxy_tested = 0
-        included_proxy_items = []
+        proxy_items, proxy_info = ([], {"tested": 0})
         if PROXYFINDER is not None:
             proxy_items, proxy_info = await PROXYFINDER.retest_best(10)
             if proxy_info.get("busy"):
                 return {"sent": 0, "failed": 0, "pinned": 0, "reason": "proxy_test_busy"}
-            proxy_tested = int(proxy_info.get("tested", 0))
-
-        v2ray_items = V2RAYFINDER.best_unpublished(3) if V2RAYFINDER is not None else []
-        included_v2ray_items = []
-
+        proxy_tested = int(proxy_info.get("tested", 0))
         try:
             local_now = datetime.now(ZoneInfo(timezone_name))
         except Exception:
@@ -582,16 +575,12 @@ class ProxyHunter:
         up_count = sum(1 for row in rows if row.get("last_status") == "UP")
         down_count = sum(1 for row in rows if row.get("last_status") != "UP")
 
-        lines = [
-            "╭━━━━━━━━━━━━━━━━━━━━━━╮",
-            "      📡 <b>SERVICEWATCH</b>",
-            "   <b>گزارش هوشمند شبکه و پروکسی</b>",
-            "╰━━━━━━━━━━━━━━━━━━━━━━╯",
-            f"🕒 <code>{stamp}</code>  ·  <i>گزارش خودکار</i>",
-            "",
+        status_lines = [
+            "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      📡 <b>SERVICEWATCH</b>",
+            "   <b>گزارش سلامت سرویس‌ها</b>", "╰━━━━━━━━━━━━━━━━━━━━━━╯",
+            f"🕒 <code>{stamp}</code>  ·  <i>گزارش خودکار</i>", "",
             f"🟢 <b>{up_count}</b> سرویس سالم     🔴 <b>{down_count}</b> نیازمند بررسی",
-            "━━━━━━━━━━━━━━━━━━━━━━",
-            "<b>01  /  وضعیت سرویس‌ها</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━", "<b>وضعیت سرویس‌های پایش‌شده</b>", ""
         ]
         if rows:
             for index, row in enumerate(rows, 1):
@@ -601,69 +590,55 @@ class ProxyHunter:
                 latency = f"{float(row['last_latency_ms']):.1f} ms" if row.get("last_latency_ms") is not None else "—"
                 title = html.escape(str(row.get("title") or row.get("value") or "سرویس")[:62])
                 detail = html.escape(str(row.get("detail") or "")[:75])
-                lines.append(f"{icon} <b>{index:02d} · {title}</b>")
-                lines.append(f"   <code>{kind}  /  {latency}</code>" + (f"  ·  <i>{detail}</i>" if detail else ""))
+                status_lines.append(f"{icon} <b>{index:02d} · {title}</b>")
+                status_lines.append(f"   <code>{kind}  /  {latency}</code>" + (f"  ·  <i>{detail}</i>" if detail else ""))
         else:
-            lines.append("<i>هنوز داده‌ای برای پایش ثبت نشده است.</i>")
+            status_lines.append("<i>هنوز داده‌ای برای پایش ثبت نشده است.</i>")
+        status_lines.extend(["", "━━━━━━━━━━━━━━━━━━━━━━", "<i>گزارش وضعیت سرویس‌ها به‌صورت مستقل منتشر شده است.</i>", "<code>SERVICEWATCH  •  HEALTH MONITOR</code>"])
+        status_message = "\n".join(status_lines)
 
-        lines.extend(["", "━━━━━━━━━━━━━━━━━━━━━━", "<b>02  /  پروکسی‌های منتخب</b>",
-                      "<i>مرتب‌شده بر اساس کمترین تأخیر TCP؛ پاسخ‌گویی کامل پروتکل تضمین نشده است.</i>", ""])
-        if proxy_items:
-            for index, item in enumerate(proxy_items, 1):
-                host = html.escape(str(item.get("host") or "—"))
-                port = int(item.get("port", 0) or 0)
-                kind = html.escape(str(item.get("type") or "PROXY"))
-                ping = float(item.get("latency_ms", 0) or 0)
-                link = self._proxy_connection_link(item)
-                lines.append(f"<b>◆ {index:02d}  {kind}</b>")
-                lines.append(f"<code>{host}:{port}</code>   ·   ⚡ <b>{ping:.1f} ms</b>")
-                if item.get("type") == "MTProto":
-                    lines.append("🔐 Secret: <code>" + html.escape(str(item.get("secret") or "—")) + "</code>")
-                else:
-                    if item.get("username"):
-                        lines.append("👤 User: <code>" + html.escape(str(item.get("username"))) + "</code>")
-                    if item.get("password"):
-                        lines.append("🔐 Pass: <code>" + html.escape(str(item.get("password"))) + "</code>")
-                lines.append(f'↗️ <a href="{html.escape(link, quote=True)}">اتصال به پروکسی</a>')
-                lines.append("")
-                if len("\n".join(lines)) > 3500:
-                    break
-                included_proxy_items.append(item)
-                proxy_buttons.append([Button.url(f"↗️ اتصال {index:02d}", link)])
-        else:
-            lines.append("<i>در این نوبت پروکسی تازه‌ای برای انتشار باقی نمانده است.</i>")
-
-        if v2ray_items:
-            v2ray_block = ["━━━━━━━━━━━━━━━━━━━━━━", "<b>03  /  کانفیگ‌های V2Ray منتخب</b>",
-                           "<i>فقط دسترسی TCP آزمایش شده؛ کارکرد پروتکل و امنیت سرویس تضمین نیست.</i>", ""]
-            footer_reserve = 360
-            for index, item in enumerate(v2ray_items, 1):
-                label = html.escape(str(item.get("label") or item.get("scheme") or "V2Ray")[:55])
-                uri = html.escape(str(item.get("uri") or ""))
-                item_lines = [f"<b>◇ {index:02d} · {html.escape(str(item.get('scheme') or 'V2RAY'))} · {label}</b>",
-                              f"<code>{uri}</code>",
-                              f"⚡ TCP: <b>{float(item.get('latency_ms') or 0):.1f} ms</b>", ""]
-                if len("\n".join(lines + v2ray_block + item_lines)) + footer_reserve > 3950:
-                    break
-                v2ray_block.extend(item_lines)
-                included_v2ray_items.append(item)
-            if included_v2ray_items:
-                lines.extend(v2ray_block)
-        elif not v2ray_items:
-            lines.extend(["━━━━━━━━━━━━━━━━━━━━━━", "<b>03  /  کانفیگ‌های V2Ray</b>",
-                          "<i>در حال حاضر کانفیگ تازه و TCP-پاسخ‌گو برای انتشار موجود نیست.</i>"])
-
-        lines.extend([
-            "━━━━━━━━━━━━━━━━━━━━━━",
-            "<i>این گزارش به‌صورت خودکار تولید شده است.</i>",
-            "<i>برای حفظ کیفیت، پروکسی‌های منتشرشده در گزارش‌های بعدی تکرار نمی‌شوند.</i>",
-            "<code> SERVICEWATCH  •  NETWORK INTELLIGENCE </code>",
-        ])
-        message = "\n".join(lines)
-        if len(message) > 4090:
-            print("[SERVICEWATCH REPORT TOO LONG]", len(message))
+        proxy_lines = [
+            "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      🌐 <b>SERVICEWATCH</b>",
+            "   <b>گزارش پروکسی‌های منتخب</b>", "╰━━━━━━━━━━━━━━━━━━━━━━╯",
+            f"🕒 <code>{stamp}</code>",
+            f"🧪 آزمایش‌شده در این نوبت: <b>{proxy_tested}</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━", "<i>ترتیب بر اساس کمترین تأخیر TCP است؛ این آزمایش تضمین‌کننده کیفیت یا امنیت کامل اتصال نیست.</i>", ""
+        ]
+        proxy_buttons = []
+        included_proxy_items = []
+        for index, item in enumerate(proxy_items, 1):
+            host = html.escape(str(item.get("host") or "—"))
+            port = int(item.get("port", 0) or 0)
+            kind = html.escape(str(item.get("type") or "PROXY"))
+            ping = float(item.get("latency_ms", 0) or 0)
+            link = self._proxy_connection_link(item)
+            proxy_lines.append(f"<b>◆ {index:02d}  {kind}</b>")
+            proxy_lines.append(f"<code>{host}:{port}</code>   ·   ⚡ <b>{ping:.1f} ms</b>")
+            if item.get("type") == "MTProto":
+                proxy_lines.append("🔐 Secret: <code>" + html.escape(str(item.get("secret") or "—")) + "</code>")
+            else:
+                if item.get("username"):
+                    proxy_lines.append("👤 User: <code>" + html.escape(str(item.get("username"))) + "</code>")
+                if item.get("password"):
+                    proxy_lines.append("🔐 Pass: <code>" + html.escape(str(item.get("password"))) + "</code>")
+            proxy_lines.append(f'↗️ <a href="{html.escape(link, quote=True)}">اتصال به پروکسی</a>')
+            proxy_lines.append("")
+            if len("\n".join(proxy_lines)) > 3450:
+                proxy_lines = proxy_lines[:-5]
+                break
+            included_proxy_items.append(item)
+            proxy_buttons.append([Button.url(f"↗️ اتصال {index:02d}", link)])
+        if not included_proxy_items:
+            proxy_lines.append("<i>در این نوبت پروکسی تازه‌ای برای انتشار باقی نمانده است.</i>")
+        proxy_lines.extend(["━━━━━━━━━━━━━━━━━━━━━━", "<i>این گزارش به‌صورت خودکار تولید شده است.</i>", "<code>SERVICEWATCH  •  PROXY MONITOR</code>"])
+        proxy_message = "\n".join(proxy_lines)
+        if len(status_message) > 4090 or len(proxy_message) > 4090:
             return {"sent": 0, "failed": 0, "pinned": 0, "reason": "report_too_long"}
 
+        # Telegram has no universally supported inline clipboard button in Telethon's
+        # current markup API. The callback returns a clean copy-ready text message.
+        cfg["last_copy_report"] = "\n".join(re.sub(r"<[^>]+>", "", x) for x in proxy_lines)
+        copy_button = [Button.inline("📋 دریافت متن قابل کپی", data=b"proxy_copy_report")]
         sent = failed = pinned = 0
         for destination in destinations:
             peer_id = int(destination["peer_id"])
@@ -673,17 +648,15 @@ class ProxyHunter:
             try:
                 if card_path is not None:
                     try:
-                        await self.bot.send_file(
-                            peer_id, str(card_path),
-                            caption=f"📡 <b>SERVICEWATCH</b>  ·  گزارش اختصاصی {html.escape(title[:50])}\n🕒 <code>{stamp}</code>",
-                            parse_mode="html", force_document=False
-                        )
+                        await self.bot.send_file(peer_id, str(card_path),
+                            caption=f"📡 <b>SERVICEWATCH</b> · گزارش اختصاصی {html.escape(title[:50])}\n🕒 <code>{stamp}</code>",
+                            parse_mode="html", force_document=False)
                     except Exception as image_error:
                         print("[SERVICEWATCH IMAGE SEND ERROR]", peer_id, type(image_error).__name__)
-                sent_message = await self.bot.send_message(
-                    peer_id, message, buttons=proxy_buttons or None,
-                    parse_mode="html", link_preview=False
-                )
+                await self.bot.send_message(peer_id, status_message, parse_mode="html", link_preview=False)
+                sent_proxy = await self.bot.send_message(peer_id, proxy_message,
+                    buttons=(proxy_buttons + [copy_button]) if proxy_buttons else copy_button,
+                    parse_mode="html", link_preview=False)
                 sent += 1
                 if row is None:
                     cfg["owner_last_publish"] = now
@@ -691,20 +664,15 @@ class ProxyHunter:
                     row["last_publish"] = now
                 if destination.get("may_pin"):
                     try:
-                        await self.bot.pin_message(peer_id, sent_message, notify=False)
+                        await self.bot.pin_message(peer_id, sent_proxy, notify=False)
                         pinned += 1
                         old_pin = row.get("last_pinned_id") if row else None
-                        if old_pin and int(old_pin) != int(sent_message.id):
-                            try:
-                                await self.bot.unpin_message(peer_id, int(old_pin))
-                            except Exception as unpin_error:
-                                print("[SERVICEWATCH OLD PIN SKIPPED]", peer_id, type(unpin_error).__name__, str(unpin_error)[:160])
-                        if row is not None:
-                            row["last_pinned_id"] = int(sent_message.id)
+                        if old_pin and int(old_pin) != int(sent_proxy.id):
+                            try: await self.bot.unpin_message(peer_id, int(old_pin))
+                            except Exception as unpin_error: print("[SERVICEWATCH OLD PIN SKIPPED]", peer_id, type(unpin_error).__name__)
+                        if row is not None: row["last_pinned_id"] = int(sent_proxy.id)
                     except Exception as pin_error:
                         print("[SERVICEWATCH PIN SKIPPED]", peer_id, type(pin_error).__name__, str(pin_error)[:200])
-                if row is not None:
-                    row["last_publish"] = now
                 if card_path is not None:
                     try: card_path.unlink(missing_ok=True)
                     except Exception: pass
@@ -714,14 +682,11 @@ class ProxyHunter:
                 if card_path is not None:
                     try: card_path.unlink(missing_ok=True)
                     except Exception: pass
-
         if sent > 0 and PROXYFINDER is not None and included_proxy_items:
             PROXYFINDER.mark_published(included_proxy_items)
-        if sent > 0 and V2RAYFINDER is not None and included_v2ray_items:
-            V2RAYFINDER.mark_published(included_v2ray_items)
         return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None,
-                "chunks": sent, "proxy_tested": proxy_tested, "proxies_included": len(proxy_buttons),
-                "destinations_due": len(destinations)}
+                "chunks": sent * 2, "proxy_tested": proxy_tested,
+                "proxies_included": len(included_proxy_items), "destinations_due": len(destinations)}
 
     @staticmethod
     def _proxy_connection_link(item):
@@ -1089,6 +1054,7 @@ class V2RayFinder:
         cfg.setdefault("last_auto_scan", 0)
         cfg.setdefault("scan_interval", 3600)
         cfg.setdefault("published_keys", [])
+        cfg.setdefault("owned_configs", [])
         cfg.setdefault("last_error", "")
         cfg["results"] = cfg["results"][:300]
         cfg["sources"] = cfg["sources"][:300]
@@ -1231,32 +1197,40 @@ class V2RayFinder:
             return None
 
     async def scan(self):
-        if self.lock.locked(): return {"busy": True, "found": 0, "tested": 0}
+        """Recheck only configurations explicitly supplied by the owner."""
+        if self.lock.locked():
+            return {"busy": True, "found": 0, "tested": 0}
         async with self.lock:
-            cfg = self.cfg(); cfg["last_error"] = ""
-            telegram = web_items = []
-            try: telegram = await self._collect_telegram()
-            except Exception as exc: cfg["last_error"] = str(exc)[:220]
-            try: web_items = await self._collect_web()
-            except Exception as exc: print("[V2RAY FINDER WEB]", type(exc).__name__)
-            merged = {x.get("fingerprint") or hashlib.sha256(str(x.get("uri", "")).encode()).hexdigest(): x for x in cfg["results"]}
-            for item in telegram + web_items: merged[item["fingerprint"]] = item
-            candidates = list(merged.values())[:300]
-            sem = asyncio.Semaphore(15)
-            async def test(item):
-                async with sem: return await self._test_one(item)
-            checked = await asyncio.gather(*(test(x) for x in candidates), return_exceptions=True)
-            valid = [x for x in checked if isinstance(x, dict)]
-            valid_keys = {x["fingerprint"] for x in valid}
-            for item in candidates:
-                if item["fingerprint"] not in valid_keys:
-                    item["status"] = "TCP_FAILED"
-                    item["latency_ms"] = None
-            merged.update({x["fingerprint"]: x for x in valid})
-            cfg["results"] = sorted(merged.values(), key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:300]
+            cfg = self.cfg()
+            owned = cfg.setdefault("owned_configs", [])
+            checked = await asyncio.gather(*(self._test_one(item) for item in owned[:100]), return_exceptions=True)
+            updated = []
+            for old, result in zip(owned[:100], checked):
+                if isinstance(result, dict):
+                    updated.append(result)
+                else:
+                    updated.append({**old, "status": "TCP_FAILED", "latency_ms": None, "tested_at": int(time.time())})
+            cfg["owned_configs"] = updated
             cfg["last_scan"] = cfg["last_auto_scan"] = int(time.time())
-            return {"busy": False, "found": len(telegram) + len(web_items), "tested": len(valid),
-                    "telegram": len(telegram), "web": len(web_items), "sources": len(cfg["sources"])}
+            return {"busy": False, "found": len(owned),
+                    "tested": sum(1 for item in updated if item.get("status") == "TCP_OK"),
+                    "owned": len(updated)}
+
+    async def add_owned_config(self, raw):
+        """Validate and TCP-check a single owner-provided share link."""
+        items = self._extract(raw, source="owner-managed")
+        if len(items) != 1:
+            raise ValueError("یک لینک معتبر VLESS/VMess/Trojan/Shadowsocks بفرست.")
+        item = items[0]
+        result = await self._test_one(item)
+        if result is None:
+            result = {**item, "status": "TCP_FAILED", "latency_ms": None, "tested_at": int(time.time())}
+        cfg = self.cfg()
+        rows = cfg.setdefault("owned_configs", [])
+        rows = [x for x in rows if x.get("fingerprint") != item.get("fingerprint")]
+        rows.insert(0, result)
+        cfg["owned_configs"] = rows[:100]
+        return result
 
     def best_unpublished(self, limit=5):
         cfg = self.cfg(); published = set(cfg.get("published_keys", []))
@@ -1586,7 +1560,7 @@ def group_schedule_active(row, now=None, timezone_name="Asia/Tehran"):
 
 
 def _render_report_card(title, stamp, up, down, proxy_items, destination_id):
-    """Create a fresh branded PNG for each destination; gracefully fall back if Pillow is absent."""
+    """Render a polished dark dashboard card with clear hierarchy and KPI tiles."""
     if Image is None:
         return None
     try:
@@ -1594,35 +1568,47 @@ def _render_report_card(title, stamp, up, down, proxy_items, destination_id):
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"report_{int(time.time())}_{int(destination_id)}_{uuid.uuid4().hex[:6]}.png"
         width, height = 1200, 675
-        image = Image.new("RGB", (width, height), (9, 15, 28))
+        image = Image.new("RGB", (width, height))
+        px = image.load()
+        # Smooth midnight-blue vertical gradient.
+        for y in range(height):
+            t = y / max(1, height - 1)
+            color = (int(7 + 7*t), int(14 + 10*t), int(27 + 17*t))
+            for x in range(width): px[x, y] = color
         draw = ImageDraw.Draw(image)
-        # restrained dark / silver / cyan visual identity
-        draw.rounded_rectangle((36, 36, width-36, height-36), radius=34, outline=(49, 74, 103), width=3)
-        draw.rounded_rectangle((66, 66, width-66, 245), radius=26, fill=(17, 29, 49))
-        draw.ellipse((1010, 70, 1140, 200), fill=(15, 83, 112))
-        draw.ellipse((1044, 104, 1106, 166), fill=(42, 190, 213))
+        # Soft geometric accents and restrained cyan linework.
+        draw.ellipse((875, -210, 1350, 270), fill=(15, 44, 66))
+        draw.ellipse((970, -120, 1280, 190), fill=(18, 61, 82))
+        draw.rounded_rectangle((38, 38, width-38, height-38), radius=34, outline=(43, 76, 105), width=2)
+        draw.rounded_rectangle((66, 66, width-66, 242), radius=25, fill=(17, 31, 51), outline=(37, 61, 84), width=1)
         try:
-            regular = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 28)
-            bold = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 48)
-            small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 22)
+            regular = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
+            small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 19)
+            medium = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 28)
+            hero = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 40)
+            big = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 58)
         except Exception:
-            regular = bold = small = ImageFont.load_default()
-        draw.text((100, 92), "SERVICEWATCH  /  LIVE REPORT", font=small, fill=(102, 207, 225))
-        draw.text((100, 130), "Network & Proxy Intelligence", font=bold, fill=(239, 245, 252))
-        draw.text((100, 205), str(title)[:48], font=regular, fill=(174, 193, 214))
-        # KPI panels
-        panels = [(70, 290, 420, 470), (445, 290, 795, 470), (820, 290, 1130, 470)]
-        values = [(str(up), "SERVICES UP", (62, 205, 153)), (str(down), "SERVICES ALERT", (245, 103, 105)),
-                  (str(len(proxy_items)), "FRESH PROXIES", (72, 190, 220))]
-        for rect, (value, label, accent) in zip(panels, values):
-            draw.rounded_rectangle(rect, radius=24, fill=(19, 34, 55), outline=(43, 66, 93), width=2)
-            draw.text((rect[0]+28, rect[1]+24), value, font=bold, fill=accent)
-            draw.text((rect[0]+28, rect[1]+112), label, font=small, fill=(180, 198, 218))
+            regular = small = medium = hero = big = ImageFont.load_default()
+        draw.text((100, 91), "S W   /   SERVICEWATCH", font=medium, fill=(107, 218, 235))
+        draw.text((100, 145), "NETWORK STATUS  •  LIVE REPORT", font=hero, fill=(241, 247, 252))
+        draw.text((102, 207), str(title)[:54], font=regular, fill=(164, 188, 210))
+        kpis = [
+            ((68, 282, 408, 475), str(up), "SERVICES ONLINE", (64, 214, 166)),
+            ((430, 282, 770, 475), str(down), "NEEDS ATTENTION", (255, 112, 119)),
+            ((792, 282, 1132, 475), str(len(proxy_items)), "PROXIES TESTED", (81, 198, 232)),
+        ]
+        for rect, value, label, accent in kpis:
+            draw.rounded_rectangle(rect, radius=23, fill=(18, 34, 55), outline=(45, 70, 96), width=2)
+            x0, y0, _, _ = rect
+            draw.rounded_rectangle((x0+22, y0+25, x0+29, y0+160), radius=3, fill=accent)
+            draw.text((x0+52, y0+30), value, font=big, fill=accent)
+            draw.text((x0+54, y0+126), label, font=small, fill=(177, 198, 218))
         best_ping = min((float(x.get("latency_ms", 999999)) for x in proxy_items), default=None)
-        ping_text = f"Best response: {best_ping:.1f} ms" if best_ping is not None else "No tested proxy available"
-        draw.text((82, 525), ping_text, font=regular, fill=(205, 222, 239))
-        draw.text((82, 580), str(stamp), font=small, fill=(118, 143, 171))
-        draw.text((900, 580), "AUTO-GENERATED REPORT", font=small, fill=(118, 143, 171))
+        ping_text = f"BEST TCP RESPONSE   {best_ping:.1f} ms" if best_ping is not None else "NO PROXY RESPONSE DATA"
+        draw.text((78, 526), ping_text, font=medium, fill=(208, 226, 239))
+        draw.line((78, 572, 1120, 572), fill=(44, 72, 98), width=2)
+        draw.text((80, 590), str(stamp), font=small, fill=(130, 157, 184))
+        draw.text((820, 590), "AUTOMATED MONITORING", font=small, fill=(130, 157, 184))
         image.save(path, format="PNG", optimize=True)
         return path
     except Exception as exc:
@@ -1728,6 +1714,12 @@ def proxy_publish_panel(engine):
 
 
 async def proxy_owner_callback(event, user_id, action, argument, engine, state, owner_id, flows, clear_flow, show, save_state):
+    if action == "proxy_copy_report":
+        copy_text = str(engine.cfg().get("last_copy_report") or "گزارش قابل کپی هنوز تولید نشده است.")
+        # Send as plain text in bounded chunks so users can select/copy it.
+        for offset in range(0, len(copy_text), 3800):
+            await event.respond(copy_text[offset:offset+3800])
+        return None
     if int(user_id) != int(owner_id):
         return "⛔ این قابلیت فقط در اختیار مالک اصلی ربات است."
     cfg = engine.cfg()
@@ -1829,33 +1821,52 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         vcfg = V2RAYFINDER.cfg(); results = vcfg.get("results", [])
         good = sum(1 for x in results if x.get("status") == "TCP_OK")
         last = time.strftime("%Y-%m-%d %H:%M", time.localtime(vcfg.get("last_scan", 0))) if vcfg.get("last_scan") else "هنوز اجرا نشده"
-        text = ("🚀 <b>V2Ray Finder | کانفیگ‌یاب خودکار</b>\n━━━━━━━━━━━━━━━━━━\n"
-                f"وضعیت: {'🟢 فعال' if vcfg.get('enabled') else '🔴 خاموش'}\n"
-                f"کانفیگ ذخیره‌شده: {len(results)} | TCP پاسخ‌گو: {good}\n"
-                f"منابع تلگرامی کشف‌شده: {len(vcfg.get('sources', []))}\n"
-                f"بررسی خودکار: هر {vcfg.get('scan_interval', 3600)//60} دقیقه\nآخرین بررسی: {last}\n\n"
+        owned = vcfg.get("owned_configs", [])
+        owned_good = sum(1 for x in owned if x.get("status") == "TCP_OK")
+        text = ("🛡️ <b>V2Ray | مدیریت سرورهای تحت مالکیت</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"کانفیگ‌های ثبت‌شده توسط مالک: {len(owned)} | TCP پاسخ‌گو: {owned_good}\n"
+                f"آخرین بررسی: {last}\n\n"
                 "پروتکل‌ها: VLESS، VMess، Trojan و Shadowsocks\n"
-                "⚠️ TCP_OK فقط پاسخ‌گویی پورت را نشان می‌دهد؛ اتصال واقعی پروتکل و امنیت ارائه‌دهنده تأیید نشده است. کانفیگ‌ها اجرا نمی‌شوند.")
+                "فقط لینک‌هایی که مالک خودش وارد می‌کند نگهداری و بررسی می‌شوند.\n"
+                "⚠️ TCP_OK فقط پاسخ‌گویی پورت را نشان می‌دهد؛ اتصال واقعی پروتکل و امنیت ارائه‌دهنده تأیید نشده است.")
         if vcfg.get("last_error"): text += "\n\n⚠️ " + html.escape(vcfg["last_error"])
-        rows = [[Button.inline("🔎 جست‌وجو و تست مجدد", data=b"v2ray_scan")],
-                [Button.inline("📋 نمایش بهترین کانفیگ‌ها", data=b"v2ray_results")],
-                [Button.inline("⏯ روشن/خاموش", data=b"v2ray_toggle")],
-                [Button.inline("🧹 پاک‌کردن نتایج", data=b"v2ray_clear")],
+        rows = [[Button.inline("➕ افزودن کانفیگ سرور خودم", data=b"v2ray_owned_add")],
+                [Button.inline("🔎 بررسی کانفیگ‌های خودم", data=b"v2ray_scan")],
+                [Button.inline("📋 نمایش کانفیگ‌های ثبت‌شده", data=b"v2ray_owned_results")],
+                [Button.inline("🧹 پاک‌کردن کانفیگ‌های خودم", data=b"v2ray_owned_clear")],
                 [Button.inline("⬅️ بازگشت به Proxy Finder", data=b"proxy_finder")]]
         await show(event, text, rows); return None
     if action == "v2ray_toggle":
         if V2RAYFINDER:
             V2RAYFINDER.cfg()["enabled"] = not V2RAYFINDER.cfg().get("enabled", True); save_state()
         return await proxy_owner_callback(event, user_id, "v2ray_finder", "", engine, state, owner_id, flows, clear_flow, show, save_state)
+    if action == "v2ray_owned_add":
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "v2ray_owned_config"}
+        await event.respond("لینک کانفیگ سروری را که مالک آن هستی یا اجازه مدیریت آن را داری بفرست.\nپشتیبانی: VLESS / VMess / Trojan / Shadowsocks\nلغو: /cancel")
+        return None
+    if action == "v2ray_owned_results":
+        owned = V2RAYFINDER.cfg().get("owned_configs", []) if V2RAYFINDER else []
+        lines = ["🛡️ <b>کانفیگ‌های سرورهای تحت مدیریت مالک</b>", "━━━━━━━━━━━━━━━━━━"]
+        for i, item in enumerate(owned[:20], 1):
+            status = "🟢 TCP_OK" if item.get("status") == "TCP_OK" else "🔴 TCP ناموفق"
+            ping = f"{float(item.get('latency_ms')):.1f} ms" if item.get("latency_ms") is not None else "—"
+            lines.append(f"\n<b>{i}. {html.escape(item.get('scheme', 'V2RAY'))} · {status}</b> · {ping}")
+            lines.append(f"<code>{html.escape(str(item.get('uri', ''))[:850])}</code>")
+        if not owned: lines.append("هنوز کانفیگی توسط مالک ثبت نشده است.")
+        await show(event, "\n".join(lines), [[Button.inline("🔄 بررسی مجدد", data=b"v2ray_scan")], [Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
+        return None
+    if action == "v2ray_owned_clear":
+        if V2RAYFINDER: V2RAYFINDER.cfg()["owned_configs"] = []; save_state()
+        await show(event, "✅ کانفیگ‌های ثبت‌شده مالک پاک شدند.", [[Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
+        return None
     if action == "v2ray_scan":
         if V2RAYFINDER is None: return "ماژول V2Ray Finder آماده نیست."
-        await event.answer("در حال جست‌وجوی منابع عمومی و بررسی TCP کانفیگ‌ها…", alert=False)
+        await event.answer("در حال بررسی کانفیگ‌های ثبت‌شده مالک…", alert=False)
         result = await V2RAYFINDER.scan(); save_state(); vcfg = V2RAYFINDER.cfg()
-        if result.get("busy"): note = "⏳ یک اسکن دیگر در حال اجراست."
-        else: note = (f"✅ اسکن تمام شد\nکانفیگ‌های کشف‌شده: {result.get('found', 0)}\n"
-                      f"پاسخ‌گو از نظر TCP: {result.get('tested', 0)}\n"
-                      f"از تلگرام: {result.get('telegram', 0)} | از وب: {result.get('web', 0)}\n"
-                      f"کانال‌های کشف‌شده: {result.get('sources', 0)}")
+        if result.get("busy"): note = "⏳ یک بررسی دیگر در حال اجراست."
+        else: note = (f"✅ بررسی تمام شد\nکانفیگ‌های تحت مدیریت: {result.get('found', 0)}\n"
+                      f"پاسخ‌گو از نظر TCP: {result.get('tested', 0)}")
         if vcfg.get("last_error"): note += "\n⚠️ " + html.escape(vcfg["last_error"])
         await show(event, note, [[Button.inline("📋 نتایج", data=b"v2ray_results")], [Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
         return None
@@ -12444,6 +12455,26 @@ async def bot_message_handler(event):
         return
 
     # ---------- ServiceWatch: افزودن وب‌سایت تحت مدیریت مالک ----------
+
+    if step == "v2ray_owned_config":
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
+        if V2RAYFINDER is None:
+            await clear_flow(user_id)
+            await event.respond("ماژول مدیریت V2Ray آماده نیست.")
+            return
+        try:
+            result = await V2RAYFINDER.add_owned_config(text)
+            save_bot_state()
+            await clear_flow(user_id)
+            status = "🟢 پاسخ TCP دریافت شد" if result.get("status") == "TCP_OK" else "🔴 پورت پاسخ نداد"
+            ping = f"\nتأخیر: {result.get('latency_ms')} ms" if result.get("latency_ms") is not None else ""
+            await event.respond(f"✅ کانفیگ سرور خودت ثبت شد.\nوضعیت: {status}{ping}\n\nتوجه: تست TCP، اتصال واقعی V2Ray یا امنیت سرور را تأیید نمی‌کند.")
+        except Exception as exc:
+            await event.respond("❌ " + html.escape(str(exc)) + "\nدوباره لینک را بفرست یا /cancel را بزن.", parse_mode="html")
+        return
 
     if step == "proxyhunter_add_source":
         if int(user_id) != int(OWNER_ID):
