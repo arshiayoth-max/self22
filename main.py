@@ -605,7 +605,10 @@ class ProxyHunter:
                 ""
             ])
             included_config_items.append(item)
-            config_buttons.append([Button.url(f"🔗 اتصال کانفیگ {index:02d}", uri)])
+            # V2Ray/Xray schemes (vless://, vmess://, trojan://, ss://) are
+            # not valid Telegram inline-keyboard URL targets on many Bot API
+            # versions. Keep the direct URI in the HTML link above, but do not
+            # attach a custom-scheme URL button that can reject the whole send.
             if len("\n".join(config_lines)) > 3450:
                 config_lines = config_lines[:-4]
                 included_config_items.pop()
@@ -661,41 +664,70 @@ class ProxyHunter:
 
         # The copy button sends every exact config URI as plain text for easy selection/copying.
         V2RAYFINDER.cfg()["last_copy_configs"] = "\n".join(str(x.get("uri") or "") for x in included_config_items) if V2RAYFINDER else ""
-        sent = failed = pinned = 0
+        # Do not publish empty placeholder reports on every interval.
+        if not included_config_items and not included_proxy_items:
+            return {"sent": 0, "failed": 0, "pinned": 0, "reason": "no_new_items",
+                    "chunks": 0, "configs_included": 0, "proxy_tested": proxy_tested,
+                    "proxies_included": 0, "destinations_due": len(destinations)}
+
+        sent = failed = pinned = chunks_sent = 0
+        configs_delivered = proxies_delivered = False
         for destination in destinations:
             peer_id = int(destination["peer_id"])
             title = str(destination["title"])
             row = destination.get("row")
-            try:
-                sent_configs = await self.bot.send_message(peer_id, config_message,
-                    buttons=config_buttons, parse_mode="html", link_preview=False)
-                sent_proxy = await self.bot.send_message(peer_id, proxy_message,
-                    buttons=proxy_buttons or None, parse_mode="html", link_preview=False)
+            destination_sent = False
+            sent_proxy = None
+
+            if included_config_items:
+                try:
+                    await self.bot.send_message(peer_id, config_message,
+                        buttons=config_buttons, parse_mode="html", link_preview=False)
+                    destination_sent = True
+                    chunks_sent += 1
+                    configs_delivered = True
+                except Exception as exc:
+                    print("[SERVICEWATCH CONFIG PUBLISH ERROR]", peer_id, title, type(exc).__name__, str(exc)[:300])
+
+            if included_proxy_items:
+                try:
+                    sent_proxy = await self.bot.send_message(peer_id, proxy_message,
+                        buttons=proxy_buttons or None, parse_mode="html", link_preview=False)
+                    destination_sent = True
+                    chunks_sent += 1
+                    proxies_delivered = True
+                except Exception as exc:
+                    print("[SERVICEWATCH PROXY PUBLISH ERROR]", peer_id, title, type(exc).__name__, str(exc)[:300])
+
+            if destination_sent:
                 sent += 1
                 if row is None:
                     cfg["owner_last_publish"] = now
                 else:
                     row["last_publish"] = now
-                if destination.get("may_pin"):
-                    try:
-                        await self.bot.pin_message(peer_id, sent_proxy, notify=False)
-                        pinned += 1
-                        old_pin = row.get("last_pinned_id") if row else None
-                        if old_pin and int(old_pin) != int(sent_proxy.id):
-                            try: await self.bot.unpin_message(peer_id, int(old_pin))
-                            except Exception as unpin_error: print("[SERVICEWATCH OLD PIN SKIPPED]", peer_id, type(unpin_error).__name__)
-                        if row is not None: row["last_pinned_id"] = int(sent_proxy.id)
-                    except Exception as pin_error:
-                        print("[SERVICEWATCH PIN SKIPPED]", peer_id, type(pin_error).__name__, str(pin_error)[:200])
-            except Exception as exc:
+            else:
                 failed += 1
-                print("[SERVICEWATCH PUBLISH ERROR]", peer_id, title, type(exc).__name__, str(exc)[:300])
-        if sent > 0 and PROXYFINDER is not None and included_proxy_items:
+
+            if sent_proxy is not None and destination.get("may_pin"):
+                try:
+                    await self.bot.pin_message(peer_id, sent_proxy, notify=False)
+                    pinned += 1
+                    old_pin = row.get("last_pinned_id") if row else None
+                    if old_pin and int(old_pin) != int(sent_proxy.id):
+                        try: await self.bot.unpin_message(peer_id, int(old_pin))
+                        except Exception as unpin_error: print("[SERVICEWATCH OLD PIN SKIPPED]", peer_id, type(unpin_error).__name__)
+                    if row is not None: row["last_pinned_id"] = int(sent_proxy.id)
+                except Exception as pin_error:
+                    print("[SERVICEWATCH PIN SKIPPED]", peer_id, type(pin_error).__name__, str(pin_error)[:200])
+
+        # Mark each category only if that exact message was delivered somewhere.
+        # This prevents a partial-send failure from causing already-delivered content to repeat.
+        if proxies_delivered and PROXYFINDER is not None and included_proxy_items:
             PROXYFINDER.mark_published(included_proxy_items)
-        if sent > 0 and V2RAYFINDER is not None and included_config_items:
+        if configs_delivered and V2RAYFINDER is not None and included_config_items:
             V2RAYFINDER.mark_published(included_config_items)
         return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None,
-                "chunks": sent * 2, "configs_included": len(included_config_items),
+                "chunks": chunks_sent, "configs_included": len(included_config_items),
                 "proxy_tested": proxy_tested, "proxies_included": len(included_proxy_items),
                 "destinations_due": len(destinations)}
 
@@ -723,8 +755,10 @@ PROXY_FINDER_QUERIES = (
     "mtproto proxy", "telegram proxy", "socks5 proxy", "proxy list",
     "free mtproto", "public mtproto proxy", "telegram mtproxy", "mtproxy list",
     "working telegram proxy", "telegram proxies", "socks5 list", "public socks5",
+    "proxy channel", "telegram proxy channel", "mtproxy channel", "socks5 channel",
     "پروکسی تلگرام", "پروکسی MTProto", "فهرست پروکسی", "پروکسی رایگان تلگرام",
-    "کانال پروکسی تلگرام", "پروکسی فعال", "لیست MTProto", "پروکسی socks5",
+    "کانال پروکسی تلگرام", "کانال MTProto", "کانال پروکسی فعال", "پروکسی فعال",
+    "لیست MTProto", "پروکسی socks5",
 )
 
 
@@ -886,12 +920,14 @@ class ProxyFinder:
                 for chat in getattr(found, "chats", []) or []:
                     username = getattr(chat, "username", None)
                     chat_id = getattr(chat, "id", None)
-                    if not username or not chat_id:
+                    # Only public broadcast channels are registered as extraction sources.
+                    if not username or not chat_id or not bool(getattr(chat, "broadcast", False)):
                         continue
+                    previous = source_map.get(str(chat_id), {})
                     source_map[str(chat_id)] = {
                         "id": int(chat_id), "username": str(username),
                         "title": str(getattr(chat, "title", "") or username),
-                        "added_at": source_map.get(str(chat_id), {}).get("added_at", int(time.time())),
+                        "added_at": previous.get("added_at", int(time.time())),
                         "last_seen": int(time.time()),
                     }
             except Exception as exc:
@@ -900,6 +936,25 @@ class ProxyFinder:
                     print("[PROXY FINDER FLOOD WAIT]", getattr(exc, "seconds", "unknown"))
                     break
                 print("[PROXY FINDER SEARCH]", query, type(exc).__name__)
+
+        # Also register public broadcast channels already visible in the owner's dialogs.
+        # This provides a second discovery path when Telegram search returns few results.
+        try:
+            async for dialog in owner.iter_dialogs(limit=500):
+                chat = getattr(dialog, "entity", None)
+                username = getattr(chat, "username", None) if chat is not None else None
+                chat_id = getattr(chat, "id", None) if chat is not None else None
+                if not username or not chat_id or not bool(getattr(chat, "broadcast", False)):
+                    continue
+                previous = source_map.get(str(chat_id), {})
+                source_map[str(chat_id)] = {
+                    "id": int(chat_id), "username": str(username),
+                    "title": str(getattr(chat, "title", "") or username),
+                    "added_at": previous.get("added_at", int(time.time())),
+                    "last_seen": int(time.time()),
+                }
+        except Exception as exc:
+            print("[PROXY FINDER DIALOG DISCOVERY]", type(exc).__name__, str(exc)[:180])
 
         cfg["sources"] = sorted(source_map.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:500]
         results = []
@@ -2135,13 +2190,17 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
     if action == "proxy_publish_now":
         await event.answer("در حال انتشار گزارش سلامت…")
         result = await engine.publish_best(force=True)
-        cfg["last_publish"] = time.time(); state["servicewatch"] = cfg; save_state()
+        if result.get("sent"):
+            cfg["last_publish"] = time.time()
+            cfg["owner_last_publish"] = cfg.get("owner_last_publish") or cfg["last_publish"]
+        state["servicewatch"] = cfg; save_state()
         text, rows = proxy_publish_panel(engine)
         if result.get("reason") == "proxy_test_busy": note = "⏳ آزمایش پروکسی‌ها در حال اجراست؛ کمی بعد دوباره انتشار را بزن."
         elif result.get("reason") == "report_too_long": note = "⚠️ گزارش از محدودیت یک پیام تلگرام بیشتر شد؛ تعداد منابع پایش را کمتر کن."
         elif result.get("reason") == "no_destinations": note = "⚠️ مقصدی برای انتشار انتخاب نشده است."
         elif result.get("reason") == "not_due": note = "⏱ در حال حاضر هیچ مقصد فعالی در زمان‌بندی انتشار نیست."
-        else: note = f"✅ ارسال موفق: {result['sent']}\n📌 سنجاق موفق: {result['pinned']}\n⚠️ ارسال ناموفق: {result['failed']}"
+        elif result.get("reason") == "no_new_items": note = "ℹ️ مورد جدیدی برای انتشار پیدا نشد؛ پیام تکراری ارسال نشد."
+        else: note = f"✅ مقصدهای ارسال موفق: {result['sent']}\n📨 پیام‌های ارسال‌شده: {result.get('chunks', 0)}\n📌 سنجاق موفق: {result['pinned']}\n⚠️ ارسال ناموفق: {result['failed']}"
         await show(event, note + "\n\n" + text, rows); return None
     if action == "proxy_settings":
         text, rows = proxy_settings_panel(engine); await show(event, text, rows); return None
