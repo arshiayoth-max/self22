@@ -449,14 +449,9 @@ class ProxyHunter:
                 con.close()
             cfg["last_scan"] = now
             self.state["servicewatch"] = cfg
+            # Status-change alerts are intentionally not sent to the owner's private chat.
             if notify and cfg.get("notify") and changed:
-                try:
-                    report, _ = self.status_message(limit=50)
-                    notice = "🔔 <b>تغییر وضعیت سرویس‌ها</b>\n\n" + (report or "گزارشی موجود نیست.")
-                    for offset in range(0, len(notice), 3900):
-                        await self.bot.send_message(self.owner_id, notice[offset:offset+3900], parse_mode="html", link_preview=False)
-                except Exception as exc:
-                    print("[SERVICEWATCH NOTIFY ERROR]", type(exc).__name__)
+                print("[SERVICEWATCH STATUS CHANGED]", {"changed": changed, "up": up, "down": down})
             return {"busy": False, "total": len(results), "up": up, "down": down, "changed": changed}
 
     def status_rows(self, limit=100):
@@ -579,6 +574,25 @@ class ProxyHunter:
         except Exception:
             local_now = datetime.now()
         stamp = local_now.strftime("%Y-%m-%d  %H:%M")
+        footer_cfg = cfg.setdefault("publish_footer", {})
+        footer_cfg.setdefault("bot_enabled", True)
+        footer_cfg.setdefault("owner_enabled", True)
+        footer_cfg.setdefault("extra_ids", [])
+        footer_parts = []
+        if footer_cfg.get("bot_enabled", True):
+            try:
+                bot_me = await self.bot.get_me()
+                bot_tag = "@" + str(bot_me.username) if getattr(bot_me, "username", None) else "بات"
+                bot_numeric_id = str(getattr(bot_me, "id", "—"))
+                footer_parts.append("🤖 " + html.escape(bot_tag) + " · ID: " + html.escape(bot_numeric_id))
+            except Exception:
+                footer_parts.append("🤖 ServiceWatch Bot")
+        if footer_cfg.get("owner_enabled", True):
+            footer_parts.append("👑 مالک: " + html.escape(str(self.owner_id)))
+        for entry in footer_cfg.get("extra_ids", [])[:15]:
+            if isinstance(entry, dict) and entry.get("enabled", True) and str(entry.get("value", "")).strip():
+                footer_parts.append("👤 " + html.escape(str(entry["value"]).strip()))
+        publish_footer = "\n\n━━━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(footer_parts) if footer_parts else ""
 
         config_lines = [
             "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      🚀 <b>V2RAY CONFIGS</b>",
@@ -597,18 +611,14 @@ class ProxyHunter:
             label = html.escape(str(item.get("label") or f"کانفیگ {index}")[:55])
             ping = float(item.get("latency_ms") or 0)
             # Keep the original share URI intact (e.g. vmess://, vless://, trojan://, ss://).
-            safe_uri = html.escape(uri, quote=True)
             config_lines.extend([
                 f"<b>◆ {index:02d} · {scheme}</b>  ·  ⚡ <b>{ping:.1f} ms</b>",
                 f"🏷 {label}",
-                f'🔗 <a href="{safe_uri}">اتصال / افزودن کانفیگ</a>',
+                "📋 برای دریافت لینک دقیق همین کانفیگ، دکمهٔ کپی زیر پیام را بزن.",
                 ""
             ])
             included_config_items.append(item)
-            # V2Ray/Xray schemes (vless://, vmess://, trojan://, ss://) are
-            # not valid Telegram inline-keyboard URL targets on many Bot API
-            # versions. Keep the direct URI in the HTML link above, but do not
-            # attach a custom-scheme URL button that can reject the whole send.
+            config_buttons.append([Button.inline(f"📋 کپی کانفیگ {index:02d}", data=f"v2ray_copy_one:{len(included_config_items)-1}".encode())])
             if len("\n".join(config_lines)) > 3450:
                 config_lines = config_lines[:-4]
                 included_config_items.pop()
@@ -620,6 +630,8 @@ class ProxyHunter:
             "━━━━━━━━━━━━━━━━━━━━━━",
             "<i>پاسخ‌گویی TCP به‌تنهایی اتصال کامل یا امنیت کانفیگ را تضمین نمی‌کند.</i>"
         ])
+        if publish_footer:
+            config_lines.append(publish_footer)
         config_message = "\n".join(config_lines)
         copy_button = [Button.inline("📋 کپی کانفیگ‌ها", data=b"v2ray_copy_configs")]
         config_buttons.append(copy_button)
@@ -658,12 +670,16 @@ class ProxyHunter:
         if not included_proxy_items:
             proxy_lines.append("در این نوبت پروکسی تازه‌ای برای انتشار باقی نمانده است.")
         proxy_lines.extend(["━━━━━━━━━━━━━━━━━━━━━━", "<i>ترتیب بر اساس کمترین تأخیر پاسخ‌گویی TCP است.</i>"])
+        if publish_footer:
+            proxy_lines.append(publish_footer)
         proxy_message = "\n".join(proxy_lines)
         if len(config_message) > 4090 or len(proxy_message) > 4090:
             return {"sent": 0, "failed": 0, "pinned": 0, "reason": "report_too_long"}
 
         # The copy button sends every exact config URI as plain text for easy selection/copying.
-        V2RAYFINDER.cfg()["last_copy_configs"] = "\n".join(str(x.get("uri") or "") for x in included_config_items) if V2RAYFINDER else ""
+        if V2RAYFINDER is not None:
+            V2RAYFINDER.cfg()["last_copy_configs"] = "\n".join(str(x.get("uri") or "") for x in included_config_items)
+            V2RAYFINDER.cfg()["last_copy_config_items"] = [str(x.get("uri") or "") for x in included_config_items]
         # Do not publish empty placeholder reports on every interval.
         if not included_config_items and not included_proxy_items:
             return {"sent": 0, "failed": 0, "pinned": 0, "reason": "no_new_items",
@@ -796,6 +812,7 @@ class ProxyFinder:
         cfg.setdefault("last_error", "")
         cfg.setdefault("publish_enabled", False)
         cfg.setdefault("publish_interval", 900)
+        cfg.setdefault("auto_connect_enabled", False)
         cfg.setdefault("last_publish", 0)
         cfg["scan_interval"] = max(600, min(21600, int(cfg.get("scan_interval", 900) or 900)))
         cfg["publish_interval"] = max(300, min(86400, int(cfg.get("publish_interval", 900) or 900)))
@@ -907,6 +924,7 @@ class ProxyFinder:
             raise RuntimeError("سشن اکانت مالک متصل نیست؛ هیچ سشن دیگری استفاده نمی‌شود.")
         cfg = self.cfg()
         source_map = {}
+        dialog_entities = {}
         for source in cfg.get("sources", []):
             if isinstance(source, dict) and source.get("id"):
                 source_map[str(source["id"])] = source
@@ -944,12 +962,13 @@ class ProxyFinder:
                 chat = getattr(dialog, "entity", None)
                 username = getattr(chat, "username", None) if chat is not None else None
                 chat_id = getattr(chat, "id", None) if chat is not None else None
-                if not username or not chat_id or not bool(getattr(chat, "broadcast", False)):
+                if not chat_id or not bool(getattr(chat, "broadcast", False)):
                     continue
+                dialog_entities[str(chat_id)] = chat
                 previous = source_map.get(str(chat_id), {})
                 source_map[str(chat_id)] = {
-                    "id": int(chat_id), "username": str(username),
-                    "title": str(getattr(chat, "title", "") or username),
+                    "id": int(chat_id), "username": str(username or ""),
+                    "title": str(getattr(chat, "title", "") or username or chat_id),
                     "added_at": previous.get("added_at", int(time.time())),
                     "last_seen": int(time.time()),
                 }
@@ -972,7 +991,11 @@ class ProxyFinder:
                 continue
             checked.add(chat_id)
             try:
-                async for msg in owner.iter_messages("@" + str(source.get("username", "")).lstrip("@"), limit=80):
+                username = str(source.get("username", "") or "").lstrip("@")
+                peer = ("@" + username) if username else dialog_entities.get(str(chat_id))
+                if peer is None:
+                    continue
+                async for msg in owner.iter_messages(peer, limit=80):
                     results.extend(self._extract(getattr(msg, "message", "")))
                     for entity in getattr(msg, "entities", []) or []:
                         url = getattr(entity, "url", None)
@@ -1116,6 +1139,7 @@ class V2RayFinder:
         cfg.setdefault("enabled", True)
         cfg.setdefault("results", [])
         cfg.setdefault("sources", [])
+        cfg.setdefault("source_cursor", 0)
         cfg.setdefault("last_scan", 0)
         cfg.setdefault("last_auto_scan", 0)
         cfg.setdefault("scan_interval", 3600)
@@ -1260,6 +1284,7 @@ class V2RayFinder:
         if owner is None:
             raise RuntimeError("برای جست‌وجوی خودکار کانال‌های عمومی، سشن اکانت مالک باید متصل باشد.")
         cfg = self.cfg(); sources = {str(x.get("id")): x for x in cfg["sources"] if isinstance(x, dict) and x.get("id")}
+        dialog_entities = {}
         for query in V2RAY_FINDER_QUERIES:
             try:
                 result = await asyncio.wait_for(owner(functions.contacts.SearchRequest(q=query, limit=30)), timeout=25)
@@ -1272,17 +1297,50 @@ class V2RayFinder:
                 if "FloodWait" in type(exc).__name__:
                     print("[V2RAY FINDER FLOOD WAIT]", getattr(exc, "seconds", "unknown")); break
                 print("[V2RAY FINDER SEARCH]", type(exc).__name__)
+        # Also include public channels/supergroups already present in the owner's dialogs.
+        # Search above is independent, so discovered public channels need not be joined.
+        try:
+            async for dialog in owner.iter_dialogs(limit=500):
+                chat = getattr(dialog, "entity", None)
+                username = getattr(chat, "username", None) if chat is not None else None
+                chat_id = getattr(chat, "id", None) if chat is not None else None
+                is_public_channel = bool(chat is not None and (
+                    getattr(chat, "broadcast", False) or getattr(chat, "megagroup", False)
+                ))
+                if not chat_id or not is_public_channel:
+                    continue
+                dialog_entities[str(chat_id)] = chat
+                previous = sources.get(str(chat_id), {})
+                sources[str(chat_id)] = {
+                    "id": int(chat_id), "username": str(username or ""),
+                    "title": str(getattr(chat, "title", "") or username or chat_id),
+                    "last_seen": int(time.time()), "discovered_by": "owner_dialog",
+                    "added_at": previous.get("added_at", int(time.time())),
+                }
+        except Exception as exc:
+            print("[V2RAY FINDER DIALOG DISCOVERY]", type(exc).__name__, str(exc)[:180])
         cfg["sources"] = sorted(sources.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:300]
         collected = []
-        # Rotate a bounded batch to reduce Telegram load and respect rate limits.
-        batch = cfg["sources"][:60]
+        # Rotate through all saved and joined public channels over successive scans.
+        all_sources = cfg["sources"]
+        if all_sources:
+            cursor = int(cfg.get("source_cursor", 0) or 0) % len(all_sources)
+            batch = (all_sources + all_sources)[cursor:cursor + min(60, len(all_sources))]
+            cfg["source_cursor"] = (cursor + len(batch)) % len(all_sources)
+        else:
+            batch = []
         for src in batch:
             try:
-                async for msg in owner.iter_messages("@" + str(src["username"]).lstrip("@"), limit=50):
-                    collected.extend(self._extract(getattr(msg, "message", ""), "t.me/" + src["username"]))
+                username = str(src.get("username") or "").lstrip("@")
+                peer = ("@" + username) if username else dialog_entities.get(str(src.get("id")))
+                if peer is None:
+                    continue
+                source_label = ("t.me/" + username) if username else str(src.get("title") or "private channel")
+                async for msg in owner.iter_messages(peer, limit=50):
+                    collected.extend(self._extract(getattr(msg, "message", ""), source_label))
                     for entity in getattr(msg, "entities", []) or []:
                         if getattr(entity, "url", None):
-                            collected.extend(self._extract(entity.url, "t.me/" + src["username"]))
+                            collected.extend(self._extract(entity.url, source_label))
             except Exception as exc:
                 if "FloodWait" in type(exc).__name__:
                     print("[V2RAY FINDER CHANNEL FLOOD WAIT]", getattr(exc, "seconds", "unknown")); break
@@ -1449,12 +1507,11 @@ def proxy_settings_panel(engine):
     rows = [
         [Button.inline("۱ دقیقه", data=b"proxy_interval:60"), Button.inline("۵ دقیقه", data=b"proxy_interval:300"), Button.inline("۱۰ دقیقه", data=b"proxy_interval:600")],
         [Button.inline("۱۵ دقیقه", data=b"proxy_interval:900"), Button.inline("۳۰ دقیقه", data=b"proxy_interval:1800"), Button.inline("۱ ساعت", data=b"proxy_interval:3600")],
-        [Button.inline("🔔 اعلان روشن" if not cfg["notify"] else "🔕 اعلان خاموش", data=b"proxy_notify")],
         [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")],
     ]
     text = ("⚙️ <b>تنظیمات ServiceWatch</b>\n━━━━━━━━━━━━━━━━━━\n"
             f"فاصله بررسی: هر {cfg['interval'] // 60} دقیقه\n"
-            f"اعلان تغییر وضعیت: {'فعال' if cfg['notify'] else 'غیرفعال'}\n"
+            "اعلان تغییر وضعیت به پیوی مالک ارسال نمی‌شود.\n"
             "وب‌سایت‌ها با درخواست HTTP و کانال‌های تلگرام با بررسی دسترسی و آخرین پیام پایش می‌شوند.")
     return text, rows
 
@@ -1800,6 +1857,32 @@ def proxy_group_detail_panel(engine, peer_id):
     return text, rows
 
 
+def proxy_footer_panel(engine):
+    cfg = engine.cfg()
+    footer = cfg.setdefault("publish_footer", {})
+    footer.setdefault("bot_enabled", True)
+    footer.setdefault("owner_enabled", True)
+    footer.setdefault("extra_ids", [])
+    lines = ["🪪 <b>شناسه‌های زیر پیام انتشار</b>", "━━━━━━━━━━━━━━━━━━━━━━",
+             f"🤖 شناسه بات: {'🟢 روشن' if footer.get('bot_enabled', True) else '⚪ خاموش'}",
+             f"👑 شناسه مالک: {'🟢 روشن' if footer.get('owner_enabled', True) else '⚪ خاموش'}", ""]
+    rows = [
+        [Button.inline("🤖 روشن/خاموش شناسه بات", data=b"proxy_footer_toggle:bot")],
+        [Button.inline("👑 روشن/خاموش شناسه مالک", data=b"proxy_footer_toggle:owner")],
+    ]
+    for index, entry in enumerate(footer.get("extra_ids", [])[:15]):
+        value = str(entry.get("value", ""))
+        enabled = bool(entry.get("enabled", True))
+        lines.append(f"{index+1}. {'🟢' if enabled else '⚪'} {html.escape(value)}")
+        rows.append([Button.inline(f"{'🟢' if enabled else '⚪'} {value[:28]}", data=f"proxy_footer_toggle:{index}".encode()),
+                     Button.inline("🗑", data=f"proxy_footer_remove:{index}".encode())])
+    if not footer.get("extra_ids"):
+        lines.append("شناسه اضافی ثبت نشده است.")
+    rows.extend([[Button.inline("➕ افزودن شناسه", data=b"proxy_footer_add")],
+                 [Button.inline("⬅️ بازگشت به انتشار", data=b"proxy_publish")]])
+    return "\n".join(lines), rows
+
+
 def proxy_publish_panel(engine):
     cfg = engine.cfg()
     mode_labels = {"owner": "فقط پیوی مالک", "targets": "فقط کانال‌ها و گروه‌ها", "both": "پیوی مالک + کانال‌ها و گروه‌ها"}
@@ -1821,6 +1904,7 @@ def proxy_publish_panel(engine):
         [Button.inline("👤 فقط پیوی مالک", data=b"proxy_publish_mode:owner"), Button.inline("👥 فقط کانال/گروه", data=b"proxy_publish_mode:targets")],
         [Button.inline("🔁 پیوی + کانال/گروه", data=b"proxy_publish_mode:both")],
         [Button.inline("🗂 مدیریت گروه‌ها و کانال‌ها", data=b"proxy_groups")],
+        [Button.inline("🪪 تنظیم شناسه‌های زیر پیام", data=b"proxy_footer")],
         [Button.inline("➕ افزودن مقصد انتشار دستی", data=b"proxy_publish_add")],
     ]
     for i, item in enumerate(targets[:30]):
@@ -1837,21 +1921,83 @@ def proxy_publish_panel(engine):
 async def proxy_owner_callback(event, user_id, action, argument, engine, state, owner_id, flows, clear_flow, show, save_state):
     if action == "proxy_copy_report":
         copy_text = str(engine.cfg().get("last_copy_report") or "گزارش قابل کپی هنوز تولید نشده است.")
-        # Send as plain text in bounded chunks so users can select/copy it.
-        for offset in range(0, len(copy_text), 3800):
-            await event.respond(copy_text[offset:offset+3800])
+        try:
+            for offset in range(0, len(copy_text), 3800):
+                await engine.bot.send_message(user_id, copy_text[offset:offset+3800])
+        except Exception:
+            await event.answer("برای دریافت متن در پیوی، ابتدا ربات را Start کن.", alert=True)
+        return None
+    if action == "v2ray_copy_one":
+        try:
+            index = int(argument)
+            items = V2RAYFINDER.cfg().get("last_copy_config_items", []) if V2RAYFINDER else []
+            uri = str(items[index]) if 0 <= index < len(items) else ""
+        except (TypeError, ValueError, IndexError):
+            uri = ""
+        if not uri:
+            await event.answer("این کانفیگ دیگر در فهرست کپی نیست؛ گزارش تازه‌ای منتشر کن.", alert=True)
+            return None
+        try:
+            for offset in range(0, len(uri), 3500):
+                chunk = uri[offset:offset+3500]
+                prefix = "📋 کانفیگ انتخاب‌شده:\n" if offset == 0 else "ادامه کانفیگ:\n"
+                await engine.bot.send_message(user_id, prefix + "<code>" + html.escape(chunk) + "</code>", parse_mode="html", link_preview=False)
+        except Exception:
+            await event.answer("برای دریافت کانفیگ در پیوی، ابتدا ربات را Start کن.", alert=True)
         return None
     if action == "v2ray_copy_configs":
         copy_text = str(V2RAYFINDER.cfg().get("last_copy_configs") or "") if V2RAYFINDER else ""
         if not copy_text:
-            await event.respond("در این نوبت کانفیگی برای کپی وجود ندارد.")
+            await event.answer("در این نوبت کانفیگی برای کپی وجود ندارد.", alert=True)
             return None
-        for offset in range(0, len(copy_text), 3800):
-            await event.respond(copy_text[offset:offset+3800])
+        try:
+            for offset in range(0, len(copy_text), 3800):
+                await engine.bot.send_message(user_id, copy_text[offset:offset+3800])
+        except Exception:
+            await event.answer("برای دریافت کانفیگ‌ها در پیوی، ابتدا ربات را Start کن.", alert=True)
         return None
     if int(user_id) != int(owner_id):
         return "⛔ این قابلیت فقط در اختیار مالک اصلی ربات است."
     cfg = engine.cfg()
+    if action == "proxy_auto_global":
+        if PROXYFINDER is None:
+            return "Proxy Finder آماده نیست."
+        pfcfg = PROXYFINDER.cfg()
+        pfcfg["auto_connect_enabled"] = not pfcfg.get("auto_connect_enabled", False)
+        save_state()
+        result = await apply_auto_proxy_settings_to_accounts()
+        state_label = "روشن" if pfcfg["auto_connect_enabled"] else "خاموش"
+        await show(event,
+            f"🔌 اتصال خودکار سراسری {state_label} شد.\nاکانت‌های به‌روزرسانی‌شده: {result['applied']}\nخطاها: {result['failed']}\n\nهر کاربر باید اتصال خودکار را جداگانه در پنل سلف خودش روشن کند؛ پیش‌فرض همه خاموش است.",
+            [[Button.inline("⬅️ بازگشت به Proxy Finder", data=b"proxy_finder")]])
+        return None
+    if action == "proxy_footer":
+        text, rows = proxy_footer_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_footer_toggle":
+        footer = cfg.setdefault("publish_footer", {"bot_enabled": True, "owner_enabled": True, "extra_ids": []})
+        if argument == "bot":
+            footer["bot_enabled"] = not footer.get("bot_enabled", True)
+        elif argument == "owner":
+            footer["owner_enabled"] = not footer.get("owner_enabled", True)
+        else:
+            try: idx = int(argument)
+            except (TypeError, ValueError): return "شناسه نامعتبر است."
+            extras = footer.setdefault("extra_ids", [])
+            if not 0 <= idx < len(extras): return "این شناسه وجود ندارد."
+            extras[idx]["enabled"] = not extras[idx].get("enabled", True)
+        save_state()
+        text, rows = proxy_footer_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_footer_remove":
+        try: idx = int(argument)
+        except (TypeError, ValueError): return "شناسه نامعتبر است."
+        extras = cfg.setdefault("publish_footer", {}).setdefault("extra_ids", [])
+        if not 0 <= idx < len(extras): return "این شناسه وجود ندارد."
+        extras.pop(idx); save_state()
+        text, rows = proxy_footer_panel(engine); await show(event, "✅ شناسه حذف شد.\n\n" + text, rows); return None
+    if action == "proxy_footer_add":
+        await clear_flow(user_id); flows[user_id] = {"step": "proxy_footer_add_id"}
+        await event.respond("شناسه عددی کاربر یا آیدی عمومی مثل @username را بفرست.\nلغو: /cancel")
+        return None
     if action == "proxy_menu":
         text, rows = proxy_main_menu(engine); await show(event, text, rows); return None
     if action == "proxy_groups":
@@ -1933,6 +2079,7 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
                 f"اکانت جست‌وجو: {'🟢 اکانت مالک متصل' if owner_ready else '🔴 سشن مالک متصل نیست'}\n"
                 f"پروکسی‌های ذخیره‌شده: {len(results)}\nمنابع تلگرامی ذخیره‌شده: {len(cfgf.get('sources', []))}\n"
                 f"استخراج خودکار: هر {int(cfgf.get('scan_interval', 900)) // 60} دقیقه\nآخرین اجرا: {last}\n"
+                f"اتصال خودکار به سلف‌ها: {'🟢 فعال' if cfgf.get('auto_connect_enabled', False) else '⚪ خاموش'}\n"
                 "\nآزمایش فعلی، دسترسی TCP به میزبان و پورت را می‌سنجد؛ تضمین‌کنندهٔ کارکرد کامل پروتکل یا امنیت ارائه‌دهنده نیست.")
         if cfgf.get("last_error"):
             text += "\n\n⚠️ " + html.escape(cfgf["last_error"])
@@ -1940,6 +2087,7 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         rows = [[Button.inline("🔎 جست‌وجو و آزمایش منابع", data=b"proxy_finder_scan")],
                 [Button.inline("📚 نمایش کانال‌های ذخیره‌شده", data=b"proxy_finder_sources:0")],
                 [Button.inline("📋 نمایش ۱۵ نتیجه برتر", data=b"proxy_finder_results")],
+                [Button.inline("🔌 روشن/خاموش اتصال خودکار پروکسی به سلف‌ها", data=b"proxy_auto_global")],
                 [Button.inline("🚀 V2Ray Finder | کانفیگ‌یاب خودکار", data=b"v2ray_finder")],
                 [Button.inline("⚙️ تنظیمات انتشار گزارش", data=b"proxy_publish")],
                 [Button.inline("🧹 پاک‌کردن نتایج", data=b"proxy_finder_clear")],
@@ -2025,11 +2173,16 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
             return "ماژول کشف پروکسی آماده نیست."
         await event.answer("در حال جست‌وجو با اکانت مالک و آزمایش اتصال‌ها…", alert=False)
         result = await PROXYFINDER.scan()
+        if PROXYFINDER.cfg().get("auto_connect_enabled", False):
+            auto_result = await apply_auto_proxy_settings_to_accounts()
+            result["auto_proxy_applied"] = auto_result.get("applied", 0)
+            result["auto_proxy_failed"] = auto_result.get("failed", 0)
         save_state()
         cfgf = PROXYFINDER.cfg()
         note = ("⏳ یک جست‌وجوی دیگر در حال اجراست." if result.get("busy") else
                 f"✅ بررسی تمام شد\nموارد بررسی‌شده: {result.get('found', 0)}\nپاسخ‌گو از نظر TCP: {result.get('tested', 0)}\n"
-                f"از تلگرام: {result.get('telegram', 0)} | از وب: {result.get('web', 0)}\nکانال‌های ذخیره‌شده: {result.get('sources', len(cfgf.get('sources', [])))}")
+                f"از تلگرام: {result.get('telegram', 0)} | از وب: {result.get('web', 0)}\nکانال‌های ذخیره‌شده: {result.get('sources', len(cfgf.get('sources', [])))}\n"
+                f"اکانت‌های متصل‌شده با پروکسی: {result.get('auto_proxy_applied', 0)} | خطا: {result.get('auto_proxy_failed', 0)}")
         if cfgf.get("last_error"):
             note += "\n⚠️ " + html.escape(cfgf["last_error"])
         await show(event, note, [[Button.inline("📋 نتایج", data=b"proxy_finder_results")], [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
@@ -2245,6 +2398,10 @@ async def proxy_background_loop(engine, state, save_state):
                 try:
                     scan_result = await PROXYFINDER.scan()
                     print("[PROXY FINDER AUTO SCAN]", scan_result)
+                    if PROXYFINDER.cfg().get("auto_connect_enabled", False):
+                        auto_result = await apply_auto_proxy_settings_to_accounts()
+                        if auto_result.get("applied") or auto_result.get("failed"):
+                            print("[AUTO PROXY APPLY]", auto_result)
                 except Exception as exc:
                     print("[PROXY FINDER AUTO SCAN ERROR]", type(exc).__name__, str(exc)[:200])
                 pfcfg["last_auto_scan"] = int(time.time())
@@ -7368,32 +7525,238 @@ def load_account_state(account):
         CUR.reset(token)
 
 
+def _auto_proxy_candidate(account_id):
+    """Choose a recently TCP-verified proxy only when both master and account switches are ON."""
+    if PROXYFINDER is None:
+        return None
+    pfcfg = PROXYFINDER.cfg()
+    meta = accounts_meta.get(account_id, {})
+    if not pfcfg.get("auto_connect_enabled", False) or not meta.get("auto_proxy_enabled", False):
+        return None
+    candidates = []
+    for item in pfcfg.get("results", []):
+        if not isinstance(item, dict) or item.get("status") != "TCP_OK" or not item.get("host"):
+            continue
+        try:
+            port = int(item.get("port", 0) or 0)
+            latency = float(item.get("latency_ms") or 10**9)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= port <= 65535:
+            candidates.append((latency, item))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    candidates = [item for _, item in candidates]
+    opted = sorted(k for k, v in accounts_meta.items() if v.get("auto_proxy_enabled", False))
+    try:
+        slot = opted.index(account_id)
+    except ValueError:
+        slot = 0
+    return candidates[slot % len(candidates)]
+
+
+def _new_account_telegram_client(session_string, proxy_item=None):
+    kwargs = {}
+    if proxy_item:
+        host = str(proxy_item.get("host") or "")
+        port = int(proxy_item.get("port") or 0)
+        if not host or not (1 <= port <= 65535):
+            raise ValueError("اطلاعات پروکسی نامعتبر است.")
+        if str(proxy_item.get("type", "")).upper() == "MTPROTO":
+            mtproxy_module = getattr(connection, "tcpmtproxy", None)
+            mtproxy_class = getattr(mtproxy_module, "ConnectionTcpMTProxyRandomizedIntermediate", None)
+            if mtproxy_class is None:
+                raise RuntimeError("نسخه Telethon از MTProto proxy پشتیبانی لازم را ندارد.")
+            secret = str(proxy_item.get("secret") or "")
+            if not secret:
+                raise ValueError("Secret پروکسی MTProto خالی است.")
+            kwargs["connection"] = mtproxy_class
+            kwargs["proxy"] = (host, port, secret)
+        elif str(proxy_item.get("type", "")).upper() == "SOCKS5":
+            try:
+                import socks
+            except Exception as exc:
+                raise RuntimeError("کتابخانه PySocks نصب نیست؛ اتصال SOCKS5 ممکن نیست.") from exc
+            kwargs["proxy"] = (socks.SOCKS5, host, port, True,
+                               proxy_item.get("username") or None,
+                               proxy_item.get("password") or None)
+        else:
+            raise ValueError("نوع پروکسی برای اتصال سلف پشتیبانی نمی‌شود.")
+    return TelegramClient(StringSession(session_string), API_ID, API_HASH, **kwargs)
+
+
+async def configure_account_auto_proxy(account_id, enabled=None):
+    """Apply a user's explicit proxy preference by safely rebuilding only that account client."""
+    meta = accounts_meta.get(account_id)
+    if meta is None:
+        return {"ok": False, "message": "اکانت پیدا نشد."}
+    previous = bool(meta.get("auto_proxy_enabled", False))
+    if enabled is not None:
+        meta["auto_proxy_enabled"] = bool(enabled)
+    desired = bool(meta.get("auto_proxy_enabled", False))
+    global_enabled = bool(PROXYFINDER and PROXYFINDER.cfg().get("auto_connect_enabled", False))
+    proxy_item = _auto_proxy_candidate(account_id) if global_enabled and desired else None
+    if global_enabled and desired and proxy_item is None:
+        meta["auto_proxy_enabled"] = previous
+        return {"ok": False, "message": "پروکسی سالم و آزمایش‌شده‌ای موجود نیست؛ ابتدا جست‌وجو و تست را اجرا کن."}
+
+    account = accounts.get(account_id)
+    if account is None or account.client is None:
+        save_accounts_meta()
+        return {"ok": True, "message": "تنظیم ذخیره شد و هنگام اتصال بعدی اعمال می‌شود."}
+
+    new_fingerprint = PROXYFINDER.fingerprint(proxy_item) if proxy_item and PROXYFINDER else ""
+    current_fingerprint = str(meta.get("auto_proxy_fingerprint") or "")
+    if new_fingerprint == current_fingerprint and account.client.is_connected():
+        save_accounts_meta()
+        return {"ok": True, "message": "این پروکسی از قبل روی اکانت فعال است."}
+    if not proxy_item and not current_fingerprint and account.client.is_connected():
+        save_accounts_meta()
+        return {"ok": True, "message": "اکانت از قبل اتصال مستقیم دارد."}
+
+    old_client = account.client
+    try:
+        session_string = old_client.session.save()
+    except Exception as exc:
+        meta["auto_proxy_enabled"] = previous
+        return {"ok": False, "message": "ذخیره نشست فعلی ممکن نشد: " + type(exc).__name__}
+
+    pending_tasks = []
+    for group in (account.tasks, account.battle_tasks, account.energy_tasks,
+                  account.word_tasks, account.printshop_tasks):
+        pending_tasks.extend(t for t in group.values() if t and not t.done())
+    account.stop_tasks()
+    if pending_tasks:
+        await asyncio.gather(*pending_tasks, return_exceptions=True)
+    try:
+        await old_client.disconnect()
+    except Exception:
+        pass
+
+    account.handlers_attached = False
+    try:
+        new_client = _new_account_telegram_client(session_string, proxy_item)
+        await new_client.connect()
+        authorized = await new_client.is_user_authorized()
+        if not authorized:
+            raise RuntimeError("تلگرام نشست را روی اتصال جدید تأیید نکرد.")
+        account.client = new_client
+        account.authorized = True
+        meta["auto_proxy_fingerprint"] = new_fingerprint
+        meta["auto_proxy_last_error"] = ""
+        attach_handlers(account)
+        resume_account(account)
+        save_accounts_meta()
+        return {"ok": True, "message": ("پروکسی به اکانت وصل شد." if proxy_item else "اتصال مستقیم اکانت فعال شد.")}
+    except Exception as exc:
+        try:
+            if "new_client" in locals():
+                await new_client.disconnect()
+        except Exception:
+            pass
+        # Roll back to a direct connection so a bad public proxy cannot strand the session.
+        try:
+            direct_client = _new_account_telegram_client(session_string, None)
+            await direct_client.connect()
+            authorized = await direct_client.is_user_authorized()
+            account.client = direct_client
+            account.authorized = bool(authorized)
+            account.handlers_attached = False
+            if authorized:
+                attach_handlers(account)
+                resume_account(account)
+            meta["auto_proxy_fingerprint"] = ""
+            meta["auto_proxy_last_error"] = type(exc).__name__ + ": " + str(exc)[:180]
+            if proxy_item:
+                meta["auto_proxy_enabled"] = False
+            save_accounts_meta()
+            return {"ok": False, "message": "اتصال با پروکسی شکست خورد؛ اکانت به اتصال مستقیم برگشت. " + type(exc).__name__}
+        except Exception as rollback_exc:
+            account.authorized = False
+            meta["auto_proxy_fingerprint"] = ""
+            meta["auto_proxy_last_error"] = type(rollback_exc).__name__
+            meta["auto_proxy_enabled"] = False
+            save_accounts_meta()
+            return {"ok": False, "message": "پروکسی و بازگشت مستقیم هر دو شکست خوردند: " + type(rollback_exc).__name__}
+
+
+async def apply_auto_proxy_settings_to_accounts():
+    """Apply master switch changes and newly discovered proxies to opted-in accounts."""
+    result = {"applied": 0, "failed": 0}
+    if not PROXYFINDER:
+        return result
+    for account_id, meta in list(accounts_meta.items()):
+        account = accounts.get(account_id)
+        if account is None or not account.authorized:
+            continue
+        if not PROXYFINDER.cfg().get("auto_connect_enabled", False) or not meta.get("auto_proxy_enabled", False):
+            if meta.get("auto_proxy_fingerprint"):
+                outcome = await configure_account_auto_proxy(account_id, False)
+                # Preserve the user's preference when only the global switch is OFF.
+                if not PROXYFINDER.cfg().get("auto_connect_enabled", False):
+                    meta["auto_proxy_enabled"] = True
+                    save_accounts_meta()
+                if outcome.get("ok"): result["applied"] += 1
+                else: result["failed"] += 1
+            continue
+        candidate = _auto_proxy_candidate(account_id)
+        fingerprint = PROXYFINDER.fingerprint(candidate) if candidate else ""
+        if candidate and fingerprint != str(meta.get("auto_proxy_fingerprint") or ""):
+            outcome = await configure_account_auto_proxy(account_id, True)
+            if outcome.get("ok"): result["applied"] += 1
+            else: result["failed"] += 1
+    return result
+
+
 async def start_account(account_id, account_client=None):
 
+    proxy_item = None
+    session_string = None
     if account_client is None:
-
         session_string = await load_session_string(account_id)
-
-        account_client = TelegramClient(
-            StringSession(session_string),
-            API_ID,
-            API_HASH
-        )
+        proxy_item = _auto_proxy_candidate(account_id)
+        try:
+            account_client = _new_account_telegram_client(session_string, proxy_item)
+        except Exception as proxy_exc:
+            print("[AUTO PROXY CLIENT BUILD ERROR]", account_id, type(proxy_exc).__name__)
+            account_client = _new_account_telegram_client(session_string, None)
+            proxy_item = None
+            accounts_meta.get(account_id, {})["auto_proxy_enabled"] = False
+            save_accounts_meta()
 
     account = Account(account_id, account_client)
     accounts[account_id] = account
-
     load_account_state(account)
 
-    if not account.client.is_connected():
+    try:
+        if not account.client.is_connected():
+            await account.client.connect()
+    except Exception as connect_exc:
+        if proxy_item is None or session_string is None:
+            raise
+        print("[AUTO PROXY CONNECT ERROR]", account_id, type(connect_exc).__name__)
+        try:
+            await account.client.disconnect()
+        except Exception:
+            pass
+        account.client = _new_account_telegram_client(session_string, None)
         await account.client.connect()
+        accounts_meta.get(account_id, {})["auto_proxy_enabled"] = False
+        accounts_meta.get(account_id, {})["auto_proxy_fingerprint"] = ""
+        save_accounts_meta()
+        proxy_item = None
 
     account.authorized = await account.client.is_user_authorized()
-
     if account.authorized:
+        if proxy_item and PROXYFINDER:
+            accounts_meta.get(account_id, {})["auto_proxy_fingerprint"] = PROXYFINDER.fingerprint(proxy_item)
+            save_accounts_meta()
+        elif accounts_meta.get(account_id, {}).get("auto_proxy_fingerprint"):
+            accounts_meta.get(account_id, {})["auto_proxy_fingerprint"] = ""
+            save_accounts_meta()
         attach_handlers(account)
         resume_account(account)
-
     return account
 
 
@@ -8042,10 +8405,14 @@ def user_status_panel(user_id):
         "📊 وضعیت سلف تو\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"وضعیت: {status_text(account_id)}\n"
-        f"مدت باقی‌مانده: {remaining_text(meta)}"
+        f"مدت باقی‌مانده: {remaining_text(meta)}\n"
+        f"اتصال خودکار پروکسی: {'فعال' if meta.get('auto_proxy_enabled', False) else 'خاموش'}\n"
+        "⚠️ پروکسی عمومی شخص ثالث قابل اعتماد فرض نمی‌شود؛ فقط در صورت پذیرش این ریسک روشنش کن."
     )
 
+    proxy_on = bool(meta.get("auto_proxy_enabled", False))
     rows = [
+        [Button.inline("🔌 خاموش‌کردن اتصال خودکار پروکسی" if proxy_on else "🔌 روشن‌کردن اتصال خودکار پروکسی", data=f"myproxy_toggle:{account_id}".encode())],
         [Button.inline("🗑 حذف اکانت من", data=b"udel")],
         back_button()
     ]
@@ -9128,6 +9495,10 @@ def admin_menu(user_id=None):
     own_id = find_user_account(user_id) if user_id else None
     if own_id is not None:
         own_meta = accounts_meta[own_id]
+        rows.append([Button.inline(
+            "🔌 خاموش‌کردن اتصال خودکار پروکسی" if own_meta.get("auto_proxy_enabled", False) else "🔌 روشن‌کردن اتصال خودکار پروکسی",
+            data=f"myproxy_toggle:{own_id}".encode()
+        )])
         own_line = (
             f"\n👤 سلف متصل: {own_meta.get('name', '?')}\n"
             f"وضعیت: {status_text(own_id)}  ·  اعتبار: {remaining_text(own_meta)}\n"
@@ -9287,6 +9658,7 @@ def account_panel(account_id, role):
         f"نوع: {'مالک' if meta.get('kind', 'owner') == 'owner' else 'کاربر'}\n"
         f"وضعیت سلف: {status_text(account_id)}\n"
         f"مدت باقی‌مانده: {remaining_text(meta)}\n"
+        f"اتصال خودکار پروکسی: {'روشن' if meta.get('auto_proxy_enabled', False) else 'خاموش'}\n"
         f"پایان مدت: {end_text}\n"
         f"عملیات در حال اجرا: {running}"
     )
@@ -9300,6 +9672,7 @@ def account_panel(account_id, role):
     rows = [[Button.inline(toggle_label, data=f"tog:{account_id}".encode())]]
 
     if role == "owner":
+        rows.append([Button.inline("🔌 خاموش‌کردن اتصال خودکار پروکسی" if meta.get("auto_proxy_enabled", False) else "🔌 روشن‌کردن اتصال خودکار پروکسی", data=f"auto_proxy_toggle:{account_id}".encode())])
 
         rows.append([
             Button.inline("⏳ تنظیم مدت", data=f"days:{account_id}".encode()),
@@ -9609,7 +9982,9 @@ async def finish_login(event, user_id):
         "bot_user": user_id,
         "enabled": True,
         "expires_at": None,
-        "created": int(time.time())
+        "created": int(time.time()),
+        "auto_proxy_enabled": False,
+        "auto_proxy_fingerprint": ""
     }
 
     save_session_string(account_id, temporary.session.save())
@@ -10856,6 +11231,27 @@ async def attempt_code(event, user_id, code):
 async def dispatch_callback(event, user_id, action, argument):
 
     """اگر رشته‌ای برگرداند، به‌صورت هشدار به کاربر نشان داده می‌شود."""
+
+    if action in ("myproxy_toggle", "auto_proxy_toggle"):
+        account_id = str(argument or "")
+        meta = accounts_meta.get(account_id)
+        if meta is None:
+            return "اکانت پیدا نشد."
+        is_owner = int(user_id) == int(OWNER_ID) or role_of(user_id) == "owner"
+        is_self = int(meta.get("bot_user", -1) or -1) == int(user_id)
+        if not (is_owner or is_self):
+            return "⛔ فقط مالک یا صاحب همین اکانت می‌تواند این تنظیم را تغییر دهد."
+        desired = not bool(meta.get("auto_proxy_enabled", False))
+        if desired and (not PROXYFINDER or not PROXYFINDER.cfg().get("auto_connect_enabled", False)):
+            return "مالک باید ابتدا اتصال خودکار را از پنل Proxy Finder فعال کند."
+        outcome = await configure_account_auto_proxy(account_id, desired)
+        save_bot_state()
+        if is_owner:
+            text, rows = account_panel(account_id, "owner")
+        else:
+            text, rows = user_status_panel(user_id)
+        await show(event, ("✅ " if outcome.get("ok") else "⚠️ ") + outcome.get("message", "") + "\n\n" + text, rows)
+        return None
 
     if action.startswith(("proxy_", "v2ray_")):
         if PROXYHUNTER is None:
@@ -12655,6 +13051,31 @@ async def bot_message_handler(event):
             await event.respond("✅ کانال/گروه تلگرام برای پایش ثبت شد.\n\n" + panel_text, buttons=rows)
         except Exception as exc:
             await event.respond("❌ ربات به این کانال/گروه دسترسی ندارد یا شناسه معتبر نیست. برای مقصد خصوصی ابتدا ربات را عضو کن و دوباره تلاش کن.\nلغو: /cancel\n" + html.escape(type(exc).__name__))
+        return
+
+    if step == "proxy_footer_add_id":
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
+        value = text.strip()
+        if not (value.isdigit() or re.fullmatch(r"@[A-Za-z0-9_]{5,32}", value)):
+            await event.respond("شناسه باید عددی یا به‌شکل @username باشد. دوباره بفرست یا /cancel.")
+            return
+        cfg = PROXYHUNTER.cfg()
+        footer = cfg.setdefault("publish_footer", {"bot_enabled": True, "owner_enabled": True, "extra_ids": []})
+        extras = footer.setdefault("extra_ids", [])
+        if any(str(x.get("value", "")).lower() == value.lower() for x in extras if isinstance(x, dict)):
+            await event.respond("این شناسه قبلاً ثبت شده است.")
+            return
+        if len(extras) >= 15:
+            await event.respond("حداکثر ۱۵ شناسه اضافی می‌توانی ثبت کنی.")
+            return
+        extras.append({"value": value, "enabled": True})
+        save_bot_state()
+        await clear_flow(user_id)
+        panel_text, rows = proxy_footer_panel(PROXYHUNTER)
+        await event.respond("✅ شناسه اضافه شد.\n\n" + panel_text, buttons=rows, parse_mode="html")
         return
 
     if step == "proxyhunter_add_target":
