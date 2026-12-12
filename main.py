@@ -556,7 +556,7 @@ class ProxyHunter:
                         "kind": "group", "member_count": None, "first_seen": int(now), "last_seen": int(now),
                         "discovered_by": "legacy_target", "enabled": True, "owner_id": None,
                         "schedule_mode": "always", "start_time": "12:00", "end_time": "22:00",
-                        "interval_seconds": int(cfg.get("publish_interval", 3600)), "last_publish": 0,
+                        "interval_seconds": int(cfg.get("publish_interval", 600)), "interval_custom": False, "last_publish": 0,
                         "last_pinned_id": None, "activity_paused": False, "activity_day": "",
                         "activity_count": 0, "previous_day_count": None, "activity_limit_exempt": False,
                     }
@@ -565,11 +565,16 @@ class ProxyHunter:
                 # versions could leave enabled=False in the registry after a restore.
                 row["enabled"] = True
                 activity_exempt = bool(row.get("activity_limit_exempt", False))
-                if row.get("activity_paused") and not activity_exempt:
+                # Manual "publish now" is an explicit owner action: bypass local
+                # activity pause and schedule window, but never Telegram permissions.
+                if not force and row.get("activity_paused") and not activity_exempt:
                     continue
-                if not group_schedule_active(row, now, timezone_name):
+                if not force and not group_schedule_active(row, now, timezone_name):
                     continue
-                interval = max(60, min(86400, int(row.get("interval_seconds", cfg.get("publish_interval", 3600)) or 3600)))
+                stored_interval = int(row.get("interval_seconds", 0) or 0)
+                legacy_custom = stored_interval not in (0, 3600) and "interval_custom" not in row
+                use_custom = bool(row.get("interval_custom", False) or legacy_custom)
+                interval = max(60, min(86400, stored_interval if use_custom and stored_interval else int(cfg.get("publish_interval", 600))))
                 if not force and now - float(row.get("last_publish", 0) or 0) < interval:
                     continue
                 destinations.append({"peer_id": peer_id, "title": row.get("title") or target.get("title") or str(peer_id), "may_pin": True, "row": row})
@@ -713,6 +718,7 @@ class ProxyHunter:
                     "proxies_included": 0, "destinations_due": len(destinations)}
 
         sent = failed = pinned = chunks_sent = 0
+        publish_errors = []
         configs_delivered = proxies_delivered = False
         for destination in destinations:
             peer_id = int(destination["peer_id"])
@@ -729,6 +735,7 @@ class ProxyHunter:
                     chunks_sent += 1
                     configs_delivered = True
                 except Exception as exc:
+                    publish_errors.append({"peer_id": peer_id, "kind": "config", "error": f"{type(exc).__name__}: {str(exc)[:160]}"})
                     print("[SERVICEWATCH CONFIG PUBLISH ERROR]", peer_id, title, type(exc).__name__, str(exc)[:300])
 
             if included_proxy_items:
@@ -739,6 +746,7 @@ class ProxyHunter:
                     chunks_sent += 1
                     proxies_delivered = True
                 except Exception as exc:
+                    publish_errors.append({"peer_id": peer_id, "kind": "proxy", "error": f"{type(exc).__name__}: {str(exc)[:160]}"})
                     print("[SERVICEWATCH PROXY PUBLISH ERROR]", peer_id, title, type(exc).__name__, str(exc)[:300])
 
             if destination_sent:
@@ -771,7 +779,7 @@ class ProxyHunter:
         return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None,
                 "chunks": chunks_sent, "configs_included": len(included_config_items),
                 "proxy_tested": proxy_tested, "proxies_included": len(included_proxy_items),
-                "destinations_due": len(destinations)}
+                "destinations_due": len(destinations), "errors": publish_errors[:10]}
 
     @staticmethod
     def _proxy_connection_link(item):
@@ -856,10 +864,13 @@ class ProxyFinder:
 
     def mark_published(self, items):
         cfg = self.cfg()
-        seen = set(cfg.get("published_keys", []))
+        keys = list(cfg.get("published_keys", []))
         for item in items:
-            seen.add(self.fingerprint(item))
-        cfg["published_keys"] = list(seen)
+            key = self.fingerprint(item)
+            if key:
+                keys = [old for old in keys if old != key]
+                keys.append(key)
+        cfg["published_keys"] = keys[-50:]
 
     @staticmethod
     def _extract(text):
@@ -1068,19 +1079,22 @@ class ProxyFinder:
         return "tg://socks?" + urllib.parse.urlencode(query)
 
     async def retest_best(self, limit=15):
-        """Re-test stored candidates and return the fastest not-yet-published proxies."""
+        """Re-test a bounded pool; rotate away from recently published items when possible."""
         cfg = self.cfg()
         if self.lock.locked():
             return [], {"busy": True, "tested": 0}
         candidates = list(cfg.get("results", []))
-        if not candidates or not any(self.fingerprint(x) not in set(cfg.get("published_keys", [])) for x in candidates):
+        if not candidates:
             scan_result = await self.scan()
             if scan_result.get("busy"):
                 return [], {"busy": True, "tested": 0}
             cfg = self.cfg()
             candidates = list(cfg.get("results", []))
-        published = set(cfg.get("published_keys", []))
-        candidates = [x for x in candidates if self.fingerprint(x) not in published]
+        # Test a bounded pool of the best-known candidates, including previously
+        # published ones. A lifetime blacklist otherwise eventually prevents all
+        # future scheduled reports when the public proxy pool stops changing.
+        candidates.sort(key=lambda x: float(x.get("latency_ms") or 10**9))
+        candidates = candidates[:max(50, min(200, int(limit) * 10))]
         semaphore = asyncio.Semaphore(25)
 
         async def guarded_test(item):
@@ -1090,11 +1104,16 @@ class ProxyFinder:
         tested = await asyncio.gather(*(guarded_test(item) for item in candidates), return_exceptions=True)
         valid = [x for x in tested if isinstance(x, dict)]
         valid.sort(key=lambda x: float(x.get("latency_ms", 10**9)))
-        best = valid[:max(1, min(15, int(limit)))]
-        # Keep all current candidates, including previously published ones, for dedupe history.
+        recent = set(cfg.get("published_keys", [])[-50:])
+        fresh = [x for x in valid if self.fingerprint(x) not in recent]
+        count = max(1, min(15, int(limit)))
+        # Prefer unseen/recently-unpublished proxies, but fall back to the best
+        # reachable entries instead of silently disabling publication forever.
+        fresh_keys = {self.fingerprint(x) for x in fresh}
+        best = (fresh + [x for x in valid if self.fingerprint(x) not in fresh_keys])[:count]
         by_key = {self.fingerprint(x): x for x in cfg.get("results", [])}
         by_key.update({self.fingerprint(x): x for x in valid})
-        cfg["results"] = sorted(by_key.values(), key=lambda x: float(x.get("latency_ms", 10**9)))[:500]
+        cfg["results"] = sorted(by_key.values(), key=lambda x: float(x.get("latency_ms") or 10**9))[:500]
         cfg["last_retest"] = int(time.time())
         return best, {"busy": False, "tested": len(candidates), "available": len(valid)}
 
@@ -1438,15 +1457,22 @@ class V2RayFinder:
         return result
 
     def best_unpublished(self, limit=5):
-        cfg = self.cfg(); published = set(cfg.get("published_keys", []))
-        rows = [x for x in cfg["results"] if x.get("status") == "TCP_OK" and x.get("fingerprint") not in published]
+        cfg = self.cfg()
+        recent = set(cfg.get("published_keys", [])[-50:])
+        rows = [x for x in cfg["results"] if x.get("status") == "TCP_OK"]
         rows.sort(key=lambda x: float(x.get("latency_ms") or 999999))
-        return rows[:max(1, min(5, int(limit)))]
+        fresh = [x for x in rows if x.get("fingerprint") not in recent]
+        return (fresh or rows)[:max(1, min(10, int(limit)))]
 
     def mark_published(self, items):
-        cfg = self.cfg(); keys = set(cfg.get("published_keys", []))
-        keys.update(x.get("fingerprint") for x in items if x.get("fingerprint"))
-        cfg["published_keys"] = list(keys)[-2000:]
+        cfg = self.cfg()
+        keys = list(cfg.get("published_keys", []))
+        for item in items:
+            key = item.get("fingerprint")
+            if key:
+                keys = [old for old in keys if old != key]
+                keys.append(key)
+        cfg["published_keys"] = keys[-50:]
 
 
 V2RAYFINDER = None
@@ -1582,7 +1608,8 @@ def register_managed_chat(chat, source="update"):
         "schedule_mode": old.get("schedule_mode", "always"),
         "start_time": old.get("start_time", "12:00"),
         "end_time": old.get("end_time", "22:00"),
-        "interval_seconds": int(old.get("interval_seconds", 3600)),
+        "interval_seconds": int(old.get("interval_seconds", cfg.get("publish_interval", 600))),
+        "interval_custom": bool(old.get("interval_custom", False)),
         "last_publish": float(old.get("last_publish", 0) or 0),
         "last_pinned_id": old.get("last_pinned_id"),
         "activity_paused": bool(old.get("activity_paused", False)),
@@ -1870,7 +1897,9 @@ def proxy_group_detail_panel(engine, peer_id):
     state = "🟢 روشن" if row.get("enabled") else "🔴 خاموش"
     membership = "🟢 بات عضو است" if row.get("membership_status", "member") == "member" else "🔴 بات دیگر عضو نیست"
     schedule = "همیشه" if row.get("schedule_mode", "always") == "always" else f"روزانه {row.get('start_time','12:00')} تا {row.get('end_time','22:00')}"
-    interval = max(60, int(row.get("interval_seconds", 3600)))
+    stored_interval = int(row.get("interval_seconds", 0) or 0)
+    legacy_custom = stored_interval not in (0, 3600) and "interval_custom" not in row
+    interval = max(60, stored_interval if (row.get("interval_custom") or legacy_custom) and stored_interval else int(engine.cfg().get("publish_interval", 600)))
     owner = row.get("owner_id") or "ثبت نشده"
     members = row.get("member_count") if row.get("member_count") is not None else "نامشخص"
     text = (f"⚙️ <b>{html.escape(str(row.get('title') or peer_id))}</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -1926,8 +1955,8 @@ def _publish_target_schedule_status(cfg, target, now=None):
     except (TypeError, ValueError):
         return False
     row = cfg.get("managed_chats", {}).get(str(peer_id), {})
-    if not row.get("enabled", True):
-        return False
+    # The selected publish_targets list is authoritative. Legacy registry rows
+    # can retain enabled=False after a restore even though the destination is selected.
     if row.get("activity_paused") and not row.get("activity_limit_exempt", False):
         return False
     return group_schedule_active(row, now, str(cfg.get("group_timezone", "Asia/Tehran")))
@@ -2414,8 +2443,23 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         elif result.get("reason") == "report_too_long": note = "⚠️ گزارش از محدودیت یک پیام تلگرام بیشتر شد؛ تعداد منابع پایش را کمتر کن."
         elif result.get("reason") == "no_destinations": note = "⚠️ مقصدی برای انتشار انتخاب نشده است."
         elif result.get("reason") == "not_due": note = "⏱ در حال حاضر هیچ مقصد فعالی در زمان‌بندی انتشار نیست."
-        elif result.get("reason") == "no_new_items": note = "ℹ️ مورد جدیدی برای انتشار پیدا نشد؛ پیام تکراری ارسال نشد."
-        else: note = f"✅ مقصدهای ارسال موفق: {result['sent']}\n📨 پیام‌های ارسال‌شده: {result.get('chunks', 0)}\n📌 سنجاق موفق: {result['pinned']}\n⚠️ ارسال ناموفق: {result['failed']}"
+        elif result.get("reason") == "no_new_items":
+            note = ("⚠️ هیچ پروکسی یا کانفیگ پاسخ‌گوی قابل انتشار پیدا نشد؛ بنابراین پیامی ارسال نشد.\n"
+                    f"مقصدهای واجد شرایط: {result.get('destinations_due', 0)}\n"
+                    f"پروکسی‌های آزمایش‌شده: {result.get('proxy_tested', 0)}\n"
+                    f"کانفیگ‌های آماده: {result.get('configs_included', 0)} | پروکسی‌های آماده: {result.get('proxies_included', 0)}\n"
+                    "ابتدا از بخش Proxy Finder گزینه «جست‌وجو و آزمایش منابع» را اجرا کن.")
+        else:
+            note = (f"✅ مقصدهای ارسال موفق: {result['sent']}\n📨 پیام‌های ارسال‌شده: {result.get('chunks', 0)}\n"
+                    f"📌 سنجاق موفق: {result['pinned']}\n⚠️ ارسال ناموفق: {result['failed']}\n"
+                    f"📍 مقصدهای واجد شرایط: {result.get('destinations_due', 0)}\n"
+                    f"🧩 کانفیگ‌ها: {result.get('configs_included', 0)} | پروکسی‌ها: {result.get('proxies_included', 0)}\n"
+                    f"🧪 پروکسی‌های آزمایش‌شده: {result.get('proxy_tested', 0)}")
+            if result.get("errors"):
+                note += "\n\n<b>جزئیات خطا:</b>\n" + "\n".join(
+                    f"• <code>{html.escape(str(item.get('peer_id')))}</code> — {html.escape(str(item.get('error', 'خطا'))[:220])}"
+                    for item in result["errors"][:5]
+                )
         await show(event, note + "\n\n" + text, rows); return None
     if action == "proxy_settings":
         text, rows = proxy_settings_panel(engine); await show(event, text, rows); return None
@@ -2473,7 +2517,7 @@ async def proxy_background_loop(engine, state, save_state):
         if cfg.get("publish_enabled"):
             try:
                 result = await engine.publish_best()
-                if result.get("sent") or result.get("failed"):
+                if result.get("sent") or result.get("failed") or result.get("reason") not in (None, "not_due"):
                     print("[SERVICEWATCH PUBLISH]", result)
             except Exception as exc:
                 print("[SERVICEWATCH PUBLISH ERROR]", type(exc).__name__, str(exc)[:180])
@@ -13445,7 +13489,8 @@ async def bot_message_handler(event):
                 await event.respond("❌ فاصله باید بین ۱ تا ۱۴۴۰ دقیقه باشد.")
                 return
             row["interval_seconds"] = int(digits) * 60
-            success = f"✅ فاصله انتشار روی {digits} دقیقه تنظیم شد."
+            row["interval_custom"] = True
+            success = f"✅ فاصله اختصاصی انتشار روی {digits} دقیقه تنظیم شد."
         save_bot_state()
         await clear_flow(user_id)
         panel_text, rows = proxy_group_detail_panel(PROXYHUNTER, peer_id)
