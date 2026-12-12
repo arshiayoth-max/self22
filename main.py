@@ -104,10 +104,20 @@ def proxy_config(state):
     cfg.setdefault("group_timezone", "Asia/Tehran")
     cfg.setdefault("activity_pause_below", 20)
     cfg.setdefault("activity_resume_at", 50)
-    cfg["publish_targets"] = [
-        x for x in cfg.get("publish_targets", [])
-        if isinstance(x, dict) and str(x.get("peer_id", "")).lstrip("-").isdigit()
-    ][:30]
+    normalized_targets = []
+    seen_target_ids = set()
+    for target in cfg.get("publish_targets", []):
+        if not isinstance(target, dict) or not str(target.get("peer_id", "")).lstrip("-").isdigit():
+            continue
+        peer_id = int(target["peer_id"])
+        if peer_id in seen_target_ids:
+            continue
+        seen_target_ids.add(peer_id)
+        target["peer_id"] = peer_id
+        normalized_targets.append(target)
+        if len(normalized_targets) >= 30:
+            break
+    cfg["publish_targets"] = normalized_targets
     if cfg.get("publish_mode") not in ("owner", "targets", "both"):
         cfg["publish_mode"] = "owner"
     cfg["notify"] = bool(cfg.get("notify", True))
@@ -147,6 +157,8 @@ class ProxyHunter:
         self.db_path = data_dir / "servicewatch.sqlite3"
         self.state, self.bot, self.owner_id = state, bot, int(owner_id)
         self.lock = asyncio.Lock()
+        # One shared lock prevents scheduled and manual publication runs from overlapping.
+        self.publish_lock = asyncio.Lock()
         con = sqlite3.connect(str(self.db_path), timeout=15)
         try:
             con.execute("PRAGMA journal_mode=WAL")
@@ -510,6 +522,11 @@ class ProxyHunter:
         return "\n".join(lines), []
 
     async def publish_best(self, force=False):
+        """Serialize manual and scheduled publication to prevent duplicate sends."""
+        async with self.publish_lock:
+            return await self._publish_best_locked(force=force)
+
+    async def _publish_best_locked(self, force=False):
         """Publish two messages per destination: V2Ray configs, then Telegram proxies."""
         cfg = self.cfg()
         now = time.time()
@@ -522,11 +539,16 @@ class ProxyHunter:
                 destinations.append({"peer_id": self.owner_id, "title": "پیوی مالک", "may_pin": False, "row": None})
         if mode in ("targets", "both"):
             registry = cfg.setdefault("managed_chats", {})
+            seen_peer_ids = set()
             for target in cfg.get("publish_targets", []):
                 try:
                     peer_id = int(target["peer_id"])
                 except Exception:
                     continue
+                # Duplicate entries in legacy state must never create duplicate sends.
+                if peer_id in seen_peer_ids:
+                    continue
+                seen_peer_ids.add(peer_id)
                 row = registry.get(str(peer_id))
                 if row is None:
                     row = {
@@ -536,10 +558,14 @@ class ProxyHunter:
                         "schedule_mode": "always", "start_time": "12:00", "end_time": "22:00",
                         "interval_seconds": int(cfg.get("publish_interval", 3600)), "last_publish": 0,
                         "last_pinned_id": None, "activity_paused": False, "activity_day": "",
-                        "activity_count": 0, "previous_day_count": None,
+                        "activity_count": 0, "previous_day_count": None, "activity_limit_exempt": False,
                     }
                     registry[str(peer_id)] = row
-                if not row.get("enabled", True) or row.get("activity_paused"):
+                # publish_targets is the selected-destination source of truth. Older
+                # versions could leave enabled=False in the registry after a restore.
+                row["enabled"] = True
+                activity_exempt = bool(row.get("activity_limit_exempt", False))
+                if row.get("activity_paused") and not activity_exempt:
                     continue
                 if not group_schedule_active(row, now, timezone_name):
                     continue
@@ -1560,6 +1586,7 @@ def register_managed_chat(chat, source="update"):
         "last_publish": float(old.get("last_publish", 0) or 0),
         "last_pinned_id": old.get("last_pinned_id"),
         "activity_paused": bool(old.get("activity_paused", False)),
+        "activity_limit_exempt": bool(old.get("activity_limit_exempt", False)),
         "activity_day": old.get("activity_day", ""),
         "activity_count": int(old.get("activity_count", 0) or 0),
         "previous_day_count": old.get("previous_day_count"),
@@ -1653,6 +1680,11 @@ async def record_group_activity(event):
         row = register_managed_chat(chat, source="group_message")
         if not row or row.get("kind") != "group":
             return
+        if row.get("activity_limit_exempt"):
+            if row.get("activity_paused"):
+                row["activity_paused"] = False
+                save_bot_state()
+            return
         if getattr(event, "out", False) or getattr(event.message, "action", None):
             return
         try:
@@ -1695,6 +1727,10 @@ async def evaluate_group_activity():
     cfg = PROXYHUNTER.cfg()
     today = _activity_local_day()
     for row in list(cfg.get("managed_chats", {}).values()):
+        if row.get("activity_limit_exempt"):
+            if row.get("activity_paused"):
+                row["activity_paused"] = False
+            continue
         previous_day = str(row.get("activity_day") or "")
         if previous_day and previous_day != today and not row.get("activity_paused"):
             yesterday_count = int(row.get("activity_count", 0) or 0)
@@ -1841,8 +1877,8 @@ def proxy_group_detail_panel(engine, peer_id):
             f"شناسه: <code>{peer_id}</code>\nنوع: {'کانال' if row.get('kind') == 'channel' else 'گروه'}\n"
             f"اعضا: <b>{members}</b>\nوضعیت عضویت: {membership}\nوضعیت انتشار: {state}\nمالک ثبت‌شده: <code>{owner}</code>\n"
             f"زمان فعالیت: <b>{schedule}</b>\nفاصله انتشار: <b>{interval//60} دقیقه</b>\n"
-            f"فعالیت روزانه: {'متوقف تا رسیدن به ۵۰ پیام' if row.get('activity_paused') else 'عادی'}\n\n"
-            "قانون فعالیت گروه: کمتر از ۲۰ پیام در روز = توقف؛ رسیدن به ۵۰ پیام در یک روز = فعال‌سازی مجدد.")
+            f"فعالیت روزانه: {'معاف از محدودیت پیام' if row.get('activity_limit_exempt') else ('متوقف تا رسیدن به ۵۰ پیام' if row.get('activity_paused') else 'عادی')}\n\n"
+            "قانون پیش‌فرض: کمتر از ۲۰ پیام در روز = توقف؛ رسیدن به ۵۰ پیام = فعال‌سازی مجدد. برای گروه مالک می‌توان این محدودیت را خاموش کرد.")
     rows = [
         [Button.inline("🟢 روشن" if not row.get("enabled") else "🔴 خاموش", data=f"proxy_group_toggle:{peer_id}".encode())],
         [Button.inline("♾ همیشه فعال", data=f"proxy_group_schedule:{peer_id}:always".encode()),
@@ -1851,6 +1887,7 @@ def proxy_group_detail_panel(engine, peer_id):
          Button.inline("🕙 پایان بازه", data=f"proxy_group_end:{peer_id}".encode())],
         [Button.inline("⏱ فاصله انتشار", data=f"proxy_group_interval:{peer_id}".encode())],
         [Button.inline("👤 ثبت آیدی مالک گروه", data=f"proxy_group_owner:{peer_id}".encode())],
+        [Button.inline("🏠 گروه مالک: بدون محدودیت پیام" if not row.get("activity_limit_exempt") else "🔔 بازگرداندن محدودیت پیام", data=f"proxy_group_activity_exempt:{peer_id}".encode())],
         [Button.inline("🔄 به‌روزرسانی تعداد اعضا", data=f"proxy_group_refresh:{peer_id}".encode())],
         [Button.inline("⬅️ فهرست گروه‌ها", data=b"proxy_groups")],
     ]
@@ -1883,6 +1920,19 @@ def proxy_footer_panel(engine):
     return "\n".join(lines), rows
 
 
+def _publish_target_schedule_status(cfg, target, now=None):
+    try:
+        peer_id = int(target.get("peer_id", 0))
+    except (TypeError, ValueError):
+        return False
+    row = cfg.get("managed_chats", {}).get(str(peer_id), {})
+    if not row.get("enabled", True):
+        return False
+    if row.get("activity_paused") and not row.get("activity_limit_exempt", False):
+        return False
+    return group_schedule_active(row, now, str(cfg.get("group_timezone", "Asia/Tehran")))
+
+
 def proxy_publish_panel(engine):
     cfg = engine.cfg()
     mode_labels = {"owner": "فقط پیوی مالک", "targets": "فقط کانال‌ها و گروه‌ها", "both": "پیوی مالک + کانال‌ها و گروه‌ها"}
@@ -1891,7 +1941,7 @@ def proxy_publish_panel(engine):
              f"وضعیت انتشار: {'🟢 فعال' if cfg['publish_enabled'] else '🔴 غیرفعال'}",
              f"فاصله انتشار: هر {cfg['publish_interval'] // 60} دقیقه",
              f"محل انتشار: {mode_labels.get(cfg['publish_mode'], cfg['publish_mode'])}",
-             f"تعداد مقصدها: {len(targets)}",
+             f"تعداد مقصدها: {len(targets)} | فعال در این لحظه: {sum(1 for x in targets if _publish_target_schedule_status(cfg, x))}",
              "پروکسی‌های گزارش: حداکثر ۱۰ مورد برتر با آزمایش مجدد قبل از هر انتشار",
              "", "<b>مقصدهای ثبت‌شده:</b>"]
     if targets:
@@ -2045,6 +2095,18 @@ async def proxy_owner_callback(event, user_id, action, argument, engine, state, 
         state["servicewatch"] = cfg; save_state()
         text, rows = proxy_group_detail_panel(engine, peer_id)
         await show(event, "✅ زمان‌بندی ذخیره شد.\n\n" + text, rows); return None
+    if action == "proxy_group_activity_exempt":
+        try: peer_id = int(argument)
+        except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
+        row = _group_record(cfg, peer_id)
+        if not row: return "گروه در فهرست نیست."
+        row["activity_limit_exempt"] = not bool(row.get("activity_limit_exempt", False))
+        if row["activity_limit_exempt"]:
+            row["activity_paused"] = False
+        state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_group_detail_panel(engine, peer_id)
+        status = "این گروه به حالت گروه مالک تنظیم شد؛ محدودیت حداقل پیام و توقف کم‌فعالیتی برایش اعمال نمی‌شود." if row["activity_limit_exempt"] else "این گروه از حالت مالک خارج شد و محدودیت فعالیت روزانه دوباره اعمال می‌شود."
+        await show(event, "✅ " + status + "\n\n" + text, rows); return None
     if action in ("proxy_group_start", "proxy_group_end", "proxy_group_owner", "proxy_group_interval"):
         try: peer_id = int(argument)
         except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
