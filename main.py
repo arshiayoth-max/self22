@@ -6403,6 +6403,15 @@ def default_state():
         "admin_permissions": {},
         "invite_settings": {"inviter_days": 2, "invitee_days": 1},
         "requests": {},
+        "piu_piu": {
+            "enabled": False,
+            "chat_id": None,
+            "chat_title": "",
+            "treasury_interval_minutes": 60,
+            "last_dungeon": 0,
+            "last_treasury": 0,
+            "last_error": ""
+        },
         "shop": {
             "enabled": True,
             "card": "",
@@ -9513,6 +9522,287 @@ def admin_menu(user_id=None):
     return text, rows
 
 
+
+# =========================================================
+# PIU PIU — owner-only game automation (owner user session)
+# =========================================================
+
+PIU_DUNGEON_INTERVAL = 3 * 60 * 60
+PIU_TASKS = {}
+PIU_LOCKS = {"dungeon": asyncio.Lock(), "treasury": asyncio.Lock()}
+
+
+def piu_config():
+    cfg = STATE.setdefault("piu_piu", {})
+    defaults = {
+        "enabled": False, "chat_id": None, "chat_title": "",
+        "treasury_interval_minutes": 60, "last_dungeon": 0,
+        "last_treasury": 0, "last_error": ""
+    }
+    for key, value in defaults.items():
+        cfg.setdefault(key, value)
+    try:
+        cfg["treasury_interval_minutes"] = max(1, min(1440, int(cfg.get("treasury_interval_minutes", 60))))
+    except (TypeError, ValueError):
+        cfg["treasury_interval_minutes"] = 60
+    cfg["enabled"] = bool(cfg.get("enabled", False))
+    return cfg
+
+
+def piu_owner_allowed(user_id):
+    try:
+        return int(user_id) == int(OWNER_ID)
+    except (TypeError, ValueError):
+        return False
+
+
+async def piu_group_choices():
+    client = get_owner_user_client()
+    if client is None:
+        return [], "سلف مالک متصل یا مجاز نیست."
+    try:
+        dialogs = await client.get_dialogs(limit=300)
+        choices = []
+        for dialog in dialogs:
+            entity = getattr(dialog, "entity", None)
+            if not (getattr(dialog, "is_group", False) or getattr(entity, "megagroup", False)):
+                continue
+            peer_id = int(getattr(dialog, "id", 0) or 0)
+            if not peer_id:
+                continue
+            title = str(getattr(dialog, "title", None) or getattr(entity, "title", None) or peer_id)
+            choices.append((peer_id, title[:48]))
+        return choices[:80], None
+    except Exception as exc:
+        return [], f"خطا در دریافت گروه‌ها: {type(exc).__name__}: {str(exc)[:120]}"
+
+
+def piu_panel():
+    cfg = piu_config()
+    status = "🟢 فعال" if cfg["enabled"] else "🔴 غیرفعال"
+    group = cfg.get("chat_title") or "انتخاب نشده"
+    interval = int(cfg.get("treasury_interval_minutes", 60))
+    dungeon_last = datetime.fromtimestamp(cfg["last_dungeon"]).strftime("%Y-%m-%d %H:%M:%S") if cfg.get("last_dungeon") else "هنوز اجرا نشده"
+    treasury_last = datetime.fromtimestamp(cfg["last_treasury"]).strftime("%Y-%m-%d %H:%M:%S") if cfg.get("last_treasury") else "هنوز اجرا نشده"
+    rows = [
+        [Button.inline("🟢 فعال‌سازی" if not cfg["enabled"] else "🔴 غیرفعال‌سازی", data=b"pp_toggle")],
+        [Button.inline("🎯 انتخاب گروه بازی", data=b"pp_groups")],
+        [Button.inline(f"⏱ فاصله خزانه: {interval} دقیقه", data=b"pp_intervals")],
+        [Button.inline("🔄 تازه‌سازی وضعیت", data=b"pp_menu")],
+        [Button.inline("⬅️ پنل مالک", data=b"menu")]
+    ]
+    text = (
+        "🎮 پیو پیو\n━━━━━━━━━━━━━━━━━━\n"
+        f"وضعیت: {status}\n"
+        f"گروه بازی: {group}\n"
+        "دانجن: هر ۳ ساعت یک‌بار\n"
+        f"خزانه: هر {interval} دقیقه\n\n"
+        f"آخرین اجرای دانجن: {dungeon_last}\n"
+        f"آخرین اجرای خزانه: {treasury_last}"
+    )
+    if cfg.get("last_error"):
+        text += "\n\n⚠️ آخرین خطا: " + str(cfg["last_error"])[:300]
+    return text, rows
+
+
+def _piu_message_text(message):
+    return str(getattr(message, "raw_text", None) or getattr(message, "message", None) or "")
+
+
+def _piu_button_rows(message):
+    markup = getattr(message, "buttons", None)
+    if not markup:
+        return []
+    return [[button for button in row] for row in markup]
+
+
+async def _piu_wait_message(client, chat_id, after_id, predicate, timeout=90, interval=2, bot_only=True):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            messages = await client.get_messages(chat_id, limit=30)
+            for msg in reversed(list(messages or [])):
+                if int(getattr(msg, "id", 0) or 0) <= int(after_id or 0):
+                    continue
+                if not predicate(_piu_message_text(msg)):
+                    continue
+                if bot_only:
+                    is_bot, _sender = await _game_data_sender_is_bot(msg)
+                    if not is_bot:
+                        continue
+                return msg
+        except Exception as exc:
+            print("[PIU WAIT MESSAGE]", type(exc).__name__, str(exc)[:160])
+        await asyncio.sleep(interval)
+    return None
+
+
+async def _piu_wait_edit(client, chat_id, message_id, predicate, timeout=60, interval=2):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        try:
+            msg = await client.get_messages(chat_id, ids=message_id)
+            if msg and predicate(_piu_message_text(msg)):
+                return msg
+        except Exception as exc:
+            print("[PIU WAIT EDIT]", type(exc).__name__, str(exc)[:140])
+        await asyncio.sleep(interval)
+    return None
+
+
+async def _piu_click_first(message):
+    rows = _piu_button_rows(message)
+    for ri, row in enumerate(rows):
+        if row:
+            await message.click(ri, 0)
+            return True
+    return False
+
+
+async def piu_run_dungeon():
+    async with PIU_LOCKS["dungeon"]:
+        cfg = piu_config()
+        client = get_owner_user_client()
+        chat_id = cfg.get("chat_id")
+        if client is None or not chat_id:
+            raise RuntimeError("سلف مالک یا گروه بازی تنظیم نشده است")
+        command = await client.send_message(int(chat_id), "پیو دانجن")
+        created = await _piu_wait_message(
+            client, int(chat_id), command.id,
+            lambda t: "دانجن جدید" in t and "باز کرد" in t,
+            timeout=100
+        )
+        if not created:
+            raise RuntimeError("پیام باز شدن دانجن پیدا نشد")
+        if not await _piu_click_first(created):
+            raise RuntimeError("دکمه ورود اولیه دانجن پیدا نشد")
+
+        level_msg = await _piu_wait_edit(
+            client, int(chat_id), created.id,
+            lambda t: "دانجن سطح" in t,
+            timeout=70
+        )
+        if not level_msg:
+            # Some game versions post a new message instead of editing.
+            level_msg = await _piu_wait_message(client, int(chat_id), created.id,
+                                                lambda t: "دانجن سطح" in t, timeout=20)
+        if not level_msg:
+            raise RuntimeError("سطح دانجن دریافت نشد")
+        match = re.search(r"دانجن\s*سطح\s*(\d+)", _piu_message_text(level_msg), re.I)
+        if not match or int(match.group(1)) not in (4, 5):
+            print("[PIU DUNGEON] level not eligible; will retry next cycle")
+            return False
+        if not await _piu_click_first(level_msg):
+            raise RuntimeError("دکمه تأیید دانجن پیدا نشد")
+
+        fanart = await _piu_wait_message(
+            client, int(chat_id), int(level_msg.id),
+            lambda t: "فن‌آرت" in t and "انتخاب" in t,
+            timeout=90
+        )
+        if not fanart:
+            raise RuntimeError("پیام انتخاب فن‌آرت پس از تأیید دانجن پیدا نشد")
+
+        # Record the markup size so the final green action is not clicked early.
+        initial_rows = _piu_button_rows(fanart)
+        initial_button_count = sum(len(row) for row in initial_rows)
+
+        # Select the first button in rows 1, 2, 5 and 6 (zero-based: 0,1,4,5).
+        for row_index in (0, 1, 4, 5):
+            current = await client.get_messages(int(chat_id), ids=fanart.id)
+            rows = _piu_button_rows(current)
+            if row_index >= len(rows) or not rows[row_index]:
+                raise RuntimeError(f"ردیف فن‌آرت {row_index + 1} موجود نیست")
+            await current.click(row_index, 0)
+            await asyncio.sleep(1.2)
+
+        # The final confirmation button appears only after all four selections.
+        deadline = asyncio.get_running_loop().time() + 60
+        confirmed = False
+        while asyncio.get_running_loop().time() < deadline:
+            current = await client.get_messages(int(chat_id), ids=fanart.id)
+            rows = _piu_button_rows(current)
+            button_count = sum(len(row) for row in rows)
+            if button_count > initial_button_count and rows and rows[-1]:
+                # The additional button appears only after all four selections.
+                try:
+                    await current.click(len(rows) - 1, len(rows[-1]) - 1)
+                    confirmed = True
+                    break
+                except Exception:
+                    pass
+            await asyncio.sleep(2)
+        if not confirmed:
+            raise RuntimeError("دکمه نهایی پس از انتخاب چهار فن‌آرت ظاهر نشد")
+        cfg["last_dungeon"] = time.time()
+        cfg["last_error"] = ""
+        save_bot_state()
+        return True
+
+
+async def piu_run_treasury():
+    async with PIU_LOCKS["treasury"]:
+        cfg = piu_config()
+        client = get_owner_user_client()
+        chat_id = cfg.get("chat_id")
+        if client is None or not chat_id:
+            raise RuntimeError("سلف مالک یا گروه بازی تنظیم نشده است")
+        command = await client.send_message(int(chat_id), "پیو خزانه")
+        response = await _piu_wait_message(
+            client, int(chat_id), command.id,
+            lambda t: bool(t.strip()), timeout=45
+        )
+        if not response:
+            raise RuntimeError("پاسخ دستور پیو خزانه دریافت نشد")
+        rows = _piu_button_rows(response)
+        if len(rows) < 2 or not rows[1]:
+            raise RuntimeError("دکمه سمت چپ ردیف دوم خزانه پیدا نشد")
+        await response.click(1, 0)
+        cfg["last_treasury"] = time.time()
+        cfg["last_error"] = ""
+        save_bot_state()
+        return True
+
+
+async def _piu_loop(kind):
+    interval = PIU_DUNGEON_INTERVAL if kind == "dungeon" else None
+    while True:
+        cfg = piu_config()
+        if not cfg.get("enabled") or not cfg.get("chat_id"):
+            await asyncio.sleep(5)
+            continue
+        try:
+            if kind == "dungeon":
+                completed = await piu_run_dungeon()
+                # An ineligible dungeon level is retried after roughly two minutes.
+                interval = PIU_DUNGEON_INTERVAL if completed else 120
+            else:
+                await piu_run_treasury()
+                interval = int(piu_config().get("treasury_interval_minutes", 60)) * 60
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            cfg["last_error"] = f"{kind}: {type(exc).__name__}: {str(exc)[:220]}"
+            save_bot_state()
+            print("[PIU LOOP ERROR]", kind, type(exc).__name__, str(exc)[:220])
+            interval = PIU_DUNGEON_INTERVAL if kind == "dungeon" else int(cfg.get("treasury_interval_minutes", 60)) * 60
+        await asyncio.sleep(max(30, int(interval or 60)) + random.randint(0, 25))
+
+
+def piu_start_tasks():
+    for kind in ("dungeon", "treasury"):
+        task = PIU_TASKS.get(kind)
+        if task is None or task.done():
+            PIU_TASKS[kind] = asyncio.create_task(_piu_loop(kind), name=f"piu-{kind}")
+
+
+def piu_stop_tasks():
+    for task in PIU_TASKS.values():
+        if task and not task.done():
+            task.cancel()
+    PIU_TASKS.clear()
+
+
 def owner_menu(user_id=None):
 
     pending = shop_pending_count()
@@ -9561,6 +9851,7 @@ def owner_menu(user_id=None):
 
     # ServiceWatch is displayed only to the immutable OWNER_ID, never owner_full admins.
     if user_id is not None and int(user_id) == int(OWNER_ID):
+        rows.insert(-1, [Button.inline("🎮 پیو پیو", data=b"pp_menu")])
         rows.insert(-1, [Button.inline("📡 ServiceWatch | پایش سرویس‌ها", data=b"proxy_menu")])
 
     text = (
@@ -11232,6 +11523,75 @@ async def dispatch_callback(event, user_id, action, argument):
 
     """اگر رشته‌ای برگرداند، به‌صورت هشدار به کاربر نشان داده می‌شود."""
 
+    if action.startswith("pp_"):
+        if not piu_owner_allowed(user_id):
+            return "⛔ این بخش فقط برای مالک اصلی ربات است."
+        cfg = piu_config()
+        if action == "pp_menu":
+            text, rows = piu_panel()
+            await show(event, text, rows)
+            return None
+        if action == "pp_groups":
+            choices, error = await piu_group_choices()
+            if error:
+                return error
+            if not choices:
+                return "هیچ گروه قابل‌دسترسی برای سلف مالک پیدا نشد."
+            rows = [[Button.inline(title, data=f"pp_group:{peer_id}".encode())] for peer_id, title in choices]
+            rows.append([Button.inline("⬅️ بازگشت", data=b"pp_menu")])
+            await show(event, "🎯 گروه بازی را انتخاب کن:\n━━━━━━━━━━━━━━━━━━\nفقط گروه‌هایی نمایش داده می‌شوند که سلف مالک به آن‌ها دسترسی دارد.", rows)
+            return None
+        if action == "pp_group":
+            try:
+                peer_id = int(argument)
+            except (TypeError, ValueError):
+                return "شناسه گروه نامعتبر است."
+            choices, error = await piu_group_choices()
+            selected = next(((pid, title) for pid, title in choices if pid == peer_id), None)
+            if not selected:
+                return error or "گروه در فهرست سلف مالک پیدا نشد."
+            cfg["chat_id"], cfg["chat_title"] = selected
+            save_bot_state()
+            text, rows = piu_panel()
+            await show(event, "✅ گروه بازی ذخیره شد.\n\n" + text, rows)
+            return None
+        if action == "pp_toggle":
+            if not cfg.get("chat_id"):
+                return "ابتدا گروه بازی را انتخاب کن."
+            cfg["enabled"] = not bool(cfg.get("enabled"))
+            cfg["last_error"] = ""
+            save_bot_state()
+            if cfg["enabled"]:
+                piu_start_tasks()  # Each loop performs its first run immediately.
+            else:
+                piu_stop_tasks()
+            text, rows = piu_panel()
+            await show(event, text, rows)
+            return None
+        if action == "pp_intervals":
+            values = (1, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440)
+            rows = [[Button.inline(f"{v} دقیقه", data=f"pp_interval:{v}".encode()) for v in values[i:i+3]] for i in range(0, len(values), 3)]
+            rows.append([Button.inline("✍️ مقدار دلخواه", data=b"pp_interval_custom")])
+            rows.append([Button.inline("⬅️ بازگشت", data=b"pp_menu")])
+            await show(event, "⏱ فاصله اجرای خزانه را برحسب دقیقه انتخاب کن (۱ تا ۱۴۴۰ دقیقه):", rows)
+            return None
+        if action == "pp_interval":
+            try:
+                minutes = int(argument)
+            except (TypeError, ValueError):
+                return "عدد فاصله معتبر نیست."
+            if not 1 <= minutes <= 1440:
+                return "فاصله باید بین ۱ تا ۱۴۴۰ دقیقه باشد."
+            cfg["treasury_interval_minutes"] = minutes
+            save_bot_state()
+            text, rows = piu_panel()
+            await show(event, text, rows)
+            return None
+        if action == "pp_interval_custom":
+            flows[user_id] = {"step": "piu_interval"}
+            await show(event, "✍️ فاصله خزانه را برحسب دقیقه بفرست (عدد ۱ تا ۱۴۴۰).", back_button(b"pp_menu"))
+            return None
+
     if action in ("myproxy_toggle", "auto_proxy_toggle"):
         account_id = str(argument or "")
         meta = accounts_meta.get(account_id)
@@ -12872,6 +13232,27 @@ async def bot_message_handler(event):
     flow = flows.get(user_id) or {}
     step = flow.get("step")
 
+    if step == "piu_interval":
+        if not piu_owner_allowed(user_id):
+            await clear_flow(user_id)
+            await event.respond("⛔ این تنظیم فقط برای مالک اصلی است.")
+            return
+        try:
+            minutes = int(text)
+        except (TypeError, ValueError):
+            await event.respond("فقط عدد بفرست؛ بازه مجاز ۱ تا ۱۴۴۰ دقیقه است.")
+            return
+        if not 1 <= minutes <= 1440:
+            await event.respond("عدد باید بین ۱ تا ۱۴۴۰ دقیقه باشد.")
+            return
+        await clear_flow(user_id)
+        cfg = piu_config()
+        cfg["treasury_interval_minutes"] = minutes
+        save_bot_state()
+        panel_text, panel_rows = piu_panel()
+        await event.respond("✅ فاصله خزانه ذخیره شد.\n\n" + panel_text, buttons=panel_rows)
+        return
+
     if normalize_fa(text).strip().lower() in ("برترین", "/top"):
         active = [c for c in COMMUNITY.get("challenges", {}).values() if c.get("status") == "active"]
         if active:
@@ -14015,6 +14396,9 @@ async def main():
             print("[ACCOUNT START ERROR]", account_id, repr(error))
             broken.append(accounts_meta[account_id].get("name", account_id))
 
+    if piu_config().get("enabled") and piu_config().get("chat_id"):
+        piu_start_tasks()
+
     watcher = asyncio.create_task(expiry_watcher())
     backup_task = asyncio.create_task(auto_backup_loop())
     community_task = asyncio.create_task(community_watcher())
@@ -14064,6 +14448,7 @@ async def main():
         backup_task.cancel()
         community_task.cancel()
         proxy_task.cancel()
+        piu_stop_tasks()
         await web_runner.cleanup()
 
 
