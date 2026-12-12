@@ -1805,7 +1805,7 @@ def proxy_groups_panel(engine, page=0):
     visible = registry[start:start+page_size]
     lines = ["🗂 <b>مدیریت گروه‌ها و کانال‌ها</b>", "━━━━━━━━━━━━━━━━━━━━━━",
              f"ثبت‌شده: <b>{len(registry)}</b> مقصد | انتخاب‌شده برای انتشار: <b>{sum(1 for x in registry if x.get('enabled'))}</b>",
-             "گروه‌ها با اضافه‌شدن بات یا دریافت پیام شناسایی و ذخیره می‌شوند.", ""]
+             "گروه‌ها و کانال‌های ثبت‌شده، تنظیمات هر مقصد و انتخاب‌های انتشار در bot_state.json و فایل پشتیبان ذخیره می‌شوند.", ""]
     rows = []
     for i, item in enumerate(visible, start+1):
         status = "🟢 روشن" if item.get("enabled") else "⚫ خاموش"
@@ -6439,9 +6439,11 @@ flows = {}  # شناسه‌ی کاربر ربات -> وضعیت مرحله‌ی 
 
 def load_bot_state():
 
-    global STATE
-
-    STATE = default_state()
+    # Keep the STATE dictionary identity stable. Background workers and the
+    # ServiceWatch/ProxyFinder engines keep references to this object; replacing
+    # it during restore would leave those workers reading stale pre-restore data.
+    STATE.clear()
+    STATE.update(default_state())
 
     try:
 
@@ -6451,8 +6453,7 @@ def load_bot_state():
 
             if isinstance(data, dict):
 
-                for key, value in data.items():
-                    STATE[key] = value
+                STATE.update(data)
                 STATE.setdefault("invite_settings", {"inviter_days": INVITE_INVITER_DAYS, "invitee_days": INVITE_JOINER_DAYS})
                 STATE.setdefault("admin_permissions", {})
                 STATE.setdefault("support_tickets", {})
@@ -11307,23 +11308,45 @@ async def run_broadcast(sender_id, message, recipients):
 
 def make_backup_zip():
 
-    # ServiceWatch uses SQLite WAL; checkpoint it so source configuration and
-    # monitoring history are safely included in the same DATA_DIR backup archive.
+    # Flush every in-memory setting before archiving. All of these sections live
+    # in bot_state.json, but naming them in the manifest makes the backup scope
+    # explicit and allows future versions to validate migrations.
     if PROXYHUNTER is not None:
         PROXYHUNTER.checkpoint()
+        PROXYHUNTER.cfg()
+    if PROXYFINDER is not None:
+        PROXYFINDER.cfg()
+    if V2RAYFINDER is not None:
+        V2RAYFINDER.cfg()
+    save_bot_state()
+    save_accounts_meta()
 
     path = Path(tempfile.gettempdir()) / f"backup_{time.strftime('%Y%m%d_%H%M%S')}.zip"
+    manifest = {
+        "format": "mafia-empire-backup",
+        "version": 2,
+        "created_at": int(time.time()),
+        "includes": [
+            "bot_state.json (including piu_piu, servicewatch, proxy_finder, v2ray_finder)",
+            "servicewatch.sqlite3 and SQLite sidecar data after checkpoint",
+            "accounts.json and encrypted account sessions",
+            "managed group/channel registry and publishing destinations",
+            "support media and other files stored under DATA_DIR",
+        ],
+    }
 
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
 
+        # Explicit manifest first; then archive the complete persistent data
+        # directory so newly-added modules are included automatically.
+        archive.writestr("backup_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         for item in DATA_DIR.rglob("*"):
-
             if (
                 item.is_file()
                 and not item.name.startswith("login_bot")
                 and item.suffix != ".tmp"
+                and item.resolve() != path.resolve()
             ):
-
                 archive.write(item, item.relative_to(DATA_DIR).as_posix())
 
     return path
@@ -11340,8 +11363,9 @@ async def send_backup(user_id, automatic=False):
             str(path),
             caption=(
                 ("🕒 پشتیبان خودکار" if automatic else "📦 پشتیبان")
-                + "\nشامل اکانت‌ها، تنظیمات و کدهاست. Sessionها رمزنگاری‌شده‌اند "
-                "و بدون SESSION_KEY قابل استفاده نیستند؛ آن را جدا نگه دار.\n"
+                + "\nشامل تنظیمات پیو پیو، ServiceWatch، پروکسی‌یاب، کانفیگ‌یاب، "
+                "گروه‌ها و کانال‌های انتخاب‌شده برای انتشار، اکانت‌ها، Sessionهای رمزنگاری‌شده، "
+                "تاریخچه و فایل‌های ذخیره‌شده است. SESSION_KEY را جدا و امن نگه دار.\n"
                 "برای بازیابی: پنل مالک ← ♻️ بازیابی"
             )
         )
@@ -14158,6 +14182,9 @@ async def bot_message_handler(event):
 
         await event.message.download_media(file=str(path))
 
+        # Prevent active automation from writing into the data directory while
+        # the archive is being restored.
+        piu_stop_tasks()
         ok, info = restore_backup_zip(path)
 
         try:
@@ -14169,6 +14196,10 @@ async def bot_message_handler(event):
 
         if not ok:
 
+            # A rejected backup must not leave previously-enabled PIU automation
+            # stopped; no restored data was applied in this validation path.
+            if piu_config().get("enabled") and piu_config().get("chat_id"):
+                piu_start_tasks()
             await event.respond(f"❌ {info}", buttons=[back_button()])
             return
 
@@ -14176,6 +14207,17 @@ async def bot_message_handler(event):
 
         broken = await reload_from_disk()
         load_access_records()
+
+        # Rebind persistent engines after state reload. The state dictionary is
+        # kept in-place by load_bot_state, but explicit rebinding is defensive.
+        if PROXYHUNTER is not None:
+            PROXYHUNTER.state = STATE
+        if PROXYFINDER is not None:
+            PROXYFINDER.state = STATE
+        if V2RAYFINDER is not None:
+            V2RAYFINDER.state = STATE
+        if piu_config().get("enabled") and piu_config().get("chat_id"):
+            piu_start_tasks()
 
         message = f"✅ بازیابی کامل شد. اکانت‌ها: {len(accounts_meta)}"
 
