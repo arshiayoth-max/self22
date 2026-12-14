@@ -2290,6 +2290,47 @@ try:
 except Exception as exc:
     raise RuntimeError('SESSION_KEY معتبر نیست؛ کلید Fernet باید دقیقاً یک کلید معتبر Fernet با طول ۴۴ کاراکتر باشد.') from exc
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+# Persistent idempotency store for Telegram updates. The SQLite primary key and
+# BEGIN IMMEDIATE make the claim atomic across concurrent handlers/processes that
+# share the Railway Volume.
+UPDATE_DEDUPE_DB = DATA_DIR / 'telegram_update_dedupe.sqlite3'
+
+def claim_telegram_update(update_kind, chat_id, update_id, sender_id=None, retention_seconds=14 * 86400):
+    """Return True only for the first processing attempt of a Telegram update."""
+    if update_id is None or str(update_id).strip() == '':
+        # Never suppress an event when Telegram did not expose a stable update ID.
+        return True
+    identity = f"{update_kind}|{chat_id}|{sender_id}|{update_id}"
+    update_key = hashlib.sha256(identity.encode('utf-8')).hexdigest()
+    now = time.time()
+    con = sqlite3.connect(str(UPDATE_DEDUPE_DB), timeout=30)
+    try:
+        con.execute('PRAGMA busy_timeout=30000')
+        con.execute("""CREATE TABLE IF NOT EXISTS processed_telegram_updates (
+            update_key TEXT PRIMARY KEY,
+            update_kind TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )""")
+        con.execute('BEGIN IMMEDIATE')
+        cur = con.execute(
+            'INSERT OR IGNORE INTO processed_telegram_updates(update_key, update_kind, created_at) VALUES(?,?,?)',
+            (update_key, str(update_kind), now)
+        )
+        first_delivery = cur.rowcount == 1
+        # Prune old IDs occasionally, keeping the database bounded.
+        if first_delivery and int(now) % 100 < 2:
+            con.execute('DELETE FROM processed_telegram_updates WHERE created_at < ?', (now - retention_seconds,))
+        con.commit()
+        return first_delivery
+    except Exception as exc:
+        con.rollback()
+        # Fail closed: do not send duplicate replies if the dedupe store is unavailable.
+        print('[UPDATE DEDUPE ERROR]', type(exc).__name__, str(exc)[:120])
+        return False
+    finally:
+        con.close()
+
 STATE_FILE = DATA_DIR / 'bot_state.json'
 OWNER_SESSION_FILE = DATA_DIR / 'owner_session.enc'
 BACKUP_DIR = DATA_DIR / 'backups'
@@ -2783,10 +2824,17 @@ async def notify_owner(text, buttons=None):
         print('[OWNER NOTIFY ERROR]', type(exc).__name__, str(exc)[:160])
 
 async def show(event, text, buttons=None):
+    """Edit the existing panel; never create a second message as an error fallback."""
     try:
         await event.edit(text, buttons=buttons, parse_mode='html', link_preview=False)
-    except Exception:
-        await event.respond(text, buttons=buttons, parse_mode='html', link_preview=False)
+    except Exception as exc:
+        # A failed edit must not turn into a fresh private message. In particular,
+        # MessageNotModified and transient RPC failures used to create duplicates.
+        print('[PANEL EDIT ERROR]', type(exc).__name__, str(exc)[:140])
+        try:
+            await event.answer('پنل به‌روزرسانی نشد؛ دوباره /start را بزن.', alert=True)
+        except Exception:
+            pass
 
 def owner_login_pad_view(flow):
     """Show a glass-style inline keypad. OTP digits are masked in the message."""
@@ -3979,6 +4027,18 @@ async def callback_handler(event):
     user_id=int(event.sender_id)
     if user_id != OWNER_ID:
         await event.answer('این پنل فقط برای مالک است.', alert=True); return
+    callback_query = getattr(event, 'query', None)
+    callback_update_id = getattr(callback_query, 'query_id', None)
+    if callback_update_id is None:
+        callback_update_id = getattr(event, 'query_id', None)
+    if callback_update_id is not None:
+        if not claim_telegram_update('private_callback', getattr(event, 'chat_id', OWNER_ID), callback_update_id, user_id):
+            try:
+                await event.answer()
+            except Exception:
+                pass
+            print('[UPDATE DEDUPE] duplicate callback ignored', callback_update_id)
+            return
     raw=(event.data or b'').decode('utf-8','ignore'); action,_,arg=raw.partition(':')
     try:
         if action == 'loginpad':
@@ -4436,8 +4496,15 @@ async def callback_handler(event):
         except Exception: pass
 
 async def message_handler(event):
-    uid=int(event.sender_id); text=(event.raw_text or '').strip()
+    uid=int(event.sender_id)
     if uid != OWNER_ID: return
+    incoming_message = getattr(event, 'message', None)
+    incoming_id = getattr(incoming_message, 'id', None)
+    incoming_chat_id = getattr(event, 'chat_id', None) or uid
+    if not claim_telegram_update('private_message', incoming_chat_id, incoming_id, uid):
+        print('[UPDATE DEDUPE] duplicate private message ignored', incoming_chat_id, incoming_id)
+        return
+    text=(event.raw_text or '').strip()
     flow_now=FLOWS.get(uid,{})
     if flow_now.get('step')=='backup_restore' and getattr(event.message,'media',None) is not None:
         file_info=getattr(event.message,'file',None)
