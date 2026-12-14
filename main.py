@@ -9,7 +9,10 @@ from zoneinfo import ZoneInfo
 from html.parser import HTMLParser
 from telethon import TelegramClient, events, Button, functions
 from telethon.sessions import StringSession
-from telethon.errors import FloodWaitError
+from telethon.errors import (
+    FloodWaitError, PhoneNumberInvalidError, PhoneCodeInvalidError,
+    PhoneCodeExpiredError, SessionPasswordNeededError,
+)
 from cryptography.fernet import Fernet
 import aiohttp
 
@@ -1755,12 +1758,13 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = DATA_DIR / 'bot_state.json'
 OWNER_SESSION_FILE = DATA_DIR / 'owner_session.enc'
 OWNER_SESSION_ENC_B64 = os.getenv('OWNER_SESSION_ENC_B64', '').strip()
+OWNER_LOGIN_TIMEOUT = 180
 BOT_SESSION_FILE = DATA_DIR / 'service_bot'
 
 DEFAULT_STATE = {
     'piu_piu': {'enabled': False, 'chat_id': None, 'chat_title': '', 'treasury_interval_minutes': 60,
                 'last_dungeon': 0, 'last_treasury': 0, 'last_error': ''},
-    'servicewatch': {'status_publish_enabled': False, 'status_publish_interval': 900, 'status_last_publish': 0, 'status_last_attempt': 0, 'status_last_fingerprint': '', 'last_scan_attempt': 0, 'last_discovery_attempt': 0, 'last_publish_attempt': 0, 'publish_pause_until': 0, 'send_spacing_seconds': 3}, 'proxy_finder': {}, 'v2ray_finder': {}, 'owner_api_pause_until': 0, 'owner_session_disabled': False
+    'servicewatch': {'status_publish_enabled': False, 'status_publish_interval': 900, 'status_last_publish': 0, 'status_last_attempt': 0, 'status_last_fingerprint': '', 'last_scan_attempt': 0, 'last_discovery_attempt': 0, 'last_publish_attempt': 0, 'publish_pause_until': 0, 'send_spacing_seconds': 3}, 'proxy_finder': {}, 'v2ray_finder': {}, 'owner_api_pause_until': 0, 'owner_session_disabled': False, 'owner_session_use_file': False
 }
 STATE = {}
 
@@ -1800,6 +1804,9 @@ PIU_TASKS = {}
 PIU_LOCKS = {'dungeon': asyncio.Lock(), 'treasury': asyncio.Lock()}
 FLOWS = {}
 BACKGROUND_TASK = None
+OWNER_LOGIN_CLIENT = None  # temporary Telethon client during in-bot login; memory only
+OWNER_LOGIN_LOCK = asyncio.Lock()
+OWNER_LOGIN_TIMER_TASK = None
 
 
 def get_owner_user_client():
@@ -1818,13 +1825,24 @@ async def owner_session_authorized():
         return False
 
 async def load_owner_session():
-    """Load an encrypted owner session; never collect OTP/2FA inside the bot chat."""
+    """Load only an encrypted owner session and verify its Telegram user ID."""
     global owner_client
     if STATE.get('owner_session_disabled'):
         print('[OWNER SESSION] disabled by owner')
         return False
+    current = get_owner_user_client()
+    if current is not None:
+        try:
+            if await current.is_user_authorized():
+                return True
+        except Exception:
+            pass
     try:
-        if OWNER_SESSION_ENC_B64:
+        # A session created from the in-bot keypad takes precedence over an older
+        # environment value. This choice is persisted in bot_state.json.
+        if STATE.get('owner_session_use_file') and OWNER_SESSION_FILE.exists():
+            encrypted = OWNER_SESSION_FILE.read_bytes()
+        elif OWNER_SESSION_ENC_B64:
             encrypted = base64.b64decode(OWNER_SESSION_ENC_B64, validate=True)
         elif OWNER_SESSION_FILE.exists():
             encrypted = OWNER_SESSION_FILE.read_bytes()
@@ -1840,20 +1858,31 @@ async def load_owner_session():
         if int(me.id) != OWNER_ID:
             await candidate.disconnect()
             raise RuntimeError('سشن ذخیره‌شده متعلق به OWNER_ID نیست')
+        old = owner_client
         owner_client = candidate
+        if old is not None and old is not candidate:
+            try:
+                await old.disconnect()
+            except Exception:
+                pass
         print('[OWNER SESSION] authorized')
         return True
     except Exception as exc:
         print('[OWNER SESSION LOAD ERROR]', type(exc).__name__, str(exc)[:180])
         return False
 
-async def save_owner_session():
-    c = get_owner_user_client()
+async def save_owner_session(client=None):
+    c = client or get_owner_user_client()
     if c is None:
         raise RuntimeError('سشن مالک متصل نیست')
     encrypted = FERNET.encrypt(c.session.save().encode('utf-8'))
     tmp = OWNER_SESSION_FILE.with_suffix('.tmp')
-    tmp.write_bytes(encrypted); tmp.replace(OWNER_SESSION_FILE)
+    tmp.write_bytes(encrypted)
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    tmp.replace(OWNER_SESSION_FILE)
 
 
 # Piu Piu requests share one conservative self-session throttle. Telegram FloodWait
@@ -1912,6 +1941,278 @@ async def show(event, text, buttons=None):
         await event.edit(text, buttons=buttons, parse_mode='html', link_preview=False)
     except Exception:
         await event.respond(text, buttons=buttons, parse_mode='html', link_preview=False)
+
+def owner_login_pad_view(flow):
+    """Show a glass-style inline keypad. OTP digits are masked in the message."""
+    step = str(flow.get('step', ''))
+    if step == 'owner_login_phone':
+        title = '📱 شماره را با کد کشور وارد کن؛ نمونه: +491234567890'
+        raw = str(flow.get('buffer', ''))
+        shown = html.escape(raw) if raw else '—'
+        note = 'شماره فقط در حافظهٔ موقت فرایند ورود نگه داشته می‌شود.'
+        rows = [
+            [Button.inline('1', data=b'loginpad:1'), Button.inline('2', data=b'loginpad:2'), Button.inline('3', data=b'loginpad:3')],
+            [Button.inline('4', data=b'loginpad:4'), Button.inline('5', data=b'loginpad:5'), Button.inline('6', data=b'loginpad:6')],
+            [Button.inline('7', data=b'loginpad:7'), Button.inline('8', data=b'loginpad:8'), Button.inline('9', data=b'loginpad:9')],
+            [Button.inline('+', data=b'loginpad:plus'), Button.inline('0', data=b'loginpad:0'), Button.inline('⌫', data=b'loginpad:back')],
+            [Button.inline('🧹 پاک‌کردن', data=b'loginpad:clear'), Button.inline('✅ ارسال شماره', data=b'loginpad:ok')],
+            [Button.inline('❌ لغو اتصال', data=b'loginpad:cancel')],
+        ]
+    else:
+        title = '🔢 کد ورود ارسال‌شده از طرف تلگرام را با دکمه‌ها وارد کن.'
+        raw = str(flow.get('buffer', ''))
+        shown = ('•' * len(raw)) if raw else '—'
+        note = 'کد در پیام یا لاگ چاپ نمی‌شود و پس از پایان ورود از حافظه پاک می‌شود.'
+        rows = [
+            [Button.inline('1', data=b'loginpad:1'), Button.inline('2', data=b'loginpad:2'), Button.inline('3', data=b'loginpad:3')],
+            [Button.inline('4', data=b'loginpad:4'), Button.inline('5', data=b'loginpad:5'), Button.inline('6', data=b'loginpad:6')],
+            [Button.inline('7', data=b'loginpad:7'), Button.inline('8', data=b'loginpad:8'), Button.inline('9', data=b'loginpad:9')],
+            [Button.inline('⌫', data=b'loginpad:back'), Button.inline('0', data=b'loginpad:0'), Button.inline('🧹', data=b'loginpad:clear')],
+            [Button.inline('✅ تأیید کد', data=b'loginpad:ok')],
+            [Button.inline('❌ لغو اتصال', data=b'loginpad:cancel')],
+        ]
+    text = (
+        '🔐 <b>اتصال سشن مالک از داخل ربات</b>\n━━━━━━━━━━━━━━━━━━\n'
+        + title + f'\n\n<b>ورودی:</b> <code>{shown}</code>\n\n'
+        + note
+    )
+    return text, rows
+
+
+async def owner_login_timeout_watch(user_id, flow_id):
+    """Auto-close abandoned login attempts after the short in-memory TTL."""
+    await asyncio.sleep(OWNER_LOGIN_TIMEOUT + 2)
+    flow = FLOWS.get(int(user_id))
+    if flow and flow.get('owner_login') and flow.get('flow_id') == flow_id:
+        if float(flow.get('expires_at', 0) or 0) <= time.time():
+            await owner_login_cleanup(user_id)
+            await notify_owner('⌛ فرایند اتصال سشن به‌دلیل عدم تکمیل منقضی شد؛ هیچ کد یا سشن ناقصی ذخیره نشد.',
+                               buttons=[[Button.inline('🔐 مدیریت اتصال', data=b'login_info')]])
+
+
+def schedule_owner_login_timeout(user_id, flow):
+    global OWNER_LOGIN_TIMER_TASK
+    current = OWNER_LOGIN_TIMER_TASK
+    if current is not None and not current.done():
+        current.cancel()
+    OWNER_LOGIN_TIMER_TASK = asyncio.create_task(
+        owner_login_timeout_watch(int(user_id), str(flow.get('flow_id', ''))),
+        name='owner-login-timeout'
+    )
+
+
+async def owner_login_cleanup(user_id=OWNER_ID, remove_flow=True):
+    """Disconnect an incomplete login client and erase temporary OTP state."""
+    global OWNER_LOGIN_CLIENT, OWNER_LOGIN_TIMER_TASK
+    timer = OWNER_LOGIN_TIMER_TASK
+    OWNER_LOGIN_TIMER_TASK = None
+    if timer is not None and timer is not asyncio.current_task() and not timer.done():
+        timer.cancel()
+    client = OWNER_LOGIN_CLIENT
+    OWNER_LOGIN_CLIENT = None
+    if remove_flow:
+        flow = FLOWS.get(int(user_id))
+        if flow and flow.get('owner_login'):
+            FLOWS.pop(int(user_id), None)
+    if client is not None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def owner_login_begin(event, user_id):
+    """Open phone keypad; never start a second concurrent login attempt."""
+    global OWNER_LOGIN_CLIENT
+    if await owner_session_authorized():
+        await show(event, '✅ سشن مالک از قبل متصل است.', [[Button.inline('🔌 مدیریت اتصال', data=b'login_info')]])
+        return
+    async with OWNER_LOGIN_LOCK:
+        current = FLOWS.get(int(user_id))
+        if current and current.get('owner_login'):
+            text, rows = owner_login_pad_view(current)
+            await show(event, 'یک فرایند اتصال از قبل باز است. همان را ادامه بده.\n\n' + text, rows)
+            return
+        if OWNER_LOGIN_CLIENT is not None:
+            await owner_login_cleanup(user_id, remove_flow=False)
+        FLOWS[int(user_id)] = {
+            'owner_login': True, 'step': 'owner_login_phone', 'buffer': '',
+            'expires_at': time.time() + OWNER_LOGIN_TIMEOUT,
+            'message_id': getattr(event, 'message_id', None),
+            'flow_id': uuid.uuid4().hex,
+        }
+        schedule_owner_login_timeout(user_id, FLOWS[int(user_id)])
+        text, rows = owner_login_pad_view(FLOWS[int(user_id)])
+        await show(event, text, rows)
+
+
+async def owner_login_callback(event, user_id, action_arg):
+    """Handle phone/OTP keypad callbacks; keep secrets in RAM only."""
+    global OWNER_LOGIN_CLIENT, OWNER_LOGIN_TIMER_TASK, owner_client
+    flow = FLOWS.get(int(user_id))
+    if not flow or not flow.get('owner_login'):
+        await event.answer('فرایند اتصال منقضی شده؛ دوباره شروع کن.', alert=True)
+        return
+    expected_message_id = flow.get('message_id')
+    if expected_message_id and getattr(event, 'message_id', None) != expected_message_id:
+        await event.answer('این صفحه‌کلید قدیمی است؛ از آخرین پیام اتصال استفاده کن.', alert=True)
+        return
+    if float(flow.get('expires_at', 0) or 0) < time.time():
+        await owner_login_cleanup(user_id)
+        await show(event, '⌛ زمان ورود تمام شد. برای امنیت، دوباره از پنل شروع کن.', [[Button.inline('🔐 شروع اتصال', data=b'login_start')]])
+        return
+    if flow.get('processing'):
+        await event.answer('درخواست قبلی هنوز در حال انجام است؛ کمی صبر کن.', alert=True)
+        return
+
+    current = str(flow.get('buffer', ''))
+    step = str(flow.get('step', ''))
+    if action_arg.isdigit() and len(action_arg) == 1:
+        max_len = 16 if step == 'owner_login_phone' else 8
+        if len(current) >= max_len:
+            await event.answer(f'حداکثر {max_len} رقم مجاز است.', alert=True)
+            return
+        flow['buffer'] = current + action_arg
+    elif action_arg == 'plus' and step == 'owner_login_phone':
+        if not current:
+            flow['buffer'] = '+'
+        else:
+            await event.answer('علامت + فقط باید در ابتدای شماره باشد.', alert=True)
+            return
+    elif action_arg == 'back':
+        flow['buffer'] = current[:-1]
+    elif action_arg == 'clear':
+        flow['buffer'] = ''
+    elif action_arg == 'cancel':
+        await owner_login_cleanup(user_id)
+        await show(event, 'اتصال لغو شد؛ کد یا شماره‌ای ذخیره نشد.', [[Button.inline('🔐 مدیریت اتصال', data=b'login_info')]])
+        return
+    elif action_arg == 'ok':
+        if step == 'owner_login_phone':
+            phone = str(flow.get('buffer', '')).strip()
+            if not re.fullmatch(r'\+[1-9]\d{7,14}', phone):
+                await event.answer('شماره باید با + و کد کشور باشد؛ نمونه: +491234567890', alert=True)
+                return
+            flow['processing'] = True
+            await event.answer('در حال درخواست کد از تلگرام…')
+            temp = TelegramClient(StringSession(), API_ID, API_HASH)
+            try:
+                await temp.connect()
+                if await temp.is_user_authorized():
+                    await temp.disconnect()
+                    await owner_login_cleanup(user_id)
+                    await show(event, 'این نشست موقت از قبل مجاز بود؛ برای جلوگیری از ساخت نشست دوم، ورود تازه متوقف شد.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
+                    return
+                sent = await temp.send_code_request(phone)
+                OWNER_LOGIN_CLIENT = temp
+                flow['phone'] = phone
+                flow['phone_code_hash'] = sent.phone_code_hash
+                flow['step'] = 'owner_login_code'
+                flow['buffer'] = ''
+                flow['processing'] = False
+                flow['expires_at'] = time.time() + OWNER_LOGIN_TIMEOUT
+                flow['delivery_type'] = type(getattr(sent, 'type', None)).__name__
+                schedule_owner_login_timeout(user_id, flow)
+                text, rows = owner_login_pad_view(flow)
+                await show(event, '📨 درخواست کد فقط یک‌بار ارسال شد. کد تازهٔ تلگرام را وارد کن.\n\n' + text, rows)
+                return
+            except PhoneNumberInvalidError:
+                try: await temp.disconnect()
+                except Exception: pass
+                await owner_login_cleanup(user_id)
+                await show(event, 'شماره پذیرفته نشد. بررسی کن کد کشور و شماره درست باشند و تلاش‌های پیاپی انجام نده.', [[Button.inline('🔄 تلاش دوباره', data=b'login_start')], [Button.inline('لغو', data=b'login_info')]])
+                return
+            except FloodWaitError as exc:
+                try: await temp.disconnect()
+                except Exception: pass
+                await owner_login_cleanup(user_id)
+                seconds = max(1, int(getattr(exc, 'seconds', 0) or 0))
+                await show(event, f'تلگرام درخواست مکث کرده است. تا {seconds} ثانیه تلاش دیگری نکن.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
+                return
+            except Exception as exc:
+                try: await temp.disconnect()
+                except Exception: pass
+                await owner_login_cleanup(user_id)
+                print('[OWNER LOGIN REQUEST ERROR]', type(exc).__name__)
+                await show(event, f'درخواست ورود انجام نشد ({type(exc).__name__}). کمی بعد وضعیت نشست‌ها را بررسی کن.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
+                return
+        elif step == 'owner_login_code':
+            code = str(flow.get('buffer', '')).strip()
+            if not code.isdigit() or not 4 <= len(code) <= 8:
+                await event.answer('کد باید ۴ تا ۸ رقم داشته باشد.', alert=True)
+                return
+            temp = OWNER_LOGIN_CLIENT
+            if temp is None or not temp.is_connected():
+                await owner_login_cleanup(user_id)
+                await show(event, 'اتصال موقت از بین رفته است؛ ورود را دوباره از ابتدا شروع کن.', [[Button.inline('🔐 شروع اتصال', data=b'login_start')]])
+                return
+            flow['processing'] = True
+            await event.answer('کد بررسی می‌شود…')
+            try:
+                await temp.sign_in(phone=flow['phone'], code=code, phone_code_hash=flow['phone_code_hash'])
+                me = await temp.get_me()
+                if int(me.id) != int(OWNER_ID):
+                    await temp.log_out()
+                    await owner_login_cleanup(user_id)
+                    await show(event, 'این شماره با OWNER_ID تنظیم‌شده مطابقت ندارد؛ سشن ذخیره نشد.', [[Button.inline('🔐 شروع دوباره', data=b'login_start')]])
+                    return
+                await save_owner_session(temp)
+                old = owner_client
+                owner_client = temp
+                OWNER_LOGIN_CLIENT = None
+                STATE['owner_session_disabled'] = False
+                STATE['owner_session_use_file'] = True
+                save_state()
+                FLOWS.pop(int(user_id), None)
+                timer = OWNER_LOGIN_TIMER_TASK
+                OWNER_LOGIN_TIMER_TASK = None
+                if timer is not None and not timer.done(): timer.cancel()
+                if old is not None and old is not temp:
+                    try: await old.disconnect()
+                    except Exception: pass
+                if piu_config().get('enabled') and piu_config().get('chat_id'):
+                    piu_start_tasks()
+                await show(event, '✅ <b>سشن مالک با موفقیت متصل شد.</b>\nسشن به‌صورت رمزنگاری‌شده در فضای پایدار برنامه ذخیره شد؛ کد ورود در فایل یا گزارش ذخیره نشد.', [[Button.inline('🔄 بررسی اتصال', data=b'login_info')], [Button.inline('⬅️ منوی اصلی', data=b'menu')]])
+                return
+            except SessionPasswordNeededError:
+                await owner_login_cleanup(user_id)
+                await show(event, 'تلگرام رمز دومرحله‌ای درخواست کرده است. چون این ورود از پنل فعلی فقط کد عددی می‌پذیرد، برای امنیت متوقف شد؛ هیچ رمزی در ربات درخواست یا ذخیره نمی‌شود.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
+                return
+            except PhoneCodeInvalidError:
+                flow['buffer'] = ''
+                flow['processing'] = False
+                flow['invalid_tries'] = int(flow.get('invalid_tries', 0)) + 1
+                if flow['invalid_tries'] >= 2:
+                    await owner_login_cleanup(user_id)
+                    await show(event, 'کد دو بار پذیرفته نشد؛ برای جلوگیری از محدودیت، این تلاش بسته شد. کد قدیمی را دوباره استفاده نکن.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
+                    return
+                text, rows = owner_login_pad_view(flow)
+                await show(event, 'کد پذیرفته نشد. کد را از همان پیام تازهٔ تلگرام بررسی کن؛ یک تلاش دیگر باقی مانده است.\n\n' + text, rows)
+                return
+            except PhoneCodeExpiredError:
+                await owner_login_cleanup(user_id)
+                await show(event, 'کد ورود منقضی شده است. این تلاش بسته شد؛ درخواست کدهای پشت‌سرهم نفرست.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
+                return
+            except FloodWaitError as exc:
+                seconds = max(1, int(getattr(exc, 'seconds', 0) or 0))
+                await owner_login_cleanup(user_id)
+                await show(event, f'تلگرام درخواست مکث کرده است. تا {seconds} ثانیه ورود دیگری انجام نده.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
+                return
+            except Exception as exc:
+                await owner_login_cleanup(user_id)
+                print('[OWNER LOGIN SIGNIN ERROR]', type(exc).__name__)
+                await show(event, f'ورود کامل نشد ({type(exc).__name__}). هیچ کدی در گزارش ثبت نشده است.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
+                return
+        else:
+            await event.answer('مرحلهٔ ورود معتبر نیست؛ دوباره شروع کن.', alert=True)
+            return
+    else:
+        await event.answer('دکمه نامعتبر است.', alert=True)
+        return
+
+    text, rows = owner_login_pad_view(flow)
+    await show(event, text, rows)
+
 
 def numeric_pad_view(flow):
     """Render an inline numeric keypad; digits appear in this bot message."""
@@ -2540,6 +2841,9 @@ async def callback_handler(event):
         await event.answer('این پنل فقط برای مالک است.', alert=True); return
     raw=(event.data or b'').decode('utf-8','ignore'); action,_,arg=raw.partition(':')
     try:
+        if action == 'loginpad':
+            await owner_login_callback(event, user_id, arg)
+            return
         if action == 'np':
             flow = FLOWS.get(user_id)
             if not flow or not flow.get('numeric_pad'):
@@ -2583,20 +2887,15 @@ async def callback_handler(event):
             if connected:
                 rows.append([Button.inline('🔌 قطع اتصال سشن', data=b'login_logout_confirm')])
             else:
-                rows.append([Button.inline('📘 راهنمای اتصال امن', data=b'login_start')])
-                rows.append([Button.inline('🔄 بارگذاری سشن از تنظیمات', data=b'login_reload_env')])
+                rows.append([Button.inline('🔢 اتصال با صفحه‌کلید شیشه‌ای', data=b'login_start')])
+                rows.append([Button.inline('🔄 بارگذاری سشن ذخیره‌شده در تنظیمات', data=b'login_reload_env')])
             rows.append([Button.inline('⬅️ منوی اصلی', data=b'menu')])
-            await show(event, '🔐 <b>مدیریت اتصال اکانت مالک</b>\n━━━━━━━━━━━━━━━━━━\n'+state_text+'\n\nبرای امنیت حساب، شماره، کد ورود و رمز دومرحله‌ای را در گفت‌وگوی ربات وارد نکن. ورود فقط روی سیستم خودت انجام می‌شود.', rows)
+            await show(event, '🔐 <b>مدیریت اتصال اکانت مالک</b>\n━━━━━━━━━━━━━━━━━━\n'+state_text+'\n\nشماره و کد ورود را با صفحه‌کلید شیشه‌ای همین ربات وارد می‌کنی. کد در حافظهٔ موقت پردازش می‌شود و در فایل وضعیت یا لاگ نوشته نمی‌شود. فقط مالک ربات اجازهٔ استفاده از این پنل را دارد.', rows)
         elif action=='login_start':
-            guide = ('🔐 <b>اتصال امن سشن مالک</b>\n━━━━━━━━━━━━━━━━━━\n'
-                     '۱) فایل <code>setup_owner_session.py</code> را در کامپیوتر خودت اجرا کن.\n'
-                     '۲) شماره، کد و رمز دومرحله‌ای را فقط در پنجره ترمینال خودت وارد کن؛ این اطلاعات به ربات ارسال نمی‌شوند.\n'
-                     '۳) ابزار یک مقدار رمزنگاری‌شده با نام <code>OWNER_SESSION_ENC_B64</code> می‌سازد. آن را فقط در Variables پروژه Railway قرار بده.\n'
-                     '۴) ربات را راه‌اندازی مجدد کن و این صفحه را تازه‌سازی کن.\n\n'
-                     '⚠️ هرگز کد ورود، رمز دومرحله‌ای یا مقدار سشن را برای هیچ‌کس نفرست؛ حتی پشتیبانی.')
-            await show(event, guide, [[Button.inline('🔄 بررسی اتصال', data=b'login_reload_env')], [Button.inline('⬅️ بازگشت', data=b'login_info')]])
+            await owner_login_begin(event, user_id)
         elif action=='login_reload_env':
             STATE['owner_session_disabled'] = False
+            STATE['owner_session_use_file'] = False
             save_state()
             connected = await load_owner_session()
             if connected and piu_config().get('enabled') and piu_config().get('chat_id'):
@@ -2607,11 +2906,13 @@ async def callback_handler(event):
             await show(event,'⚠️ با قطع اتصال، کارهای Piu Piu هم متوقف می‌شوند. مطمئنی؟',[[Button.inline('بله، قطع کن',data=b'login_logout'),Button.inline('انصراف',data=b'login_info')]])
         elif action=='login_logout':
             global owner_client
+            await owner_login_cleanup(user_id)
             if owner_client:
                 try: await owner_client.disconnect()
                 finally: owner_client=None
             if OWNER_SESSION_FILE.exists(): OWNER_SESSION_FILE.unlink()
             STATE['owner_session_disabled'] = True
+            STATE['owner_session_use_file'] = False
             piu_stop_tasks(); piu_config()['enabled']=False; save_state()
             await show(event,'✅ سشن از این ربات قطع شد. برای لغو کامل دسترسی، نشست ناشناس را از Telegram → Settings → Devices نیز خارج کن و در Railway مقدار OWNER_SESSION_ENC_B64 را حذف کن.',[[Button.inline('⬅️ منوی اصلی',data=b'menu')]])
         elif action=='pp_menu':
@@ -2935,18 +3236,25 @@ async def message_handler(event):
         return
     if text=='/login':
         t, r = main_panel()
-        await event.respond('برای اتصال امن سشن، دکمه «اتصال سشن مالک» را در پنل بزن. کد ورود و رمز دومرحله‌ای را در چت ربات نفرست؛ ورود باید با setup_owner_session.py روی کامپیوتر خودت انجام شود.', buttons=r)
+        await event.respond('برای اتصال سشن، از پنل روی «اتصال سشن مالک» بزن؛ شماره و کد را با صفحه‌کلید شیشه‌ای داخل همین ربات وارد کن.', buttons=r)
         return
     if text=='/logoutsession':
         global owner_client
+        await owner_login_cleanup(uid)
         if owner_client:
             await owner_client.disconnect(); owner_client=None
         if OWNER_SESSION_FILE.exists(): OWNER_SESSION_FILE.unlink()
         STATE['owner_session_disabled'] = True
+        STATE['owner_session_use_file'] = False
         piu_stop_tasks(); piu_config()['enabled']=False; save_state()
         await event.respond('سشن از ربات قطع شد. برای لغو کامل، نشست را از Telegram → Settings → Devices خارج کن و OWNER_SESSION_ENC_B64 را از Railway Variables حذف کن.'); return
     if text=='/cancel':
-        FLOWS.pop(uid,None); await event.respond('عملیات جاری لغو شد. هیچ فرایند ورود تلگرامی در چت ربات انجام نمی‌شود.'); return
+        flow = FLOWS.get(uid, {})
+        if flow.get('owner_login'):
+            await owner_login_cleanup(uid)
+        else:
+            FLOWS.pop(uid, None)
+        await event.respond('عملیات جاری لغو شد.'); return
     flow=FLOWS.get(uid,{})
     step=flow.get('step')
     if step in ('dest_schedule_start','dest_schedule_end','dest_timezone','dest_interval','dest_status_interval'):
@@ -2999,7 +3307,7 @@ async def message_handler(event):
             FLOWS.pop(uid,None); save_state(); t,r=servicewatch_panel(); await event.respond('منبع اضافه شد.\n\n'+t,buttons=r)
         except Exception as exc: await event.respond(f'افزودن منبع ناموفق: {type(exc).__name__}: {str(exc)[:160]}')
         return
-    await event.respond('از /start برای باز کردن پنل استفاده کن. دستورها: /login /status /cancel؛ ورود امن با setup_owner_session.py روی کامپیوتر انجام می‌شود')
+    await event.respond('از /start برای بازکردن پنل استفاده کن. دستورها: /login /status /cancel؛ اتصال سشن از طریق صفحه‌کلید شیشه‌ای پنل انجام می‌شود.')
 
 # -------------------- Background workers --------------------
 async def background_loop():
@@ -3061,6 +3369,7 @@ async def main():
     finally:
         piu_stop_tasks()
         if BACKGROUND_TASK: BACKGROUND_TASK.cancel()
+        await owner_login_cleanup(OWNER_ID)
         if owner_client: await owner_client.disconnect()
 
 if __name__=='__main__':
