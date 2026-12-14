@@ -4,6 +4,11 @@ Only the four requested tools are included; unrelated game and commerce modules 
 """
 import asyncio, base64, hashlib, html, ipaddress, json, os, random, re, secrets, socket, sqlite3, time, urllib.parse, uuid
 import io, shutil, tempfile, zipfile, mimetypes
+
+try:
+    import fcntl
+except ImportError:  # Windows development environment
+    fcntl = None
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -343,6 +348,10 @@ async def validate_source_url(url):
     return await _public_source_url(url)
 
 
+class DuplicatePublishSuppressed(RuntimeError):
+    """An identical message was already sent or is being sent to this chat."""
+
+
 class ProxyHunter:
     """Service health monitor; class name retained for backwards-compatible wiring."""
     def __init__(self, data_dir, state, bot, owner_id):
@@ -374,6 +383,13 @@ class ProxyHunter:
                 fail_count INTEGER NOT NULL DEFAULT 0,
                 detail TEXT DEFAULT ''
             )""")
+            con.execute("""CREATE TABLE IF NOT EXISTS outgoing_message_dedupe (
+                message_key TEXT PRIMARY KEY,
+                peer_id INTEGER NOT NULL,
+                claim_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )""")
             con.commit()
         finally:
             con.close()
@@ -381,24 +397,96 @@ class ProxyHunter:
     def cfg(self):
         return proxy_config(self.state)
 
+    def _reserve_publish_message(self, peer_id, message, dedupe_seconds=300):
+        """Atomically reserve an outgoing message so concurrent workers cannot duplicate it."""
+        text = str(message or '')
+        stable_lines = []
+        for line in text.splitlines():
+            # Generated timestamps differ between duplicate workers; ignore only timestamp rows.
+            if '🕒' in line or re.search(r'20\d{2}-\d{2}-\d{2}\s+\d{2}:\d{2}', line):
+                continue
+            stable_lines.append(line.rstrip())
+        stable_text = '\n'.join(stable_lines).strip()
+        message_key = hashlib.sha256(f'{int(peer_id)}\0{stable_text}'.encode('utf-8')).hexdigest()
+        claim_id = uuid.uuid4().hex
+        now = time.time()
+        con = sqlite3.connect(str(self.db_path), timeout=20)
+        try:
+            con.execute('BEGIN IMMEDIATE')
+            existing = con.execute(
+                'SELECT status, updated_at FROM outgoing_message_dedupe WHERE message_key=?',
+                (message_key,)
+            ).fetchone()
+            if existing:
+                status, updated_at = existing
+                age = now - float(updated_at or 0)
+                active_window = dedupe_seconds if status == 'sent' else 90
+                if age < active_window:
+                    con.rollback()
+                    return None
+                con.execute('DELETE FROM outgoing_message_dedupe WHERE message_key=?', (message_key,))
+            con.execute(
+                'INSERT INTO outgoing_message_dedupe(message_key,peer_id,claim_id,status,updated_at) VALUES(?,?,?,?,?)',
+                (message_key, int(peer_id), claim_id, 'pending', now)
+            )
+            # Keep the table bounded while retaining a generous duplicate history.
+            con.execute('DELETE FROM outgoing_message_dedupe WHERE updated_at < ?', (now - 86400,))
+            con.commit()
+            return message_key, claim_id
+        except Exception:
+            con.rollback()
+            raise
+        finally:
+            con.close()
+
+    def _finish_publish_reservation(self, reservation, sent):
+        if not reservation:
+            return
+        message_key, claim_id = reservation
+        con = sqlite3.connect(str(self.db_path), timeout=20)
+        try:
+            if sent:
+                con.execute(
+                    "UPDATE outgoing_message_dedupe SET status='sent', updated_at=? WHERE message_key=? AND claim_id=?",
+                    (time.time(), message_key, claim_id)
+                )
+            else:
+                con.execute(
+                    'DELETE FROM outgoing_message_dedupe WHERE message_key=? AND claim_id=?',
+                    (message_key, claim_id)
+                )
+            con.commit()
+        finally:
+            con.close()
+
     async def send_publish_message(self, peer_id, message, **kwargs):
-        """Conservative sender: spaces messages and honors Telegram FloodWait without retry loops."""
+        """Send once per destination and suppress identical concurrent/recent publications."""
         cfg = self.cfg()
         paused_until = float(cfg.get("publish_pause_until", 0) or 0)
         if paused_until > time.time():
             raise RuntimeError(f"انتشار تا {int(paused_until - time.time())} ثانیه به‌دلیل محدودیت تلگرام متوقف است.")
+
+        reservation = self._reserve_publish_message(peer_id, message)
+        if reservation is None:
+            raise DuplicatePublishSuppressed('پیام یکسان قبلاً ارسال شده یا ارسال آن در حال انجام است.')
+
         spacing = max(2.0, min(8.0, float(cfg.get("send_spacing_seconds", 3) or 3)))
         wait = spacing - (time.monotonic() - self.last_publish_send_monotonic)
-        if wait > 0:
-            await asyncio.sleep(wait)
         try:
+            if wait > 0:
+                await asyncio.sleep(wait)
             result = await self.bot.send_message(peer_id, message, **kwargs)
             self.last_publish_send_monotonic = time.monotonic()
+            self._finish_publish_reservation(reservation, sent=True)
             return result
         except FloodWaitError as exc:
+            self._finish_publish_reservation(reservation, sent=False)
             seconds = max(60, int(getattr(exc, "seconds", 60) or 60))
             cfg["publish_pause_until"] = time.time() + seconds + 5
             self.state["servicewatch"] = cfg
+            raise
+        except BaseException:
+            self._finish_publish_reservation(reservation, sent=False)
             raise
 
     @staticmethod
@@ -820,6 +908,7 @@ class ProxyHunter:
             title = str(destination.get("title") or peer_id)
             row = destination["row"]
             delivered_any = False
+            duplicate_suppressed = False
             paused = False
 
             seen_config = set(row.get("published_config_keys", []))
@@ -881,6 +970,9 @@ class ProxyHunter:
                     config_count += len(included_config)
                     row["published_config_keys"] = (list(row.get("published_config_keys", [])) + [x[1] for x in included_config])[-1000:]
                     row["last_config_publish"] = now
+                except DuplicatePublishSuppressed:
+                    duplicate_suppressed = True
+                    print("[PUBLISH DEDUPE] config already sent", peer_id, title)
                 except FloodWaitError as exc:
                     paused = True
                     errors.append({"peer_id": peer_id, "kind": "config", "error": f"FloodWait {getattr(exc, 'seconds', '?')}s"})
@@ -942,6 +1034,9 @@ class ProxyHunter:
                                 errors.append({"peer_id": peer_id, "kind": "pin", "error": f"FloodWait {seconds}s"})
                             except Exception as exc:
                                 print("[PUBLISH PIN SKIPPED]", peer_id, type(exc).__name__, str(exc)[:140])
+                    except DuplicatePublishSuppressed:
+                        duplicate_suppressed = True
+                        print("[PUBLISH DEDUPE] proxy already sent", peer_id, title)
                     except FloodWaitError as exc:
                         paused = True
                         errors.append({"peer_id": peer_id, "kind": "proxy", "error": f"FloodWait {getattr(exc, 'seconds', '?')}s"})
@@ -954,7 +1049,7 @@ class ProxyHunter:
             if delivered_any:
                 row["last_publish"] = now
                 sent += 1
-            else:
+            elif not duplicate_suppressed:
                 failed += 1
             if paused:
                 break
@@ -2171,6 +2266,25 @@ API_HASH = str(API_HASH).strip()
 BOT_TOKEN = str(BOT_TOKEN).strip()
 SESSION_KEY = str(SESSION_KEY).strip().strip('"').strip("'")
 DATA_DIR = Path(DATA_DIR).expanduser()
+INSTANCE_LOCK_HANDLE = None
+
+
+def acquire_single_instance_lock():
+    """Allow only one running bot process per persistent DATA_DIR."""
+    global INSTANCE_LOCK_HANDLE
+    lock_path = DATA_DIR / '.bot_instance.lock'
+    handle = lock_path.open('a+', encoding='utf-8')
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            print('[INSTANCE LOCK] Another bot process already owns /data; this replica will exit.')
+            return False
+    INSTANCE_LOCK_HANDLE = handle  # Keep the descriptor open while the process runs.
+    return True
+
+
 try:
     FERNET = Fernet(SESSION_KEY.encode())
 except Exception as exc:
@@ -3265,9 +3379,12 @@ async def piu_run_treasury():
         if not response:
             raise RuntimeError("پاسخ دستور پیو خزانه دریافت نشد")
         rows = _piu_button_rows(response)
-        if len(rows) < 2 or not rows[1]:
-            raise RuntimeError("دکمه سمت چپ ردیف دوم خزانه پیدا نشد")
-        await owner_api_call(response.click, 1, 0, source="piu_treasury_button")
+        # Only click the RIGHT button when the second row has exactly two buttons.
+        # With any other layout, leave the response untouched.
+        if len(rows) >= 2 and len(rows[1]) == 2:
+            await owner_api_call(response.click, 1, 1, source="piu_treasury_button_right")
+        else:
+            print("[PIU TREASURY] second row does not contain exactly two buttons; no click performed")
         cfg["last_treasury"] = time.time()
         cfg["last_error"] = ""
         save_bot_state()
@@ -3839,6 +3956,10 @@ async def publish_status_report(force=False):
                 row['last_status_publish'] = int(time.time())
                 row['last_status_fingerprint'] = fingerprint
                 sent += 1
+            except DuplicatePublishSuppressed:
+                unchanged += 1
+                print('[STATUS PUBLISH DEDUPE]', peer_id)
+                continue
             except FloodWaitError as exc:
                 seconds = max(60, int(getattr(exc, 'seconds', 60) or 60))
                 cfg['publish_pause_until'] = time.time() + seconds + 5
@@ -4502,6 +4623,8 @@ async def background_loop():
 
 async def main():
     global bot, PROXYHUNTER, PROXYFINDER, V2RAYFINDER, BOT_USER_ID, BACKGROUND_TASK
+    if not acquire_single_instance_lock():
+        return
     load_state()
     apply_pending_bot_session_restore()
     bot=TelegramClient(str(BOT_SESSION_FILE),API_ID,API_HASH)
