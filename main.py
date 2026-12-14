@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from html.parser import HTMLParser
 from telethon import TelegramClient, events, Button, functions
 from telethon.sessions import StringSession
-from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError, PasswordHashInvalidError, FloodWaitError
+from telethon.errors import FloodWaitError
 from cryptography.fernet import Fernet
 import aiohttp
 
@@ -1754,12 +1754,13 @@ DATA_DIR = Path(os.getenv('RAILWAY_VOLUME_MOUNT_PATH') or os.getenv('DATA_DIR') 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = DATA_DIR / 'bot_state.json'
 OWNER_SESSION_FILE = DATA_DIR / 'owner_session.enc'
+OWNER_SESSION_ENC_B64 = os.getenv('OWNER_SESSION_ENC_B64', '').strip()
 BOT_SESSION_FILE = DATA_DIR / 'service_bot'
 
 DEFAULT_STATE = {
     'piu_piu': {'enabled': False, 'chat_id': None, 'chat_title': '', 'treasury_interval_minutes': 60,
                 'last_dungeon': 0, 'last_treasury': 0, 'last_error': ''},
-    'servicewatch': {'status_publish_enabled': False, 'status_publish_interval': 900, 'status_last_publish': 0, 'status_last_attempt': 0, 'status_last_fingerprint': '', 'last_scan_attempt': 0, 'last_discovery_attempt': 0, 'last_publish_attempt': 0, 'publish_pause_until': 0, 'send_spacing_seconds': 3}, 'proxy_finder': {}, 'v2ray_finder': {}, 'owner_api_pause_until': 0
+    'servicewatch': {'status_publish_enabled': False, 'status_publish_interval': 900, 'status_last_publish': 0, 'status_last_attempt': 0, 'status_last_fingerprint': '', 'last_scan_attempt': 0, 'last_discovery_attempt': 0, 'last_publish_attempt': 0, 'publish_pause_until': 0, 'send_spacing_seconds': 3}, 'proxy_finder': {}, 'v2ray_finder': {}, 'owner_api_pause_until': 0, 'owner_session_disabled': False
 }
 STATE = {}
 
@@ -1798,7 +1799,6 @@ PIU_DUNGEON_INTERVAL = 3 * 60 * 60
 PIU_TASKS = {}
 PIU_LOCKS = {'dungeon': asyncio.Lock(), 'treasury': asyncio.Lock()}
 FLOWS = {}
-LOGIN_PENDING = {}
 BACKGROUND_TASK = None
 
 
@@ -1818,16 +1818,28 @@ async def owner_session_authorized():
         return False
 
 async def load_owner_session():
+    """Load an encrypted owner session; never collect OTP/2FA inside the bot chat."""
     global owner_client
-    if not OWNER_SESSION_FILE.exists():
+    if STATE.get('owner_session_disabled'):
+        print('[OWNER SESSION] disabled by owner')
         return False
     try:
-        encrypted = OWNER_SESSION_FILE.read_bytes()
+        if OWNER_SESSION_ENC_B64:
+            encrypted = base64.b64decode(OWNER_SESSION_ENC_B64, validate=True)
+        elif OWNER_SESSION_FILE.exists():
+            encrypted = OWNER_SESSION_FILE.read_bytes()
+        else:
+            return False
         session_string = FERNET.decrypt(encrypted).decode('utf-8')
         candidate = TelegramClient(StringSession(session_string), API_ID, API_HASH)
         await candidate.connect()
         if not await candidate.is_user_authorized():
-            await candidate.disconnect(); return False
+            await candidate.disconnect()
+            return False
+        me = await candidate.get_me()
+        if int(me.id) != OWNER_ID:
+            await candidate.disconnect()
+            raise RuntimeError('سشن ذخیره‌شده متعلق به OWNER_ID نیست')
         owner_client = candidate
         print('[OWNER SESSION] authorized')
         return True
@@ -1900,6 +1912,83 @@ async def show(event, text, buttons=None):
         await event.edit(text, buttons=buttons, parse_mode='html', link_preview=False)
     except Exception:
         await event.respond(text, buttons=buttons, parse_mode='html', link_preview=False)
+
+def numeric_pad_view(flow):
+    """Render an inline numeric keypad; digits appear in this bot message."""
+    step = str(flow.get('step', ''))
+    prompts = {
+        'piu_interval': 'فاصله خزانه Piu Piu را انتخاب کن؛ ۵ تا ۱۴۴۰ دقیقه.',
+        'dest_interval': 'فاصله انتشار Proxy/Config برای این مقصد؛ ۵ تا ۱۴۴۰ دقیقه.',
+        'dest_status_interval': 'فاصله گزارش سلامت برای این مقصد؛ ۵ تا ۱۴۴۰ دقیقه.',
+    }
+    value = str(flow.get('buffer', ''))
+    shown = html.escape(value) if value else '—'
+    text = (
+        '🔢 <b>صفحه‌کلید عددی</b>\n━━━━━━━━━━━━━━━━━━\n'
+        + prompts.get(step, 'عدد را وارد کن.')
+        + f'\n\n<b>مقدار انتخاب‌شده:</b> <code>{shown}</code>'
+        + '\n\nبا لمس هر رقم، همان رقم به مقدار بالا اضافه می‌شود.'
+    )
+    rows = [
+        [Button.inline('1', data=b'np:1'), Button.inline('2', data=b'np:2'), Button.inline('3', data=b'np:3')],
+        [Button.inline('4', data=b'np:4'), Button.inline('5', data=b'np:5'), Button.inline('6', data=b'np:6')],
+        [Button.inline('7', data=b'np:7'), Button.inline('8', data=b'np:8'), Button.inline('9', data=b'np:9')],
+        [Button.inline('⌫ حذف آخرین رقم', data=b'np:back'), Button.inline('0', data=b'np:0'), Button.inline('🧹 پاک‌کردن', data=b'np:clear')],
+        [Button.inline('✅ تأیید عدد', data=b'np:ok'), Button.inline('❌ لغو', data=b'np:cancel')],
+    ]
+    return text, rows
+
+
+async def open_numeric_pad(event, user_id, step, peer_id=None):
+    flow = {'step': step, 'numeric_pad': True, 'buffer': ''}
+    if peer_id is not None:
+        flow['peer_id'] = str(peer_id)
+    FLOWS[user_id] = flow
+    text, rows = numeric_pad_view(flow)
+    await show(event, text, rows)
+
+
+async def finish_numeric_pad(event, user_id, flow):
+    step = flow.get('step')
+    raw_value = str(flow.get('buffer', '')).strip()
+    if not raw_value.isdigit():
+        await event.answer('ابتدا با دکمه‌های عددی مقدار را وارد کن.', alert=True)
+        return
+    value = int(raw_value)
+    if not 5 <= value <= 1440:
+        await event.answer('عدد باید بین ۵ تا ۱۴۴۰ دقیقه باشد.', alert=True)
+        return
+
+    if step == 'piu_interval':
+        piu_config()['treasury_interval_minutes'] = value
+        save_state()
+        FLOWS.pop(user_id, None)
+        text, rows = piu_panel()
+        await show(event, f'✅ فاصله خزانه روی {value} دقیقه تنظیم شد.\n\n' + text, rows)
+        return
+
+    if step in ('dest_interval', 'dest_status_interval'):
+        peer_key = str(flow.get('peer_id', ''))
+        try:
+            row = destination_row_for_ui(peer_key)
+        except Exception:
+            FLOWS.pop(user_id, None)
+            await event.answer('مقصد دیگر در دسترس نیست؛ دوباره آن را انتخاب کن.', alert=True)
+            return
+        if step == 'dest_interval':
+            row['interval_seconds'] = value * 60
+            label = 'Proxy/Config'
+        else:
+            row['status_interval_seconds'] = value * 60
+            label = 'گزارش سلامت'
+        save_state()
+        FLOWS.pop(user_id, None)
+        text, rows = destination_settings_panel(peer_key)
+        await show(event, f'✅ فاصله {label} برای این مقصد روی {value} دقیقه تنظیم شد.\n\n' + text, rows)
+        return
+
+    await event.answer('این نوع ورودی عددی دیگر فعال نیست.', alert=True)
+
 
 async def _game_data_sender_is_bot(message):
     try:
@@ -2451,6 +2540,40 @@ async def callback_handler(event):
         await event.answer('این پنل فقط برای مالک است.', alert=True); return
     raw=(event.data or b'').decode('utf-8','ignore'); action,_,arg=raw.partition(':')
     try:
+        if action == 'np':
+            flow = FLOWS.get(user_id)
+            if not flow or not flow.get('numeric_pad'):
+                await event.answer('این صفحه‌کلید منقضی شده است؛ دوباره از پنل بازش کن.', alert=True)
+                return
+            current = str(flow.get('buffer', ''))
+            if arg.isdigit() and len(arg) == 1:
+                if len(current) >= 4:
+                    await event.answer('حداکثر ۴ رقم مجاز است.', alert=True)
+                    return
+                flow['buffer'] = current + arg
+            elif arg == 'back':
+                flow['buffer'] = current[:-1]
+            elif arg == 'clear':
+                flow['buffer'] = ''
+            elif arg == 'cancel':
+                step = flow.get('step')
+                peer_key = flow.get('peer_id')
+                FLOWS.pop(user_id, None)
+                if step in ('dest_interval', 'dest_status_interval') and peer_key is not None:
+                    text, rows = destination_settings_panel(str(peer_key))
+                else:
+                    text, rows = piu_panel()
+                await show(event, 'ورود عددی لغو شد.\n\n' + text, rows)
+                return
+            elif arg == 'ok':
+                await finish_numeric_pad(event, user_id, flow)
+                return
+            else:
+                await event.answer('دکمه نامعتبر است.', alert=True)
+                return
+            text, rows = numeric_pad_view(flow)
+            await show(event, text, rows)
+            return
         if action=='menu':
             t,r=main_panel(); await show(event,t,r)
         elif action=='login_info':
@@ -2460,12 +2583,26 @@ async def callback_handler(event):
             if connected:
                 rows.append([Button.inline('🔌 قطع اتصال سشن', data=b'login_logout_confirm')])
             else:
-                rows.append([Button.inline('🔐 شروع اتصال سشن', data=b'login_start')])
+                rows.append([Button.inline('📘 راهنمای اتصال امن', data=b'login_start')])
+                rows.append([Button.inline('🔄 بارگذاری سشن از تنظیمات', data=b'login_reload_env')])
             rows.append([Button.inline('⬅️ منوی اصلی', data=b'menu')])
-            await show(event, '🔐 <b>مدیریت اتصال اکانت مالک</b>\n━━━━━━━━━━━━━━━━━━\n'+state_text+'\n\nکد ورود و رمز دومرحله‌ای فقط برای برقراری سشن استفاده می‌شوند؛ سشن ذخیره‌شده رمزنگاری می‌شود.', rows)
+            await show(event, '🔐 <b>مدیریت اتصال اکانت مالک</b>\n━━━━━━━━━━━━━━━━━━\n'+state_text+'\n\nبرای امنیت حساب، شماره، کد ورود و رمز دومرحله‌ای را در گفت‌وگوی ربات وارد نکن. ورود فقط روی سیستم خودت انجام می‌شود.', rows)
         elif action=='login_start':
-            FLOWS[user_id]={'step':'login_phone'}
-            await show(event,'شماره تلفن اکانت مالک را با کد کشور بفرست.\nکد ورود یا رمز دومرحله‌ای را با هیچ‌کس به اشتراک نگذار.\nلغو: /cancel')
+            guide = ('🔐 <b>اتصال امن سشن مالک</b>\n━━━━━━━━━━━━━━━━━━\n'
+                     '۱) فایل <code>setup_owner_session.py</code> را در کامپیوتر خودت اجرا کن.\n'
+                     '۲) شماره، کد و رمز دومرحله‌ای را فقط در پنجره ترمینال خودت وارد کن؛ این اطلاعات به ربات ارسال نمی‌شوند.\n'
+                     '۳) ابزار یک مقدار رمزنگاری‌شده با نام <code>OWNER_SESSION_ENC_B64</code> می‌سازد. آن را فقط در Variables پروژه Railway قرار بده.\n'
+                     '۴) ربات را راه‌اندازی مجدد کن و این صفحه را تازه‌سازی کن.\n\n'
+                     '⚠️ هرگز کد ورود، رمز دومرحله‌ای یا مقدار سشن را برای هیچ‌کس نفرست؛ حتی پشتیبانی.')
+            await show(event, guide, [[Button.inline('🔄 بررسی اتصال', data=b'login_reload_env')], [Button.inline('⬅️ بازگشت', data=b'login_info')]])
+        elif action=='login_reload_env':
+            STATE['owner_session_disabled'] = False
+            save_state()
+            connected = await load_owner_session()
+            if connected and piu_config().get('enabled') and piu_config().get('chat_id'):
+                piu_start_tasks()
+            msg = '✅ سشن مالک با موفقیت بارگذاری شد.' if connected else 'سشنی بارگذاری نشد. مقدار OWNER_SESSION_ENC_B64 و SESSION_KEY را در تنظیمات محیطی بررسی کن.'
+            await show(event, msg, [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')], [Button.inline('⬅️ منوی اصلی', data=b'menu')]])
         elif action=='login_logout_confirm':
             await show(event,'⚠️ با قطع اتصال، کارهای Piu Piu هم متوقف می‌شوند. مطمئنی؟',[[Button.inline('بله، قطع کن',data=b'login_logout'),Button.inline('انصراف',data=b'login_info')]])
         elif action=='login_logout':
@@ -2474,8 +2611,9 @@ async def callback_handler(event):
                 try: await owner_client.disconnect()
                 finally: owner_client=None
             if OWNER_SESSION_FILE.exists(): OWNER_SESSION_FILE.unlink()
+            STATE['owner_session_disabled'] = True
             piu_stop_tasks(); piu_config()['enabled']=False; save_state()
-            await show(event,'✅ سشن مالک قطع شد و فایل رمزنگاری‌شده حذف شد.',[[Button.inline('⬅️ منوی اصلی',data=b'menu')]])
+            await show(event,'✅ سشن از این ربات قطع شد. برای لغو کامل دسترسی، نشست ناشناس را از Telegram → Settings → Devices نیز خارج کن و در Railway مقدار OWNER_SESSION_ENC_B64 را حذف کن.',[[Button.inline('⬅️ منوی اصلی',data=b'menu')]])
         elif action=='pp_menu':
             t,r=piu_panel(); await show(event,t,r)
         elif action=='pp_groups':
@@ -2507,7 +2645,7 @@ async def callback_handler(event):
             if not 5<=v<=1440: raise ValueError('فاصله باید ۵ تا ۱۴۴۰ دقیقه باشد')
             piu_config()['treasury_interval_minutes']=v; save_state(); t,r=piu_panel(); await show(event,t,r)
         elif action=='pp_interval_custom':
-            FLOWS[user_id]={'step':'piu_interval'}; await show(event,'عدد فاصله خزانه را بفرست (۵ تا ۱۴۴۰ دقیقه).\nلغو: /cancel',[[Button.inline('لغو',data=b'pp_menu')]])
+            await open_numeric_pad(event, user_id, 'piu_interval')
         elif action=='pp_dungeon_now':
             await event.answer('در حال اجرای دانجن…'); ok=await piu_run_dungeon(); await event.respond('دانجن انجام شد.' if ok else 'سطح دانجن واجد شرایط نبود.')
         elif action=='pp_treasury_now':
@@ -2752,8 +2890,9 @@ async def callback_handler(event):
                 if action=='sw_dest_interval_set': row['interval_seconds']=seconds
                 else: row['status_interval_seconds']=seconds
             elif action in ('sw_dest_interval_custom','sw_dest_status_interval_custom'):
-                FLOWS[user_id]={'step':'dest_interval' if action=='sw_dest_interval_custom' else 'dest_status_interval','peer_id':peer_key}
-                await show(event,'فاصله را به دقیقه بفرست (۵ تا ۱۴۴۰).\nلغو: /cancel'); return
+                numeric_step = 'dest_interval' if action=='sw_dest_interval_custom' else 'dest_status_interval'
+                await open_numeric_pad(event, user_id, numeric_step, peer_id=peer_key)
+                return
             elif action=='sw_dest_remove':
                 if peer_key=='owner': await event.answer('پیوی مالک را از این فهرست حذف نمی‌توان کرد.',alert=True); return
                 pid=int(peer_key); cfg=PROXYHUNTER.cfg()
@@ -2795,26 +2934,21 @@ async def message_handler(event):
         await event.respond(f"Bot: online\nOwner session: {'connected' if await owner_session_authorized() else 'not connected'}\nPiu Piu: {'enabled' if piu_config()['enabled'] else 'disabled'}")
         return
     if text=='/login':
-        if await owner_session_authorized(): await event.respond('سشن مالک همین حالا متصل است. برای جایگزینی ابتدا /logoutsession را بزن.'); return
-        FLOWS[uid]={'step':'login_phone'}; await event.respond('شماره تلفن اکانت مالک را با کد کشور بفرست. این شماره فقط برای ورود تلگرام استفاده می‌شود.\nلغو: /cancel'); return
+        t, r = main_panel()
+        await event.respond('برای اتصال امن سشن، دکمه «اتصال سشن مالک» را در پنل بزن. کد ورود و رمز دومرحله‌ای را در چت ربات نفرست؛ ورود باید با setup_owner_session.py روی کامپیوتر خودت انجام شود.', buttons=r)
+        return
     if text=='/logoutsession':
         global owner_client
         if owner_client:
             await owner_client.disconnect(); owner_client=None
         if OWNER_SESSION_FILE.exists(): OWNER_SESSION_FILE.unlink()
+        STATE['owner_session_disabled'] = True
         piu_stop_tasks(); piu_config()['enabled']=False; save_state()
-        await event.respond('سشن محلی حذف شد و Piu Piu خاموش شد.'); return
+        await event.respond('سشن از ربات قطع شد. برای لغو کامل، نشست را از Telegram → Settings → Devices خارج کن و OWNER_SESSION_ENC_B64 را از Railway Variables حذف کن.'); return
     if text=='/cancel':
-        pending=LOGIN_PENDING.pop(uid,None)
-        if pending:
-            try: await pending['client'].disconnect()
-            except Exception: pass
-        FLOWS.pop(uid,None); await event.respond('عملیات لغو شد.'); return
+        FLOWS.pop(uid,None); await event.respond('عملیات جاری لغو شد. هیچ فرایند ورود تلگرامی در چت ربات انجام نمی‌شود.'); return
     flow=FLOWS.get(uid,{})
     step=flow.get('step')
-    if step in ('login_phone','login_code','login_password'):
-        try: await event.delete()
-        except Exception: pass
     if step in ('dest_schedule_start','dest_schedule_end','dest_timezone','dest_interval','dest_status_interval'):
         peer_key=flow.get('peer_id','owner')
         try:
@@ -2848,39 +2982,6 @@ async def message_handler(event):
         else: row['status_interval_seconds']=minutes*60
         FLOWS.pop(uid,None); save_state()
         t,r=destination_settings_panel(peer_key); await event.respond('✅ فاصله مقصد ذخیره شد.\n\n'+t,buttons=r); return
-    if step=='login_phone':
-        phone=text
-        candidate=TelegramClient(StringSession(),API_ID,API_HASH)
-        try:
-            await candidate.connect(); sent=await candidate.send_code_request(phone)
-            LOGIN_PENDING[uid]={'client':candidate,'phone':phone,'phone_code_hash':sent.phone_code_hash}
-            FLOWS[uid]={'step':'login_code'}
-            await event.respond('کد ورود تلگرام را وارد کن. کد را با هیچ‌کس به اشتراک نگذار.\nلغو: /cancel')
-        except Exception as exc:
-            await candidate.disconnect(); await event.respond(f'خطا در ارسال کد: {type(exc).__name__}: {str(exc)[:150]}')
-        return
-    if step=='login_code':
-        pending=LOGIN_PENDING.get(uid)
-        if not pending: FLOWS.pop(uid,None); await event.respond('درخواست ورود منقضی شده؛ دوباره /login را بزن.'); return
-        try:
-            await pending['client'].sign_in(phone=pending['phone'],code=text,phone_code_hash=pending['phone_code_hash'])
-            await _finish_owner_login(uid,pending['client']); return
-        except SessionPasswordNeededError:
-            FLOWS[uid]={'step':'login_password'}; await event.respond('رمز دومرحله‌ای تلگرام را وارد کن.'); return
-        except (PhoneCodeInvalidError,PhoneCodeExpiredError) as exc:
-            await event.respond(f'کد معتبر نیست یا منقضی شده: {type(exc).__name__}. دوباره کد را بفرست یا /cancel.'); return
-        except Exception as exc:
-            await event.respond(f'ورود ناموفق: {type(exc).__name__}: {str(exc)[:150]}'); return
-    if step=='login_password':
-        pending=LOGIN_PENDING.get(uid)
-        if not pending: FLOWS.pop(uid,None); await event.respond('درخواست ورود منقضی شده.'); return
-        try:
-            await pending['client'].sign_in(password=text)
-            await _finish_owner_login(uid,pending['client']); return
-        except PasswordHashInvalidError:
-            await event.respond('رمز دومرحله‌ای نادرست است؛ دوباره وارد کن.'); return
-        except Exception as exc:
-            await event.respond(f'ورود ناموفق: {type(exc).__name__}: {str(exc)[:150]}'); return
     if step=='piu_interval':
         try: v=int(text)
         except ValueError: await event.respond('فقط عدد صحیح بین ۵ تا ۱۴۴۰ بفرست.'); return
@@ -2898,25 +2999,7 @@ async def message_handler(event):
             FLOWS.pop(uid,None); save_state(); t,r=servicewatch_panel(); await event.respond('منبع اضافه شد.\n\n'+t,buttons=r)
         except Exception as exc: await event.respond(f'افزودن منبع ناموفق: {type(exc).__name__}: {str(exc)[:160]}')
         return
-    await event.respond('از /start برای باز کردن پنل استفاده کن. دستورها: /login /status /cancel')
-
-async def _finish_owner_login(uid, candidate):
-    global owner_client
-    try:
-        me=await candidate.get_me()
-        if int(me.id)!=OWNER_ID:
-            await candidate.disconnect(); LOGIN_PENDING.pop(uid,None); FLOWS.pop(uid,None)
-            await bot.send_message(uid,'این اکانت متعلق به OWNER_ID تنظیم‌شده نیست؛ سشن ذخیره نشد.'); return
-        if owner_client and owner_client is not candidate: await owner_client.disconnect()
-        owner_client=candidate
-        await save_owner_session()
-        LOGIN_PENDING.pop(uid,None); FLOWS.pop(uid,None)
-        await bot.send_message(uid,'✅ سشن مالک با موفقیت و به‌صورت رمزنگاری‌شده ذخیره شد.')
-        if piu_config().get('enabled') and piu_config().get('chat_id'): piu_start_tasks()
-    except Exception as exc:
-        await bot.send_message(uid,f'ذخیره سشن ناموفق بود: {type(exc).__name__}: {str(exc)[:150]}')
-
-
+    await event.respond('از /start برای باز کردن پنل استفاده کن. دستورها: /login /status /cancel؛ ورود امن با setup_owner_session.py روی کامپیوتر انجام می‌شود')
 
 # -------------------- Background workers --------------------
 async def background_loop():
@@ -2971,7 +3054,7 @@ async def main():
     if authorized and piu_config().get('enabled') and piu_config().get('chat_id'):
         piu_start_tasks()
     BACKGROUND_TASK=asyncio.create_task(background_loop(),name='tools-background')
-    await notify_owner('✅ ربات ابزارها فعال شد.\nسشن مالک: '+('متصل' if authorized else 'متصل نیست؛ /login را بفرست.'),buttons=main_panel()[1])
+    await notify_owner('✅ ربات ابزارها فعال شد.\nسشن مالک: '+('متصل' if authorized else 'متصل نیست؛ از دکمه اتصال امن در پنل استفاده کن.'),buttons=main_panel()[1])
     print('[STARTED] clean tools bot; owner_session=',authorized,'data_dir=',DATA_DIR)
     try:
         await bot.run_until_disconnected()
