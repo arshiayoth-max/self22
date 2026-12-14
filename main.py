@@ -17,6 +17,22 @@ from telethon.errors import (
 from cryptography.fernet import Fernet
 import aiohttp
 
+
+# ==================== تنظیمات اصلی ربات ====================
+# مقادیر شخصی خودت را فقط در همین قسمت وارد کن.
+# نکته امنیتی: اگر مخزن GitHub عمومی باشد، این اطلاعات برای همه قابل مشاهده است.
+
+API_ID = 36006348                      # عدد API ID از my.telegram.org
+API_HASH = "caa664949252baecd0b18ce3bf589b91"                       # API HASH از my.telegram.org
+BOT_TOKEN = "9077647903:AAHJXJcZbTUotjnkoATYB-4uVb6f6FsVcJA"                      # توکن ربات از @BotFather
+OWNER_ID = 6646045908                       # آیدی عددی اکانت مالک تلگرام
+SESSION_KEY = IBdqwaPSDexzliykGR76Jw0WRqVmaYwm-2aCsKGsL0c=""                    # کلید Fernet؛ دستور ساخت در توضیحات اجرا
+OWNER_SESSION_ENC_B64 = ""          # اختیاری؛ معمولاً خالی بماند و از دکمه اتصال سشن استفاده کن
+OCR_LANG = "eng+fas"                # زبان OCR
+DATA_DIR = Path("/data")            # مسیر Volume در Railway؛ باید Volume روی همین مسیر وصل شود
+
+# ===========================================================
+
 try:
     from PIL import Image, ImageDraw, ImageFont
 except Exception:
@@ -1930,7 +1946,7 @@ async def _message_payload_text(owner, message):
                                     pass
                             if pytesseract is not None:
                                 try:
-                                    lang = os.getenv("OCR_LANG", "eng+fas")
+                                    lang = OCR_LANG
                                     ocr_text = await asyncio.to_thread(pytesseract.image_to_string, image, lang=lang)
                                 except Exception:
                                     try:
@@ -2142,28 +2158,32 @@ async def scan_owner_source_batch(force=False):
             "configs_tested": min(100, len(fresh_configs)), "errors": errors[:15]}
 
 # -------------------- Runtime configuration --------------------
-def env_required(name):
-    value = os.getenv(name, '').strip()
-    if not value:
-        raise RuntimeError(f"متغیر محیطی {name} تنظیم نشده است")
-    return value
+if not isinstance(API_ID, int) or API_ID <= 0:
+    raise RuntimeError('مقدار API_ID را در بخش تنظیمات ابتدای main.py وارد کن.')
+if not str(API_HASH).strip():
+    raise RuntimeError('مقدار API_HASH را در بخش تنظیمات ابتدای main.py وارد کن.')
+if not str(BOT_TOKEN).strip():
+    raise RuntimeError('مقدار BOT_TOKEN را در بخش تنظیمات ابتدای main.py وارد کن.')
+if not isinstance(OWNER_ID, int) or OWNER_ID <= 0:
+    raise RuntimeError('مقدار OWNER_ID را در بخش تنظیمات ابتدای main.py وارد کن.')
+if not str(SESSION_KEY).strip():
+    raise RuntimeError('مقدار SESSION_KEY را در بخش تنظیمات ابتدای main.py وارد کن. دستور ساخت کلید در راهنمای تنظیمات آمده است.')
 
-API_ID = int(env_required('API_ID'))
-API_HASH = env_required('API_HASH')
-BOT_TOKEN = env_required('BOT_TOKEN')
-OWNER_ID = int(env_required('OWNER_ID'))
-SESSION_KEY = env_required('SESSION_KEY').strip().strip('"').strip("'")
+API_HASH = str(API_HASH).strip()
+BOT_TOKEN = str(BOT_TOKEN).strip()
+SESSION_KEY = str(SESSION_KEY).strip().strip('"').strip("'")
+OWNER_SESSION_ENC_B64 = str(OWNER_SESSION_ENC_B64 or '').strip()
+OCR_LANG = str(OCR_LANG or 'eng+fas').strip()
+DATA_DIR = Path(DATA_DIR).expanduser()
 try:
     FERNET = Fernet(SESSION_KEY.encode())
 except Exception as exc:
-    raise RuntimeError('SESSION_KEY معتبر نیست؛ کلید Fernet با طول ۴۴ کاراکتر لازم است.') from exc
-DATA_DIR = Path(os.getenv('RAILWAY_VOLUME_MOUNT_PATH') or os.getenv('DATA_DIR') or './data').expanduser()
+    raise RuntimeError('SESSION_KEY معتبر نیست؛ کلید Fernet باید دقیقاً یک کلید معتبر Fernet با طول ۴۴ کاراکتر باشد.') from exc
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = DATA_DIR / 'bot_state.json'
 OWNER_SESSION_FILE = DATA_DIR / 'owner_session.enc'
 BACKUP_DIR = DATA_DIR / 'backups'
 BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-OWNER_SESSION_ENC_B64 = os.getenv('OWNER_SESSION_ENC_B64', '').strip()
 OWNER_LOGIN_TIMEOUT = 180
 BOT_SESSION_FILE = DATA_DIR / 'service_bot'
 
@@ -3907,7 +3927,7 @@ async def callback_handler(event):
             connected = await load_owner_session()
             if connected and piu_config().get('enabled') and piu_config().get('chat_id'):
                 piu_start_tasks()
-            msg = '✅ سشن مالک با موفقیت بارگذاری شد.' if connected else 'سشنی بارگذاری نشد. مقدار OWNER_SESSION_ENC_B64 و SESSION_KEY را در تنظیمات محیطی بررسی کن.'
+            msg = '✅ سشن مالک با موفقیت بارگذاری شد.' if connected else 'سشنی بارگذاری نشد. بخش تنظیمات ابتدای main.py و مقدار SESSION_KEY را بررسی کن.'
             await show(event, msg, [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')], [Button.inline('⬅️ منوی اصلی', data=b'menu')]])
         elif action=='login_logout_confirm':
             await show(event,'⚠️ با قطع اتصال، کارهای Piu Piu هم متوقف می‌شوند. مطمئنی؟',[[Button.inline('بله، قطع کن',data=b'login_logout'),Button.inline('انصراف',data=b'login_info')]])
@@ -3921,7 +3941,7 @@ async def callback_handler(event):
             STATE['owner_session_disabled'] = True
             STATE['owner_session_use_file'] = False
             piu_stop_tasks(); piu_config()['enabled']=False; save_state()
-            await show(event,'✅ سشن از این ربات قطع شد. برای لغو کامل دسترسی، نشست ناشناس را از Telegram → Settings → Devices نیز خارج کن و در Railway مقدار OWNER_SESSION_ENC_B64 را حذف کن.',[[Button.inline('⬅️ منوی اصلی',data=b'menu')]])
+            await show(event,'✅ سشن از این ربات قطع شد. برای لغو کامل دسترسی، نشست را از Telegram → Settings → Devices نیز خارج کن و در صورت استفاده از OWNER_SESSION_ENC_B64، مقدار آن را از تنظیمات ابتدای main.py پاک کن.',[[Button.inline('⬅️ منوی اصلی',data=b'menu')]])
         elif action=='pp_menu':
             t,r=piu_panel(); await show(event,t,r)
         elif action=='pp_groups':
@@ -4341,7 +4361,7 @@ async def message_handler(event):
         STATE['owner_session_disabled'] = True
         STATE['owner_session_use_file'] = False
         piu_stop_tasks(); piu_config()['enabled']=False; save_state()
-        await event.respond('سشن از ربات قطع شد. برای لغو کامل، نشست را از Telegram → Settings → Devices خارج کن و OWNER_SESSION_ENC_B64 را از Railway Variables حذف کن.'); return
+        await event.respond('سشن از ربات قطع شد. برای لغو کامل، نشست را از Telegram → Settings → Devices خارج کن و در صورت استفاده از OWNER_SESSION_ENC_B64، مقدارش را از تنظیمات ابتدای main.py پاک کن.'); return
     if text=='/cancel':
         flow = FLOWS.get(uid, {})
         if flow.get('owner_login'):
