@@ -26,9 +26,7 @@ API_ID = 36006348                      # عدد API ID از my.telegram.org
 API_HASH = "caa664949252baecd0b18ce3bf589b91"                       # API HASH از my.telegram.org
 BOT_TOKEN = "9077647903:AAHJXJcZbTUotjnkoATYB-4uVb6f6FsVcJA"                      # توکن ربات از @BotFather
 OWNER_ID = 6646045908                       # آیدی عددی اکانت مالک تلگرام
-SESSION_KEY = IBdqwaPSDexzliykGR76Jw0WRqVmaYwm-2aCsKGsL0c=""                    # کلید Fernet؛ دستور ساخت در توضیحات اجرا
-OWNER_SESSION_ENC_B64 = ""          # اختیاری؛ معمولاً خالی بماند و از دکمه اتصال سشن استفاده کن
-OCR_LANG = "eng+fas"                # زبان OCR
+SESSION_KEY = "IBdqwaPSDexzliykGR76Jw0WRqVmaYwm-2aCsKGsL0c="  # کلید Fernet
 DATA_DIR = Path("/data")            # مسیر Volume در Railway؛ باید Volume روی همین مسیر وصل شود
 
 # ===========================================================
@@ -1946,7 +1944,7 @@ async def _message_payload_text(owner, message):
                                     pass
                             if pytesseract is not None:
                                 try:
-                                    lang = OCR_LANG
+                                    lang = "eng+fas"
                                     ocr_text = await asyncio.to_thread(pytesseract.image_to_string, image, lang=lang)
                                 except Exception:
                                     try:
@@ -2172,8 +2170,6 @@ if not str(SESSION_KEY).strip():
 API_HASH = str(API_HASH).strip()
 BOT_TOKEN = str(BOT_TOKEN).strip()
 SESSION_KEY = str(SESSION_KEY).strip().strip('"').strip("'")
-OWNER_SESSION_ENC_B64 = str(OWNER_SESSION_ENC_B64 or '').strip()
-OCR_LANG = str(OCR_LANG or 'eng+fas').strip()
 DATA_DIR = Path(DATA_DIR).expanduser()
 try:
     FERNET = Fernet(SESSION_KEY.encode())
@@ -2580,11 +2576,7 @@ async def load_owner_session():
     try:
         # A session created from the in-bot keypad takes precedence over an older
         # environment value. This choice is persisted in bot_state.json.
-        if STATE.get('owner_session_use_file') and OWNER_SESSION_FILE.exists():
-            encrypted = OWNER_SESSION_FILE.read_bytes()
-        elif OWNER_SESSION_ENC_B64:
-            encrypted = base64.b64decode(OWNER_SESSION_ENC_B64, validate=True)
-        elif OWNER_SESSION_FILE.exists():
+        if OWNER_SESSION_FILE.exists():
             encrypted = OWNER_SESSION_FILE.read_bytes()
         else:
             return False
@@ -3941,7 +3933,7 @@ async def callback_handler(event):
             STATE['owner_session_disabled'] = True
             STATE['owner_session_use_file'] = False
             piu_stop_tasks(); piu_config()['enabled']=False; save_state()
-            await show(event,'✅ سشن از این ربات قطع شد. برای لغو کامل دسترسی، نشست را از Telegram → Settings → Devices نیز خارج کن و در صورت استفاده از OWNER_SESSION_ENC_B64، مقدار آن را از تنظیمات ابتدای main.py پاک کن.',[[Button.inline('⬅️ منوی اصلی',data=b'menu')]])
+            await show(event,'✅ سشن از این ربات قطع شد. برای لغو کامل دسترسی، نشست را از Telegram → Settings → Devices نیز خارج کن.',[[Button.inline('⬅️ منوی اصلی',data=b'menu')]])
         elif action=='pp_menu':
             t,r=piu_panel(); await show(event,t,r)
         elif action=='pp_groups':
@@ -4361,7 +4353,7 @@ async def message_handler(event):
         STATE['owner_session_disabled'] = True
         STATE['owner_session_use_file'] = False
         piu_stop_tasks(); piu_config()['enabled']=False; save_state()
-        await event.respond('سشن از ربات قطع شد. برای لغو کامل، نشست را از Telegram → Settings → Devices خارج کن و در صورت استفاده از OWNER_SESSION_ENC_B64، مقدارش را از تنظیمات ابتدای main.py پاک کن.'); return
+        await event.respond('سشن از ربات قطع شد. برای لغو کامل، نشست را از Telegram → Settings → Devices خارج کن.'); return
     if text=='/cancel':
         flow = FLOWS.get(uid, {})
         if flow.get('owner_login'):
