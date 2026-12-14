@@ -3,11 +3,12 @@
 Only the four requested tools are included; unrelated game and commerce modules are excluded.
 """
 import asyncio, base64, hashlib, html, ipaddress, json, os, random, re, secrets, socket, sqlite3, time, urllib.parse, uuid
-from datetime import datetime
+import io, shutil, tempfile, zipfile, mimetypes
+from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from html.parser import HTMLParser
-from telethon import TelegramClient, events, Button, functions
+from telethon import TelegramClient, events, Button, functions, utils
 from telethon.sessions import StringSession
 from telethon.errors import (
     FloodWaitError, PhoneNumberInvalidError, PhoneCodeInvalidError,
@@ -20,6 +21,16 @@ try:
     from PIL import Image, ImageDraw, ImageFont
 except Exception:
     Image = ImageDraw = ImageFont = None
+
+try:
+    import pytesseract
+except Exception:
+    pytesseract = None
+
+try:
+    from pyzbar.pyzbar import decode as decode_qr
+except Exception:
+    decode_qr = None
 
 try:
     from dotenv import load_dotenv
@@ -178,7 +189,7 @@ def destination_is_due(row, purpose, now=None, force=False):
 
 
 def eligible_publish_destinations(cfg, owner_id, purpose, force=False, now=None):
-    """Build due destinations from per-peer settings and the selected publishing mode."""
+    """Build destinations only from verified bot membership; monitored sources are read-only."""
     now = float(time.time() if now is None else now)
     mode = normalize_publish_mode(cfg.get("publish_mode", "owner_only"))
     cfg["publish_mode"] = mode
@@ -186,7 +197,17 @@ def eligible_publish_destinations(cfg, owner_id, purpose, force=False, now=None)
     owner_row = ensure_destination_row(cfg, int(owner_id), "پیوی مالک", "private", owner_private=True)
     if destination_mode_allows(mode, owner_row, owner_private=True) and destination_is_due(owner_row, purpose, now, force):
         out.append({"peer_id": int(owner_id), "title": "پیوی مالک", "row": owner_row, "owner_private": True, "may_pin": False})
-    registry = cfg.setdefault("managed_chats", {})
+
+    inventory = STATE.get("bot_chat_inventory", {}).get("items", [])
+    inventory_by_id = {int(x.get("peer_id", 0)): x for x in inventory
+                       if isinstance(x, dict) and str(x.get("peer_id", "")).lstrip("-").isdigit()}
+    member_ids = globals().get("BOT_MEMBER_CHAT_IDS")
+    if not isinstance(member_ids, set):
+        member_ids = set()
+    # Any chat registered as an extraction source is permanently read-only for publishing.
+    source_ids = {int(pid) for pid, row in telegram_source_registry().get("items", {}).items()
+                  if isinstance(row, dict) and str(pid).lstrip("-").isdigit()}
+
     seen = set()
     for target in cfg.get("publish_targets", []):
         try:
@@ -196,7 +217,16 @@ def eligible_publish_destinations(cfg, owner_id, purpose, force=False, now=None)
         if peer_id in seen:
             continue
         seen.add(peer_id)
-        kind = target.get("kind", "group")
+        if peer_id not in member_ids or peer_id in source_ids:
+            continue
+        if target.get("requires_manual_reenable", False):
+            continue
+        member_row = inventory_by_id.get(peer_id, {})
+        if not member_row.get("membership_verified") or member_row.get("membership_status") != "active":
+            continue
+        if not member_row.get("can_post", False):
+            continue
+        kind = target.get("kind", member_row.get("kind", "group"))
         kind = "channel" if kind == "channel" else "group"
         row = ensure_destination_row(
             cfg, peer_id, target.get("title") or str(peer_id), kind,
@@ -250,7 +280,7 @@ def proxy_config(state):
         seen_target_ids.add(peer_id)
         target["peer_id"] = peer_id
         normalized_targets.append(target)
-        if len(normalized_targets) >= 30:
+        if len(normalized_targets) >= 1000:
             break
     cfg["publish_targets"] = normalized_targets
     cfg["publish_mode"] = normalize_publish_mode(cfg.get("publish_mode", "owner_only"))
@@ -710,6 +740,7 @@ class ProxyHunter:
     async def _publish_best_locked(self, force=False):
         cfg = self.cfg()
         now = time.time()
+        await refresh_bot_chat_inventory(force=False)
         paused_until = float(cfg.get("publish_pause_until", 0) or 0)
         if paused_until > now:
             return {"sent": 0, "failed": 0, "pinned": 0, "reason": "flood_wait_pause",
@@ -901,6 +932,8 @@ class ProxyHunter:
                         paused = True
                         errors.append({"peer_id": peer_id, "kind": "proxy", "error": f"FloodWait {getattr(exc, 'seconds', '?')}s"})
                     except Exception as exc:
+                        if _is_permission_or_membership_error(exc):
+                            mark_bot_chat_unpublishable(peer_id, type(exc).__name__)
                         errors.append({"peer_id": peer_id, "kind": "proxy", "error": f"{type(exc).__name__}: {str(exc)[:120]}"})
                         print("[PUBLISH PROXY ERROR]", peer_id, title, type(exc).__name__, str(exc)[:180])
 
@@ -1086,46 +1119,105 @@ class ProxyFinder:
 
     @staticmethod
     def _extract(text):
-        found = []
-        text = html.unescape(str(text or ""))
-        patterns = [
+        """Extract common Telegram proxy representations from captions, text, and OCR output."""
+        text = html.unescape(str(text or "")).replace("\\/", "/")
+        if not re.search(r"(?:t\.me/proxy|tg://(?:proxy|socks)|(?:socks5|socks|mtproto)://)", text, re.I) and len(text.strip()) < 2_000_000:
+            compact_b64 = re.sub(r"\s+", "", text)
+            if re.fullmatch(r"[A-Za-z0-9_+/=-]{80,}", compact_b64):
+                try:
+                    decoded_b64 = base64.urlsafe_b64decode(compact_b64 + "=" * ((4 - len(compact_b64) % 4) % 4)).decode("utf-8", "ignore")
+                    if re.search(r"(?:t\.me/proxy|tg://(?:proxy|socks)|(?:socks5|socks|mtproto)://)", decoded_b64, re.I):
+                        text += "\n" + decoded_b64
+                except Exception:
+                    pass
+        candidates = []
+        patterns = (
             r'(?:https?://)?t\.me/proxy\?[^\s<>"\']+',
-            r'tg://proxy\?[^\s<>"\']+',
-            r'socks5://[^\s<>"\']+',
-            r'(?P<host>(?:\d{1,3}\.){3}\d{1,3}|[a-zA-Z0-9.-]+)\s*[:|]\s*(?P<port>\d{2,5})\s+(?:secret|رمز)\s*[:=]\s*(?P<secret>[0-9a-fA-F]{16,})',
-        ]
-        for pattern in patterns[:3]:
-            found.extend(re.findall(pattern, text, flags=re.I))
-        for match in re.finditer(patterns[3], text, flags=re.I):
-            found.append(f"mtproto://{match.group('host')}:{match.group('port')}?secret={match.group('secret')}")
+            r'tg://(?:proxy|socks)\?[^\s<>"\']+',
+            r'(?:socks5|socks|mtproto)://[^\s<>"\']+',
+        )
+        for pattern in patterns:
+            candidates.extend(re.findall(pattern, text, flags=re.I))
+
         parsed = []
-        for raw in found:
+        def add(kind, host, port, secret="", username="", password=""):
             try:
-                raw = raw.strip(".,);]}")
+                host = str(host or "").strip().strip("[]")
+                port = int(port or 0)
+                if not host or not (1 <= port <= 65535) or len(host) > 253:
+                    return
+                parsed.append({"type": kind, "host": host, "port": port,
+                               "secret": str(secret or ""), "username": str(username or ""),
+                               "password": str(password or ""), "source": "telegram"})
+            except Exception:
+                return
+
+        for raw in candidates:
+            raw = raw.strip(".,;)]}>\r\n\t،؛")
+            try:
                 if raw.startswith("t.me/proxy"):
                     raw = "https://" + raw
-                if raw.startswith("https://t.me/proxy") or raw.startswith("tg://proxy"):
-                    q = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
-                    host, port, secret = q.get("server", [""])[0], int(q.get("port", [0])[0]), q.get("secret", [""])[0]
-                    kind = "MTProto"
-                    username, password = "", ""
-                elif raw.startswith("socks5://"):
-                    u = urllib.parse.urlparse(raw)
-                    host, port, secret, kind = u.hostname or "", u.port or 0, "", "SOCKS5"
-                    username = urllib.parse.unquote(u.username or "")
-                    password = urllib.parse.unquote(u.password or "")
-                else:
-                    u = urllib.parse.urlparse(raw)
-                    host, port, secret, kind = u.hostname or "", u.port or 0, urllib.parse.parse_qs(u.query).get("secret", [""])[0], "MTProto"
-                    username, password = "", ""
-                if host and 1 <= port <= 65535:
-                    parsed.append({"type": kind, "host": host, "port": port, "secret": secret,
-                                   "username": username, "password": password, "source": "public"})
+                u = urllib.parse.urlsplit(raw)
+                scheme = (u.scheme or "").lower()
+                if "t.me/proxy" in raw or scheme in ("http", "https") and u.netloc.lower() == "t.me":
+                    q = urllib.parse.parse_qs(u.query)
+                    add("MTProto", q.get("server", [""])[0], q.get("port", [0])[0], q.get("secret", [""])[0])
+                elif scheme == "tg" and u.netloc.lower() == "proxy":
+                    q = urllib.parse.parse_qs(u.query)
+                    add("MTProto", q.get("server", [""])[0], q.get("port", [0])[0], q.get("secret", [""])[0])
+                elif scheme == "tg" and u.netloc.lower() == "socks":
+                    q = urllib.parse.parse_qs(u.query)
+                    add("SOCKS5", q.get("server", [""])[0], q.get("port", [0])[0],
+                        username=q.get("user", [""])[0], password=q.get("pass", [""])[0])
+                elif scheme in ("socks5", "socks"):
+                    add("SOCKS5", u.hostname or "", u.port or 0,
+                        username=urllib.parse.unquote(u.username or ""),
+                        password=urllib.parse.unquote(u.password or ""))
+                elif scheme == "mtproto":
+                    add("MTProto", u.hostname or "", u.port or 0,
+                        urllib.parse.parse_qs(u.query).get("secret", [""])[0])
             except Exception:
                 continue
+
+        # Labelled plain-text layouts: Server / Host / IP + Port + Secret, including
+        # Persian labels and formats where the fields are on separate lines.
+        host_re = r'(?:(?:\d{1,3}\.){3}\d{1,3}|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,})'
+        labelled = re.compile(
+            rf'(?is)(?:server|host|ip|آدرس|سرور)\s*[:=：]\s*(?P<host>{host_re})'
+            rf'.{{0,180}}?(?:port|پورت)\s*[:=：]\s*(?P<port>\d{{2,5}})'
+            rf'.{{0,180}}?(?:secret|رمز|کلید)\s*[:=：]\s*(?P<secret>[0-9a-fA-F]{{16,}})'
+        )
+        for match in labelled.finditer(text):
+            add("MTProto", match.group("host"), match.group("port"), match.group("secret"))
+
+        # Compact host:port secret forms, also common in pasted proxy lists.
+        compact = re.compile(
+            rf'(?i)(?P<host>{host_re})\s*[:|]\s*(?P<port>\d{{2,5}})\s+'
+            rf'(?:secret|رمز|کلید)\s*[:=：]\s*(?P<secret>[0-9a-fA-F]{{16,}})'
+        )
+        for match in compact.finditer(text):
+            add("MTProto", match.group("host"), match.group("port"), match.group("secret"))
+
+        # JSON objects and key/value snippets used by proxy-list bots.
+        for block in re.findall(r'\{[^{}]{0,3000}\}', text, flags=re.S):
+            try:
+                obj = json.loads(block)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            host = obj.get("server") or obj.get("host") or obj.get("ip")
+            port = obj.get("port")
+            secret = obj.get("secret") or obj.get("key")
+            if host and port and secret:
+                add("MTProto", host, port, secret)
+            elif host and port and (obj.get("type") or obj.get("protocol")) in ("socks", "socks5"):
+                add("SOCKS5", host, port, username=obj.get("username") or obj.get("user"),
+                    password=obj.get("password") or obj.get("pass"))
+
         unique = {}
         for item in parsed:
-            key = (item["type"], item["host"].lower(), item["port"], item["secret"], item.get("username", ""), item.get("password", ""))
+            key = (item["type"], item["host"].lower(), item["port"], item["secret"], item["username"], item["password"])
             unique[key] = item
         return list(unique.values())
 
@@ -1168,123 +1260,9 @@ class ProxyFinder:
         return results
 
     async def _collect_telegram(self):
-        owner = get_owner_user_client()
-        if owner is None:
-            raise RuntimeError("سشن اکانت مالک متصل نیست؛ هیچ سشن دیگری استفاده نمی‌شود.")
-        cfg = self.cfg()
-        source_map = {}
-        dialog_entities = {}
-        for source in cfg.get("sources", []):
-            if isinstance(source, dict) and source.get("id"):
-                source_map[str(source["id"])] = source
-
-        # Keep each scan conservative: only three search phrases per cycle, rotated
-        # across later scans. Telegram FloodWait is honored; no retry/bypass is attempted.
-        cooldown_until = float(STATE.get("owner_api_pause_until", 0) or 0)
-        if cooldown_until > time.time():
-            raise RuntimeError(f"سشن مالک تا {int(cooldown_until-time.time())} ثانیه در مکث حفاظتی تلگرام است.")
-        query_list = list(PROXY_FINDER_QUERIES)
-        query_start = int(cfg.get("search_cursor", 0) or 0) % len(query_list)
-        query_batch = (query_list + query_list)[query_start:query_start + min(3, len(query_list))]
-        cfg["search_cursor"] = (query_start + len(query_batch)) % len(query_list)
-        for query in query_batch:
-            try:
-                found = await asyncio.wait_for(
-                    owner(functions.contacts.SearchRequest(q=query, limit=40)), timeout=25
-                )
-                for chat in getattr(found, "chats", []) or []:
-                    username = getattr(chat, "username", None)
-                    chat_id = getattr(chat, "id", None)
-                    # Only public broadcast channels are registered as extraction sources.
-                    if not username or not chat_id or not bool(getattr(chat, "broadcast", False)):
-                        continue
-                    previous = source_map.get(str(chat_id), {})
-                    source_map[str(chat_id)] = {
-                        "id": int(chat_id), "username": str(username),
-                        "title": str(getattr(chat, "title", "") or username),
-                        "added_at": previous.get("added_at", int(time.time())),
-                        "last_seen": int(time.time()),
-                    }
-            except Exception as exc:
-                # Telegram flood limits are respected: do not retry/bypass them in a tight loop.
-                if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
-                    seconds = max(60, int(getattr(exc, "seconds", 60) or 60))
-                    STATE["owner_api_pause_until"] = max(float(STATE.get("owner_api_pause_until", 0) or 0), time.time()+seconds+5)
-                    print("[PROXY FINDER FLOOD WAIT]", seconds)
-                    break
-                print("[PROXY FINDER SEARCH]", query, type(exc).__name__)
-            await asyncio.sleep(2.0)
-
-        if float(STATE.get("owner_api_pause_until", 0) or 0) > time.time():
-            cfg["sources"] = sorted(source_map.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:500]
-            cfg["last_source_scan"] = int(time.time())
-            return []
-
-        # Also register public broadcast channels already visible in the owner's dialogs.
-        # This provides a second discovery path when Telegram search returns few results.
-        try:
-            async for dialog in owner.iter_dialogs(limit=250):
-                chat = getattr(dialog, "entity", None)
-                username = getattr(chat, "username", None) if chat is not None else None
-                chat_id = getattr(chat, "id", None) if chat is not None else None
-                if not chat_id or not bool(getattr(chat, "broadcast", False)):
-                    continue
-                dialog_entities[str(chat_id)] = chat
-                previous = source_map.get(str(chat_id), {})
-                source_map[str(chat_id)] = {
-                    "id": int(chat_id), "username": str(username or ""),
-                    "title": str(getattr(chat, "title", "") or username or chat_id),
-                    "added_at": previous.get("added_at", int(time.time())),
-                    "last_seen": int(time.time()),
-                }
-        except Exception as exc:
-            if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
-                seconds = max(60, int(getattr(exc, "seconds", 60) or 60))
-                STATE["owner_api_pause_until"] = max(float(STATE.get("owner_api_pause_until", 0) or 0), time.time()+seconds+5)
-                print("[PROXY FINDER DIALOG FLOOD WAIT]", seconds)
-            else:
-                print("[PROXY FINDER DIALOG DISCOVERY]", type(exc).__name__, str(exc)[:180])
-        if float(STATE.get("owner_api_pause_until", 0) or 0) > time.time():
-            cfg["sources"] = sorted(source_map.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:500]
-            cfg["last_source_scan"] = int(time.time())
-            return []
-
-        cfg["sources"] = sorted(source_map.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:500]
-        results = []
-        checked = set()
-        saved_sources = cfg["sources"]
-        if saved_sources:
-            cursor = int(cfg.get("source_cursor", 0) or 0) % len(saved_sources)
-            batch = (saved_sources + saved_sources)[cursor:cursor + min(12, len(saved_sources))]
-            cfg["source_cursor"] = (cursor + len(batch)) % len(saved_sources)
-        else:
-            batch = []
-        for source in batch:
-            chat_id = int(source["id"])
-            if chat_id in checked:
-                continue
-            checked.add(chat_id)
-            try:
-                username = str(source.get("username", "") or "").lstrip("@")
-                peer = ("@" + username) if username else dialog_entities.get(str(chat_id))
-                if peer is None:
-                    continue
-                async for msg in owner.iter_messages(peer, limit=20):
-                    results.extend(self._extract(getattr(msg, "message", "")))
-                    for entity in getattr(msg, "entities", []) or []:
-                        url = getattr(entity, "url", None)
-                        if url:
-                            results.extend(self._extract(url))
-                await asyncio.sleep(1.5)
-            except Exception as exc:
-                if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
-                    seconds = max(60, int(getattr(exc, "seconds", 60) or 60))
-                    STATE["owner_api_pause_until"] = max(float(STATE.get("owner_api_pause_until", 0) or 0), time.time()+seconds+5)
-                    print("[PROXY FINDER CHANNEL FLOOD WAIT]", seconds)
-                    break
-                print("[PROXY FINDER CHANNEL]", source.get("username"), type(exc).__name__)
-        cfg["last_source_scan"] = int(time.time())
-        return results
+        # Telegram source discovery and group/channel scanning are centralized in
+        # scan_owner_source_batch(); global search is performed at most once per 24h.
+        return []
 
     async def _test_one(self, item):
         host, port = item["host"], int(item["port"])
@@ -1447,7 +1425,7 @@ class V2RayFinder:
 
     @classmethod
     def _extract(cls, text, source="public"):
-        text = html.unescape(str(text or ""))
+        text = html.unescape(str(text or "")).replace("\\/", "/")
         # Subscription responses are often base64-encoded lists of share links.
         if not re.search(r"(?:vless|vmess|trojan|ss)://", text, re.I) and len(text.strip()) < 2_000_000:
             decoded = cls._decode_b64(re.sub(r"\s+", "", text))
@@ -1498,6 +1476,103 @@ class V2RayFinder:
                               "status": "UNCHECKED", "latency_ms": None, "fingerprint": key}
             except Exception:
                 continue
+
+        # Clash-style YAML is common in channels and attached .yaml/.yml files.
+        # Convert only the requested protocols to canonical share links for storage/testing.
+        blocks = re.split(r'(?m)(?=^\s*-\s*(?:name|type|server)\s*:)', text)
+        for block in blocks:
+            if not re.search(r'(?im)^\s*(?:-\s*)?type\s*:\s*(?:vless|vmess|trojan|ss)\s*$', block):
+                continue
+            def field(name, default=""):
+                m = re.search(rf'(?im)^\s*{re.escape(name)}\s*:\s*["\']?([^\r\n"\']+)', block)
+                return m.group(1).strip().rstrip(",") if m else default
+            protocol = field("type").lower()
+            host = field("server")
+            try: port = int(field("port", "0"))
+            except Exception: port = 0
+            if not host or not 1 <= port <= 65535:
+                continue
+            name = field("name", f"{protocol}-{host}")
+            network = field("network", "tcp")
+            tls = field("tls", "false").lower() in ("true", "yes", "1")
+            if protocol == "vless":
+                user = field("uuid")
+                if not user: continue
+                q = {"type": network, "security": "tls" if tls else "none", "encryption": "none"}
+                sni = field("servername") or field("sni")
+                if sni: q["sni"] = sni
+                uri = f"vless://{urllib.parse.quote(user)}@{host}:{port}?{urllib.parse.urlencode(q)}#{urllib.parse.quote(name)}"
+            elif protocol == "trojan":
+                password = field("password")
+                if not password: continue
+                q = {"type": network, "security": "tls" if tls else "none"}
+                sni = field("sni") or field("servername")
+                if sni: q["sni"] = sni
+                uri = f"trojan://{urllib.parse.quote(password)}@{host}:{port}?{urllib.parse.urlencode(q)}#{urllib.parse.quote(name)}"
+            elif protocol == "vmess":
+                obj = {"v": "2", "ps": name, "add": host, "port": str(port),
+                       "id": field("uuid"), "aid": field("alterId", "0"),
+                       "scy": field("cipher", "auto"), "net": network,
+                       "tls": "tls" if tls else "", "host": field("ws-headers")}
+                if not obj["id"]: continue
+                payload = base64.b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode()
+                uri = "vmess://" + payload
+            else:  # Shadowsocks
+                method = field("cipher") or field("method")
+                password = field("password")
+                if not method or not password: continue
+                token = base64.urlsafe_b64encode(f"{method}:{password}".encode()).decode().rstrip("=")
+                uri = f"ss://{token}@{host}:{port}#{urllib.parse.quote(name)}"
+            key = hashlib.sha256(uri.encode("utf-8", "ignore")).hexdigest()
+            if key not in items:
+                items[key] = {"scheme": protocol.upper(), "host": host, "port": port,
+                              "uri": uri, "label": name[:100], "source": source[:180],
+                              "status": "UNCHECKED", "latency_ms": None, "fingerprint": key}
+
+        # Xray/sing-box style JSON documents: inspect outbound/proxy objects recursively.
+        try:
+            json_obj = json.loads(text)
+            stack = [json_obj]
+            while stack:
+                node = stack.pop()
+                if isinstance(node, dict):
+                    stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+                    protocol = str(node.get("protocol") or node.get("type") or "").lower()
+                    settings = node.get("settings") if isinstance(node.get("settings"), dict) else {}
+                    endpoints = settings.get("vnext") or settings.get("servers") or []
+                    endpoint = endpoints[0] if endpoints and isinstance(endpoints[0], dict) else {}
+                    server = node.get("address") or node.get("server") or node.get("add") or endpoint.get("address") or endpoint.get("server")
+                    port_value = node.get("server_port") or node.get("port") or endpoint.get("port")
+                    if protocol in ("vless", "vmess", "trojan", "shadowsocks", "ss") and server and port_value:
+                        try: json_port = int(port_value)
+                        except Exception: continue
+                        if not 1 <= json_port <= 65535: continue
+                        users = endpoints
+                        user = (users[0].get("users", [{}])[0] if users and isinstance(users[0], dict) else {})
+                        uuid_value = node.get("uuid") or user.get("id") or user.get("uuid")
+                        password = node.get("password") or user.get("password")
+                        name = str(node.get("tag") or node.get("name") or f"{protocol}-{server}")
+                        if protocol == "vless" and uuid_value:
+                            uri = f"vless://{urllib.parse.quote(str(uuid_value))}@{server}:{json_port}?encryption=none#{urllib.parse.quote(name)}"
+                        elif protocol == "vmess" and uuid_value:
+                            vm = {"v":"2", "ps":name, "add":server, "port":str(json_port), "id":str(uuid_value), "aid":"0", "net":"tcp", "tls":""}
+                            uri = "vmess://" + base64.b64encode(json.dumps(vm,separators=(",",":")).encode()).decode()
+                        elif protocol == "trojan" and password:
+                            uri = f"trojan://{urllib.parse.quote(str(password))}@{server}:{json_port}#{urllib.parse.quote(name)}"
+                        elif protocol in ("shadowsocks", "ss") and password:
+                            method = str(node.get("method") or node.get("cipher") or "")
+                            token = base64.urlsafe_b64encode(f"{method}:{password}".encode()).decode().rstrip("=")
+                            uri = f"ss://{token}@{server}:{json_port}#{urllib.parse.quote(name)}"
+                        else:
+                            continue
+                        json_key = hashlib.sha256(uri.encode("utf-8", "ignore")).hexdigest()
+                        items.setdefault(json_key, {"scheme":protocol.upper(), "host":str(server), "port":json_port,
+                            "uri":uri, "label":name[:100], "source":source[:180], "status":"UNCHECKED",
+                            "latency_ms":None, "fingerprint":json_key})
+                elif isinstance(node, list):
+                    stack.extend(v for v in node if isinstance(v, (dict, list)))
+        except Exception:
+            pass
         return list(items.values())
 
     async def _search_web_pages(self, session, query, limit=12):
@@ -1562,96 +1637,9 @@ class V2RayFinder:
         return list(found.values())
 
     async def _collect_telegram(self):
-        owner = get_owner_user_client()
-        if owner is None:
-            raise RuntimeError("برای جست‌وجوی خودکار کانال‌های عمومی، سشن اکانت مالک باید متصل باشد.")
-        cooldown_until = float(STATE.get("owner_api_pause_until", 0) or 0)
-        if cooldown_until > time.time():
-            raise RuntimeError(f"سشن مالک تا {int(cooldown_until-time.time())} ثانیه در مکث حفاظتی تلگرام است.")
-        cfg = self.cfg(); sources = {str(x.get("id")): x for x in cfg["sources"] if isinstance(x, dict) and x.get("id")}
-        dialog_entities = {}
-        query_list = list(V2RAY_FINDER_QUERIES)
-        query_start = int(cfg.get("search_cursor", 0) or 0) % len(query_list)
-        query_batch = (query_list + query_list)[query_start:query_start + min(2, len(query_list))]
-        cfg["search_cursor"] = (query_start + len(query_batch)) % len(query_list)
-        for query in query_batch:
-            try:
-                result = await asyncio.wait_for(owner(functions.contacts.SearchRequest(q=query, limit=30)), timeout=25)
-                for chat in getattr(result, "chats", []) or []:
-                    username = getattr(chat, "username", None); chat_id = getattr(chat, "id", None)
-                    if username and chat_id:
-                        sources[str(chat_id)] = {"id": int(chat_id), "username": str(username),
-                            "title": str(getattr(chat, "title", "") or username), "last_seen": int(time.time())}
-            except Exception as exc:
-                if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
-                    seconds = max(60, int(getattr(exc, "seconds", 60) or 60))
-                    STATE["owner_api_pause_until"] = max(float(STATE.get("owner_api_pause_until", 0) or 0), time.time()+seconds+5)
-                    print("[V2RAY FINDER FLOOD WAIT]", seconds); break
-                print("[V2RAY FINDER SEARCH]", type(exc).__name__)
-            await asyncio.sleep(2.0)
-        if float(STATE.get("owner_api_pause_until", 0) or 0) > time.time():
-            cfg["sources"] = sorted(sources.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:300]
-            return []
-        # Also include public channels/supergroups already present in the owner's dialogs.
-        # Search above is independent, so discovered public channels need not be joined.
-        try:
-            async for dialog in owner.iter_dialogs(limit=250):
-                chat = getattr(dialog, "entity", None)
-                username = getattr(chat, "username", None) if chat is not None else None
-                chat_id = getattr(chat, "id", None) if chat is not None else None
-                is_public_channel = bool(chat is not None and (
-                    getattr(chat, "broadcast", False) or getattr(chat, "megagroup", False)
-                ))
-                if not chat_id or not is_public_channel:
-                    continue
-                dialog_entities[str(chat_id)] = chat
-                previous = sources.get(str(chat_id), {})
-                sources[str(chat_id)] = {
-                    "id": int(chat_id), "username": str(username or ""),
-                    "title": str(getattr(chat, "title", "") or username or chat_id),
-                    "last_seen": int(time.time()), "discovered_by": "owner_dialog",
-                    "added_at": previous.get("added_at", int(time.time())),
-                }
-        except Exception as exc:
-            if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
-                seconds = max(60, int(getattr(exc, "seconds", 60) or 60))
-                STATE["owner_api_pause_until"] = max(float(STATE.get("owner_api_pause_until", 0) or 0), time.time()+seconds+5)
-                print("[V2RAY FINDER DIALOG FLOOD WAIT]", seconds)
-            else:
-                print("[V2RAY FINDER DIALOG DISCOVERY]", type(exc).__name__, str(exc)[:180])
-        if float(STATE.get("owner_api_pause_until", 0) or 0) > time.time():
-            cfg["sources"] = sorted(sources.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:300]
-            return []
-        cfg["sources"] = sorted(sources.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:300]
-        collected = []
-        # Rotate through all saved and joined public channels over successive scans.
-        all_sources = cfg["sources"]
-        if all_sources:
-            cursor = int(cfg.get("source_cursor", 0) or 0) % len(all_sources)
-            batch = (all_sources + all_sources)[cursor:cursor + min(12, len(all_sources))]
-            cfg["source_cursor"] = (cursor + len(batch)) % len(all_sources)
-        else:
-            batch = []
-        for src in batch:
-            try:
-                username = str(src.get("username") or "").lstrip("@")
-                peer = ("@" + username) if username else dialog_entities.get(str(src.get("id")))
-                if peer is None:
-                    continue
-                source_label = ("t.me/" + username) if username else str(src.get("title") or "private channel")
-                async for msg in owner.iter_messages(peer, limit=20):
-                    collected.extend(self._extract(getattr(msg, "message", ""), source_label))
-                    for entity in getattr(msg, "entities", []) or []:
-                        if getattr(entity, "url", None):
-                            collected.extend(self._extract(entity.url, source_label))
-                await asyncio.sleep(1.5)
-            except Exception as exc:
-                if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
-                    seconds = max(60, int(getattr(exc, "seconds", 60) or 60))
-                    STATE["owner_api_pause_until"] = max(float(STATE.get("owner_api_pause_until", 0) or 0), time.time()+seconds+5)
-                    print("[V2RAY FINDER CHANNEL FLOOD WAIT]", seconds); break
-                continue
-        return collected
+        # Telegram source discovery and group/channel scanning are centralized in
+        # scan_owner_source_batch(); global search is performed at most once per 24h.
+        return []
 
     async def _test_one(self, item):
         try:
@@ -1737,6 +1725,422 @@ class V2RayFinder:
 
 
 
+
+
+# -------------------- Owner source inventory, multi-format extraction, and backup --------------------
+TELEGRAM_SOURCE_SEARCH_QUERIES = tuple(dict.fromkeys(
+    list(PROXY_FINDER_QUERIES) + list(V2RAY_FINDER_QUERIES) + [
+        "vless config", "vmess config", "trojan config", "shadowsocks config",
+        "کانفیگ رایگان", "کانفیگ v2ray", "پروکسی mtproto", "پروکسی socks5",
+        "proxy mtproto", "socks5 proxy", "v2ray subscription", "vless subscription",
+    ]
+))
+
+
+def telegram_source_registry():
+    root = STATE.setdefault("telegram_sources", {})
+    root.setdefault("items", {})
+    root.setdefault("last_global_search", 0)
+    root.setdefault("last_global_search_attempt", 0)
+    root.setdefault("last_owner_dialog_sync", 0)
+    root.setdefault("last_owner_dialog_sync_attempt", 0)
+    root.setdefault("last_source_scan", 0)
+    root.setdefault("last_source_scan_attempt", 0)
+    root.setdefault("source_scan_cursor", 0)
+    root.setdefault("scan_interval_seconds", 900)
+    root.setdefault("batch_size", 100)
+    root.setdefault("auto_scan_enabled", True)
+    root.setdefault("last_scan_stats", {})
+    root["scan_interval_seconds"] = max(900, min(86400, int(root.get("scan_interval_seconds", 900) or 900)))
+    root["batch_size"] = max(5, min(100, int(root.get("batch_size", 100) or 100)))
+    if not isinstance(root["items"], dict):
+        root["items"] = {}
+    return root
+
+
+def register_telegram_source(entity, discovered_by="owner_dialog", force_enabled=None):
+    """Store group/channel inventory without sending any message to that chat."""
+    try:
+        peer_id = int(utils.get_peer_id(entity))
+    except Exception:
+        peer_id = int(getattr(entity, "id", 0) or 0)
+    if not peer_id:
+        return None
+    megagroup = bool(getattr(entity, "megagroup", False))
+    broadcast = bool(getattr(entity, "broadcast", False))
+    if not (megagroup or broadcast or entity.__class__.__name__.lower() == "chat"):
+        return None
+    kind = "channel" if broadcast and not megagroup else "group"
+    username = str(getattr(entity, "username", "") or "")
+    title = str(getattr(entity, "title", None) or username or peer_id)[:120]
+    root = telegram_source_registry()
+    items = root["items"]
+    key = str(peer_id)
+    row = items.setdefault(key, {
+        "peer_id": peer_id, "title": title, "kind": kind, "username": username,
+        "enabled": True, "origins": [], "added_at": int(time.time()),
+        "last_scan": 0, "last_message_id": 0, "history_cursor_id": 0,
+        "history_complete": False, "last_error": "",
+        "owner_member": False, "manual": False,
+    })
+    row["peer_id"] = peer_id
+    row["title"] = title
+    row["kind"] = kind
+    row["username"] = username
+    origins = row.setdefault("origins", [])
+    if discovered_by not in origins:
+        origins.append(discovered_by)
+    if discovered_by == "owner_dialog":
+        row["owner_member"] = True
+    if discovered_by == "manual":
+        row["manual"] = True
+    if force_enabled is not None:
+        row["enabled"] = bool(force_enabled)
+    row["last_seen"] = int(time.time())
+    return row
+
+
+async def sync_owner_dialog_sources(force=False):
+    """Index all groups/channels visible to the owner's user session for READ-ONLY scanning."""
+    owner = get_owner_user_client()
+    if owner is None:
+        return {"groups": 0, "channels": 0, "error": "owner_session_not_connected"}
+    root = telegram_source_registry()
+    now = time.time()
+    if not force and now - float(root.get("last_owner_dialog_sync_attempt", 0) or 0) < 86400:
+        return {"groups": 0, "channels": 0, "error": None, "reason": "attempt_recent"}
+    if owner_api_pause_remaining() > 0:
+        return {"groups": 0, "channels": 0, "error": "owner_flood_wait"}
+    root["last_owner_dialog_sync_attempt"] = int(now)
+    save_state()
+    groups = channels = 0
+    try:
+        async for dialog in owner.iter_dialogs(limit=10000):
+            entity = getattr(dialog, "entity", None)
+            if entity is None:
+                continue
+            row = register_telegram_source(entity, "owner_dialog")
+            if row:
+                if row["kind"] == "channel":
+                    channels += 1
+                else:
+                    groups += 1
+        root = telegram_source_registry()
+        root["last_owner_dialog_sync"] = int(time.time())
+        save_state()
+        return {"groups": groups, "channels": channels, "error": None}
+    except Exception as exc:
+        if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
+            record_owner_floodwait(exc, "owner_dialog_source_sync")
+        return {"groups": groups, "channels": channels,
+                "error": f"{type(exc).__name__}: {str(exc)[:140]}"}
+
+
+async def discover_public_telegram_sources(force=False):
+    """One bounded global public search per 24 hours; discovered chats become read-only sources."""
+    owner = get_owner_user_client()
+    if owner is None:
+        return {"found": 0, "added": 0, "error": "owner_session_not_connected"}
+    root = telegram_source_registry()
+    now = time.time()
+    if not force and now - float(root.get("last_global_search", 0) or 0) < 86400:
+        return {"found": 0, "added": 0, "error": None, "reason": "not_due"}
+    if not force and now - float(root.get("last_global_search_attempt", 0) or 0) < 86400:
+        return {"found": 0, "added": 0, "error": None, "reason": "attempt_recent"}
+    if owner_api_pause_remaining() > 0:
+        return {"found": 0, "added": 0, "error": "owner_flood_wait"}
+    root["last_global_search_attempt"] = int(now)
+    save_state()
+    found = added = 0
+    errors = []
+    # Search query batch is performed once; there is no per-group posting or joining.
+    for query in TELEGRAM_SOURCE_SEARCH_QUERIES[:12]:
+        try:
+            result = await asyncio.wait_for(
+                owner(functions.contacts.SearchRequest(q=query, limit=40)), timeout=25
+            )
+            for entity in getattr(result, "chats", []) or []:
+                username = getattr(entity, "username", None)
+                if not username:
+                    continue  # global search only adds publicly addressable sources
+                try:
+                    row_key = str(utils.get_peer_id(entity))
+                except Exception:
+                    row_key = str(getattr(entity, "id", ""))
+                existed_before = row_key in root["items"]
+                row = register_telegram_source(entity, "public_search")
+                if row:
+                    found += 1
+                    if not existed_before:
+                        added += 1
+            await asyncio.sleep(1.7)
+        except Exception as exc:
+            if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
+                record_owner_floodwait(exc, "public_source_search")
+                errors.append("FloodWait")
+                break
+            errors.append(type(exc).__name__)
+    if not errors or "FloodWait" not in errors:
+        root["last_global_search"] = int(time.time())
+    save_state()
+    return {"found": found, "added": added, "error": ", ".join(errors)[:160] or None}
+
+
+async def _message_payload_text(owner, message):
+    """Read text, hidden URLs, small text attachments, archives, QR codes and OCR where available."""
+    pieces = []
+    raw_text = getattr(message, "message", None) or getattr(message, "raw_text", None) or ""
+    if raw_text:
+        pieces.append(str(raw_text))
+    for entity in getattr(message, "entities", []) or []:
+        hidden_url = getattr(entity, "url", None)
+        if hidden_url:
+            pieces.append(str(hidden_url))
+    file_info = getattr(message, "file", None)
+    mime = str(getattr(file_info, "mime_type", "") or "").lower()
+    filename = str(getattr(file_info, "name", "") or "").lower()
+    size = int(getattr(file_info, "size", 0) or 0)
+    has_photo = bool(getattr(message, "photo", None)) or mime.startswith("image/")
+    text_exts = {".txt", ".conf", ".config", ".json", ".jsonc", ".json5", ".yaml", ".yml", ".ini", ".sub", ".list", ".log", ".csv", ".md", ".out", ".cfg", ".toml", ".xml", ".html", ".htm", ".dat", ".uri", ".url", ".js"}
+    archive_exts = {".zip"}
+    pdf_exts = {".pdf"}
+    suffix = Path(filename).suffix
+    should_download = has_photo or suffix in text_exts | archive_exts | pdf_exts or mime.startswith("text/") or "json" in mime
+    if should_download and 0 < size <= 6 * 1024 * 1024:
+        buffer = io.BytesIO()
+        try:
+            await owner.download_media(message, file=buffer)
+            data = buffer.getvalue()
+            if not data and isinstance(buffer, bytes):
+                data = buffer
+            if data:
+                if has_photo:
+                    if Image is not None:
+                        try:
+                            image = Image.open(io.BytesIO(data)).convert("RGB")
+                            image.thumbnail((2200, 2200))
+                            if decode_qr is not None:
+                                try:
+                                    for qr in decode_qr(image):
+                                        try:
+                                            pieces.append(qr.data.decode("utf-8", "ignore"))
+                                        except Exception:
+                                            pass
+                                except Exception:
+                                    pass
+                            if pytesseract is not None:
+                                try:
+                                    lang = os.getenv("OCR_LANG", "eng+fas")
+                                    ocr_text = await asyncio.to_thread(pytesseract.image_to_string, image, lang=lang)
+                                except Exception:
+                                    try:
+                                        ocr_text = await asyncio.to_thread(pytesseract.image_to_string, image, lang="eng")
+                                    except Exception:
+                                        ocr_text = ""
+                                if ocr_text.strip():
+                                    pieces.append(ocr_text)
+                        except Exception as exc:
+                            print("[SOURCE IMAGE PARSE]", type(exc).__name__)
+                elif suffix in archive_exts or (data[:4] == b"PK\\x03\\x04"):
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                            members = [x for x in archive.infolist() if not x.is_dir() and Path(x.filename).suffix.lower() in text_exts]
+                            for member in members[:30]:
+                                if member.file_size > 2 * 1024 * 1024:
+                                    continue
+                                payload = archive.read(member)
+                                pieces.append(payload.decode("utf-8-sig", "ignore"))
+                    except Exception:
+                        pass
+                elif suffix in pdf_exts or mime == "application/pdf":
+                    try:
+                        from pypdf import PdfReader
+                        reader = PdfReader(io.BytesIO(data))
+                        pieces.extend((page.extract_text() or "") for page in reader.pages[:30])
+                    except Exception:
+                        pass
+                else:
+                    decoded = None
+                    for encoding in ("utf-8-sig", "utf-16", "cp1256", "latin-1"):
+                        try:
+                            decoded = data.decode(encoding)
+                            break
+                        except Exception:
+                            continue
+                    if decoded:
+                        pieces.append(decoded[:2_000_000])
+        except Exception as exc:
+            print("[SOURCE MEDIA DOWNLOAD]", type(exc).__name__)
+    return "\n".join(x for x in pieces if x)
+
+
+async def add_owner_source_manually(identifier, forwarded_message=None):
+    owner = get_owner_user_client()
+    if owner is None:
+        raise RuntimeError("ابتدا سشن مالک را متصل کن.")
+    entity = None
+    if forwarded_message is not None:
+        fwd = getattr(forwarded_message, "fwd_from", None)
+        from_id = getattr(fwd, "from_id", None) if fwd else None
+        if from_id is not None:
+            try:
+                entity = await owner.get_entity(from_id)
+            except Exception:
+                entity = None
+    if entity is None:
+        value = str(identifier or "").strip()
+        value = re.sub(r"^https?://t\.me/", "", value, flags=re.I).strip("/")
+        if value.startswith("t.me/"):
+            value = value[5:]
+        if value.startswith("@"):
+            value = value[1:]
+        if not value:
+            raise ValueError("لینک، نام کاربری یا شناسه گروه را وارد کن.")
+        if value.lstrip("-").isdigit():
+            entity = await owner.get_entity(int(value))
+        elif re.fullmatch(r"[A-Za-z0-9_]{5,64}", value):
+            entity = await owner.get_entity("@" + value)
+        else:
+            raise ValueError("این لینک پشتیبانی نمی‌شود. نام کاربری عمومی یا شناسه عددی بفرست؛ برای گروه خصوصی یک پیام را فوروارد کن.")
+    row = register_telegram_source(entity, "manual", force_enabled=True)
+    if row is None:
+        raise ValueError("این مقصد گروه یا کانال قابل خواندن نیست.")
+    save_state()
+    return row
+
+
+async def scan_owner_source_batch(force=False):
+    """Extract BOTH proxy and V2Ray configs from enabled owner/public groups without posting there."""
+    owner = get_owner_user_client()
+    if owner is None:
+        return {"sources": 0, "proxies_found": 0, "configs_found": 0, "error": "owner_session_not_connected"}
+    if owner_api_pause_remaining() > 0:
+        return {"sources": 0, "proxies_found": 0, "configs_found": 0, "error": "owner_flood_wait"}
+    root = telegram_source_registry()
+    now = time.time()
+    interval = int(root.get("scan_interval_seconds", 1800))
+    if not force and now - float(root.get("last_source_scan", 0) or 0) < interval:
+        return {"sources": 0, "proxies_found": 0, "configs_found": 0, "reason": "not_due"}
+    if not force and now - float(root.get("last_source_scan_attempt", 0) or 0) < interval:
+        return {"sources": 0, "proxies_found": 0, "configs_found": 0, "reason": "attempt_recent"}
+    root["last_source_scan_attempt"] = int(now)
+    save_state()
+    sources = [x for x in root["items"].values() if isinstance(x, dict) and x.get("enabled", True)]
+    # Oldest-scanned sources are always served first. Owner-membership is only a tie-breaker,
+    # so a large set of owner chats cannot starve public/manual sources.
+    sources.sort(key=lambda x: (x.get("last_scan", 0), not x.get("owner_member"), x.get("title", "").casefold()))
+    if not sources:
+        root["last_source_scan"] = int(time.time())
+        save_state()
+        return {"sources": 0, "proxies_found": 0, "configs_found": 0, "reason": "no_sources"}
+    batch_size = min(len(sources), int(root.get("batch_size", 30)))
+    batch = sources[:batch_size]
+    proxy_candidates = {}
+    config_candidates = {}
+    scanned = 0
+    errors = []
+    for source in batch:
+        peer_id = int(source.get("peer_id", 0) or 0)
+        try:
+            username = str(source.get("username") or "").strip().lstrip("@")
+            peer = "@" + username if username else await owner.get_entity(peer_id)
+            latest_message_id = int(source.get("last_message_id", 0) or 0)
+            history_complete = bool(source.get("history_complete", False))
+            history_cursor = int(source.get("history_cursor_id", 0) or 0)
+            if not history_complete:
+                message_iter = owner.iter_messages(peer, limit=35, offset_id=history_cursor)
+            else:
+                # reverse=True reads newly posted messages in ascending order, so a busy
+                # channel cannot skip older unseen messages merely because the limit is hit.
+                message_iter = owner.iter_messages(peer, limit=35, min_id=latest_message_id, reverse=True)
+            message_ids = []
+            newest_seen_id = latest_message_id
+            async for message in message_iter:
+                message_id = int(getattr(message, "id", 0) or 0)
+                if message_id:
+                    message_ids.append(message_id)
+                    newest_seen_id = max(newest_seen_id, message_id)
+                payload = await _message_payload_text(owner, message)
+                if not payload:
+                    continue
+                source_label = f"{source.get('title','source')} [{peer_id}]"
+                for item in ProxyFinder._extract(payload):
+                    key = PROXYFINDER.fingerprint(item)
+                    item.update({"source": source_label, "source_peer_id": peer_id,
+                                 "source_message_id": message_id})
+                    proxy_candidates[key] = item
+                for item in V2RayFinder._extract(payload, source_label):
+                    item.update({"source_peer_id": peer_id,
+                                 "source_message_id": message_id})
+                    config_candidates[item["fingerprint"]] = item
+            if not history_complete:
+                if message_ids:
+                    source["history_cursor_id"] = min(message_ids)
+                    if len(message_ids) < 35:
+                        source["history_complete"] = True
+                else:
+                    source["history_complete"] = True
+                source["last_message_id"] = newest_seen_id
+            else:
+                source["last_message_id"] = newest_seen_id
+            source["last_scan"] = int(time.time())
+            source["last_error"] = ""
+            scanned += 1
+            await asyncio.sleep(1.0)
+        except Exception as exc:
+            source["last_error"] = type(exc).__name__
+            source["last_scan"] = int(time.time())
+            errors.append(f"{source.get('title','?')}: {type(exc).__name__}")
+            if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
+                record_owner_floodwait(exc, "owner_source_batch_scan")
+                break
+            continue
+
+    proxy_cfg = PROXYFINDER.cfg()
+    config_cfg = V2RAYFINDER.cfg()
+    proxy_map = {PROXYFINDER.fingerprint(x): x for x in proxy_cfg.get("results", [])}
+    config_map = {x.get("fingerprint"): x for x in config_cfg.get("results", []) if x.get("fingerprint")}
+    fresh_proxy = [x for k, x in proxy_candidates.items() if k not in proxy_map]
+    fresh_configs = [x for k, x in config_candidates.items() if k not in config_map]
+    for key, item in proxy_candidates.items():
+        if key not in proxy_map:
+            proxy_map[key] = {**item, "status": "UNCHECKED", "latency_ms": None}
+    for key, item in config_candidates.items():
+        if key not in config_map:
+            config_map[key] = item
+
+    # Bound active checks per batch; remaining unique results remain queued as UNCHECKED.
+    async def run_checks(rows, checker, limit=100):
+        semaphore = asyncio.Semaphore(12)
+        async def one(row):
+            async with semaphore:
+                return await checker(row)
+        selected = rows[:limit]
+        return await asyncio.gather(*(one(x) for x in selected), return_exceptions=True)
+
+    checked_proxy = await run_checks(fresh_proxy, PROXYFINDER._test_one, 100)
+    for original, result in zip(fresh_proxy[:100], checked_proxy):
+        key = PROXYFINDER.fingerprint(original)
+        proxy_map[key] = result if isinstance(result, dict) else {**original, "status": "TCP_FAILED", "latency_ms": None}
+    checked_configs = await run_checks(fresh_configs, V2RAYFINDER._test_one, 100)
+    for original, result in zip(fresh_configs[:100], checked_configs):
+        key = original["fingerprint"]
+        config_map[key] = result if isinstance(result, dict) else {**original, "status": "TCP_FAILED", "latency_ms": None}
+
+    proxy_cfg["results"] = sorted(proxy_map.values(), key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:2000]
+    config_cfg["results"] = sorted(config_map.values(), key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:3000]
+    root["last_source_scan"] = int(time.time())
+    root["last_scan_stats"] = {
+        "scanned_sources": scanned, "batch_sources": len(batch),
+        "proxies_found": len(proxy_candidates), "configs_found": len(config_candidates),
+        "proxies_tested": min(100, len(fresh_proxy)), "configs_tested": min(100, len(fresh_configs)),
+        "errors": errors[:15], "ocr_available": bool(pytesseract is not None or decode_qr is not None),
+    }
+    save_state()
+    return {"sources": scanned, "proxies_found": len(proxy_candidates),
+            "configs_found": len(config_candidates), "proxies_tested": min(100, len(fresh_proxy)),
+            "configs_tested": min(100, len(fresh_configs)), "errors": errors[:15]}
+
 # -------------------- Runtime configuration --------------------
 def env_required(name):
     value = os.getenv(name, '').strip()
@@ -1757,6 +2161,8 @@ DATA_DIR = Path(os.getenv('RAILWAY_VOLUME_MOUNT_PATH') or os.getenv('DATA_DIR') 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = DATA_DIR / 'bot_state.json'
 OWNER_SESSION_FILE = DATA_DIR / 'owner_session.enc'
+BACKUP_DIR = DATA_DIR / 'backups'
+BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 OWNER_SESSION_ENC_B64 = os.getenv('OWNER_SESSION_ENC_B64', '').strip()
 OWNER_LOGIN_TIMEOUT = 180
 BOT_SESSION_FILE = DATA_DIR / 'service_bot'
@@ -1764,7 +2170,7 @@ BOT_SESSION_FILE = DATA_DIR / 'service_bot'
 DEFAULT_STATE = {
     'piu_piu': {'enabled': False, 'chat_id': None, 'chat_title': '', 'treasury_interval_minutes': 60,
                 'last_dungeon': 0, 'last_treasury': 0, 'last_error': ''},
-    'servicewatch': {'status_publish_enabled': False, 'status_publish_interval': 900, 'status_last_publish': 0, 'status_last_attempt': 0, 'status_last_fingerprint': '', 'last_scan_attempt': 0, 'last_discovery_attempt': 0, 'last_publish_attempt': 0, 'publish_pause_until': 0, 'send_spacing_seconds': 3}, 'proxy_finder': {}, 'v2ray_finder': {}, 'owner_api_pause_until': 0, 'owner_session_disabled': False, 'owner_session_use_file': False
+    'servicewatch': {'status_publish_enabled': False, 'status_publish_interval': 900, 'status_last_publish': 0, 'status_last_attempt': 0, 'status_last_fingerprint': '', 'last_scan_attempt': 0, 'last_discovery_attempt': 0, 'last_publish_attempt': 0, 'publish_pause_until': 0, 'send_spacing_seconds': 3}, 'proxy_finder': {}, 'v2ray_finder': {}, 'telegram_sources': {'items': {}, 'last_global_search': 0, 'last_global_search_attempt': 0, 'last_owner_dialog_sync': 0, 'last_source_scan': 0, 'source_scan_cursor': 0, 'scan_interval_seconds': 900, 'batch_size': 100}, 'bot_chat_inventory': {'items': [], 'last_refresh': 0, 'last_error': ''}, 'backup': {'last_created': 0, 'last_file': '', 'auto_enabled': False, 'interval_seconds': 86400}, 'owner_api_pause_until': 0, 'owner_session_disabled': False, 'owner_session_use_file': False
 }
 STATE = {}
 
@@ -1790,6 +2196,318 @@ def save_state():
     tmp.write_text(json.dumps(STATE, ensure_ascii=False, indent=2), encoding='utf-8')
     tmp.replace(STATE_FILE)
 
+
+# -------------------- Encrypted full-data backups --------------------
+def _sqlite_consistent_copy(source: Path, destination: Path):
+    """Use SQLite backup API so WAL databases are captured consistently."""
+    try:
+        src = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=20)
+        dst = sqlite3.connect(str(destination), timeout=20)
+        try:
+            src.backup(dst)
+            dst.commit()
+        finally:
+            dst.close()
+            src.close()
+        return True
+    except Exception:
+        try:
+            if destination.exists():
+                destination.unlink()
+        except Exception:
+            pass
+        shutil.copy2(source, destination)
+        return False
+
+
+def _sha256_file(path: Path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+async def create_full_backup_file():
+    """Snapshot state, results, histories, owner source inventory, bot destinations and app data.
+
+    The ZIP is encrypted with SESSION_KEY before it is written or sent to Telegram.
+    Environment variables and raw bot tokens are never included.
+    """
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        await refresh_bot_chat_inventory(force=True)
+    except Exception as exc:
+        print("[BACKUP BOT INVENTORY]", type(exc).__name__)
+    try:
+        await sync_owner_dialog_sources(force=False)
+    except Exception as exc:
+        print("[BACKUP OWNER INVENTORY]", type(exc).__name__)
+    save_state()
+    if PROXYHUNTER is not None:
+        try:
+            PROXYHUNTER.checkpoint()
+        except Exception as exc:
+            print("[BACKUP SQLITE CHECKPOINT]", type(exc).__name__)
+
+    created = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    with tempfile.TemporaryDirectory(prefix="ppbackup_", dir=str(BACKUP_DIR)) as temp_dir:
+        stage = Path(temp_dir) / "payload"
+        stage.mkdir(parents=True, exist_ok=True)
+        included = []
+        for source in DATA_DIR.rglob("*"):
+            if not source.is_file():
+                continue
+            try:
+                relative = source.relative_to(DATA_DIR)
+            except ValueError:
+                continue
+            if not relative.parts or relative.parts[0] == "backups":
+                continue
+            if source.name in (".env", "env", "credentials.json") or source.name.endswith((".tmp", ".wal", ".shm")):
+                continue
+            target = stage / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.suffix.lower() in (".sqlite", ".sqlite3", ".session"):
+                _sqlite_consistent_copy(source, target)
+            else:
+                shutil.copy2(source, target)
+            included.append(str(relative).replace("\\", "/"))
+
+        # Explicit inventory helps the owner identify chats missed by an earlier backup.
+        inventory = {
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "bot_member_chats": [x for x in STATE.get("bot_chat_inventory", {}).get("items", [])
+                                 if isinstance(x, dict) and x.get("membership_verified") is True
+                                 and x.get("membership_status") == "active"],
+            "owner_sources": list(telegram_source_registry().get("items", {}).values()),
+            "selected_publish_targets": PROXYHUNTER.cfg().get("publish_targets", []) if PROXYHUNTER else [],
+            "note": "Backup saves inventory/settings only; Telegram membership itself is controlled by Telegram and is not recreated by restore.",
+        }
+        (stage / "backup_inventory.json").write_text(json.dumps(inventory, ensure_ascii=False, indent=2), encoding="utf-8")
+        included.append("backup_inventory.json")
+        file_hashes = {}
+        for name in included:
+            path = stage / name
+            if path.exists():
+                file_hashes[name] = {"size": path.stat().st_size, "sha256": _sha256_file(path)}
+        manifest = {
+            "format": "PIUPIU_FULL_BACKUP", "version": 1,
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "file_count": len(file_hashes), "files": file_hashes,
+        }
+        (stage / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for path in stage.rglob("*"):
+                if path.is_file():
+                    archive.write(path, path.relative_to(stage).as_posix())
+        encrypted = FERNET.encrypt(zip_buffer.getvalue())
+        backup_path = BACKUP_DIR / f"PiuPiu_Full_Backup_{created}.ppbackup"
+        temp_output = backup_path.with_suffix(".tmp")
+        temp_output.write_bytes(encrypted)
+        try:
+            temp_output.chmod(0o600)
+        except OSError:
+            pass
+        temp_output.replace(backup_path)
+
+    backup_cfg = STATE.setdefault("backup", {})
+    backup_cfg["last_created"] = int(time.time())
+    backup_cfg["last_file"] = backup_path.name
+    save_state()
+    # Keep a rolling history of the latest 10 encrypted backup files.
+    backups = sorted(BACKUP_DIR.glob("*.ppbackup"), key=lambda x: x.stat().st_mtime, reverse=True)
+    for old in backups[10:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return backup_path, len(included)
+
+
+async def add_bot_publish_destination_manually(identifier, forwarded_message=None):
+    """Add a publish destination only after confirming the BOT account is a member."""
+    if bot is None:
+        raise RuntimeError("اتصال بات در دسترس نیست.")
+    entity = None
+    if forwarded_message is not None:
+        fwd = getattr(forwarded_message, "fwd_from", None)
+        from_id = getattr(fwd, "from_id", None) if fwd else None
+        if from_id is not None:
+            try:
+                entity = await bot.get_entity(from_id)
+            except Exception:
+                entity = None
+    if entity is None:
+        value = str(identifier or "").strip()
+        value = re.sub(r"^https?://t\.me/", "", value, flags=re.I).strip("/")
+        if value.startswith("t.me/"):
+            value = value[5:]
+        if value.startswith("@"):
+            value = value[1:]
+        if not value:
+            raise ValueError("لینک عمومی، @username یا شناسه عددی را بفرست.")
+        if value.lstrip("-").isdigit():
+            entity = await bot.get_entity(int(value))
+        elif re.fullmatch(r"[A-Za-z0-9_]{5,64}", value):
+            entity = await bot.get_entity("@" + value)
+        else:
+            raise ValueError("قالب ورودی معتبر نیست. برای مقصد خصوصی یک پیام از همان گروه را فوروارد کن.")
+    peer_id = int(utils.get_peer_id(entity))
+    items = await refresh_bot_chat_inventory(force=True)
+    inventory_row = next((x for x in items if int(x.get("peer_id", 0)) == peer_id), None)
+    if inventory_row is None:
+        raise ValueError("عضویت بات هنوز با دریافت رویداد تلگرام تأیید نشده است. بات را به مقصد اضافه کن؛ سپس در گروه یک پیام/دستور بفرست یا در کانال یک پست جدید منتشر کن و دوباره همگام‌سازی کن.")
+    if not inventory_row.get("can_post", False):
+        raise ValueError("عضویت دیده شده، اما مجوز ارسال پیام برای بات تأیید نشده است. در کانال، مجوز Post Messages لازم است.")
+    if peer_id in {int(pid) for pid in telegram_source_registry().get("items", {}) if str(pid).lstrip("-").isdigit()}:
+        raise ValueError("این چت در فهرست منابع استخراج است و فقط‌خواندنی محسوب می‌شود؛ برای جلوگیری از ارسال در منابع، مقصد انتشار نمی‌شود.")
+    cfg = PROXYHUNTER.cfg()
+    kind = inventory_row.get("kind", "group")
+    target = {"peer_id": peer_id, "title": inventory_row.get("title") or str(peer_id),
+              "kind": kind, "owner_managed": False}
+    targets = cfg.setdefault("publish_targets", [])
+    targets = [x for x in targets if int(x.get("peer_id", 0) or 0) != peer_id]
+    targets.append(target)
+    cfg["publish_targets"] = targets[-1000:]
+    row = ensure_destination_row(cfg, peer_id, target["title"], kind, False, False)
+    row["selected_for_publish"] = True
+    save_state()
+    return target
+
+
+async def send_full_backup_to_owner():
+    path, file_count = await create_full_backup_file()
+    await bot.send_file(OWNER_ID, str(path), caption=(
+        "📦 <b>پشتیبان کامل ساخته شد</b>\n"
+        f"فایل‌ها و پایگاه‌های داده: {file_count}\n"
+        "محتوا شامل نتایج Proxy/Config، تنظیمات، سوابق ServiceWatch، فهرست منابع مالک، "
+        "مقصدهای فعلی بات و سشن‌های رمزنگاری‌شده است.\n"
+        "فایل با SESSION_KEY رمزنگاری شده؛ کلید آن را گم نکن."
+    ), parse_mode="html")
+    return path
+
+
+async def restore_full_backup_bytes(encrypted_data: bytes):
+    """Restore a validated encrypted backup. The active bot session is staged for next restart."""
+    if not encrypted_data or len(encrypted_data) > 100 * 1024 * 1024:
+        raise ValueError("حجم فایل بکاپ نامعتبر یا بیش از ۱۰۰ مگابایت است.")
+    try:
+        plain = FERNET.decrypt(encrypted_data)
+    except Exception as exc:
+        raise ValueError("رمزگشایی ناموفق؛ SESSION_KEY باید همان کلید زمان ساخت بکاپ باشد.") from exc
+    with zipfile.ZipFile(io.BytesIO(plain), "r") as archive:
+        names = archive.namelist()
+        if "manifest.json" not in names:
+            raise ValueError("فایل بکاپ معتبر نیست؛ manifest پیدا نشد.")
+        manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+        if manifest.get("format") != "PIUPIU_FULL_BACKUP" or int(manifest.get("version", 0)) != 1:
+            raise ValueError("نسخه یا قالب بکاپ پشتیبانی نمی‌شود.")
+        declared = manifest.get("files", {})
+        total_size = sum(int(v.get("size", 0)) for v in declared.values() if isinstance(v, dict))
+        if total_size > 250 * 1024 * 1024 or len(declared) > 10000:
+            raise ValueError("محتوای بکاپ از محدودهٔ مجاز بیشتر است.")
+        with tempfile.TemporaryDirectory(prefix="pprestore_", dir=str(BACKUP_DIR)) as tmpdir:
+            stage = Path(tmpdir)
+            verified = []
+            for name, metadata in declared.items():
+                relative = Path(name)
+                if relative.is_absolute() or ".." in relative.parts or name.startswith(("/", "\\")):
+                    raise ValueError("مسیر نامعتبر داخل بکاپ شناسایی شد.")
+                if name not in names or name in ("manifest.json",):
+                    continue
+                data = archive.read(name)
+                if len(data) != int(metadata.get("size", -1)):
+                    raise ValueError(f"اندازه فایل داخل بکاپ درست نیست: {name}")
+                if hashlib.sha256(data).hexdigest() != str(metadata.get("sha256", "")):
+                    raise ValueError(f"بررسی صحت فایل ناموفق بود: {name}")
+                dest = stage / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+                verified.append((name, dest))
+            if not verified:
+                raise ValueError("بکاپ هیچ فایل قابل‌بازیابی ندارد.")
+            # Preserve the old state and DB in a rollback folder before replacing anything.
+            rollback = BACKUP_DIR / ("pre_restore_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"))
+            rollback.mkdir(parents=True, exist_ok=True)
+            restored = []
+            for name, staged in verified:
+                rel = Path(name)
+                if not rel.parts or rel.parts[0] in ("backups",) or name == "backup_inventory.json" or rel.suffix.lower() in (".wal", ".shm"):
+                    continue
+                target = DATA_DIR / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    old = rollback / rel
+                    old.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(target, old)
+                # Never replace the live SQLite session while Telethon has it open.
+                if target.name == "service_bot.session":
+                    pending = DATA_DIR / "service_bot.session.pending_restore"
+                    shutil.copy2(staged, pending)
+                    restored.append("service_bot.session (برای راه‌اندازی بعدی آماده شد)")
+                    continue
+                temp_target = target.with_name(target.name + ".restore_tmp")
+                shutil.copy2(staged, temp_target)
+                temp_target.replace(target)
+                restored.append(name)
+            inventory_path = stage / "backup_inventory.json"
+            inventory = {}
+            if inventory_path.exists():
+                inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+            load_state()
+            if inventory:
+                old_bot_inventory = inventory.get("bot_member_chats", [])
+                STATE.setdefault("backup", {})["last_restored_bot_inventory"] = old_bot_inventory
+                STATE.setdefault("backup", {})["last_restored_owner_sources"] = inventory.get("owner_sources", [])
+                STATE.setdefault("backup", {})["last_restored_publish_targets"] = inventory.get("selected_publish_targets", [])
+                # Historical membership in a backup is a recovery hint, not proof of present membership.
+                restored_inv = STATE.setdefault("bot_chat_inventory", {})
+                restored_inv["items"] = [dict(x, membership_verified=False, membership_status="needs_reconfirm", can_post=False)
+                                          for x in old_bot_inventory if isinstance(x, dict)]
+                restored_servicewatch = STATE.setdefault("servicewatch", {})
+                for target in restored_servicewatch.get("publish_targets", []):
+                    if isinstance(target, dict):
+                        target["requires_manual_reenable"] = True
+            STATE.setdefault("backup", {})["last_restore_at"] = int(time.time())
+            STATE.setdefault("backup", {})["last_restore_files"] = restored[:500]
+            save_state()
+    # Refresh the live owner session from restored encrypted data, if present.
+    global owner_client, BOT_MEMBER_CHAT_IDS, BOT_MEMBER_LAST_REFRESH
+    if owner_client is not None:
+        try:
+            await owner_client.disconnect()
+        except Exception:
+            pass
+        owner_client = None
+    BOT_MEMBER_CHAT_IDS = set()
+    BOT_MEMBER_LAST_REFRESH = 0.0
+    if OWNER_SESSION_FILE.exists():
+        STATE["owner_session_disabled"] = False
+        STATE["owner_session_use_file"] = True
+        await load_owner_session()
+    save_state()
+    return {"restored": len(restored), "files": restored[:30], "rollback": str(rollback)}
+
+
+def apply_pending_bot_session_restore():
+    """Install the backed-up Telethon bot session before a process reconnects."""
+    pending = DATA_DIR / "service_bot.session.pending_restore"
+    current = Path(str(BOT_SESSION_FILE) + ".session")
+    if not pending.exists():
+        return False
+    try:
+        if current.exists():
+            current.replace(current.with_suffix(current.suffix + ".pre_restore"))
+        pending.replace(current)
+        return True
+    except Exception as exc:
+        print("[BOT SESSION RESTORE ERROR]", type(exc).__name__)
+        return False
+
+
 # Compatibility name used by the extracted Piu Piu task functions.
 save_bot_state = save_state
 
@@ -1799,6 +2517,8 @@ PROXYHUNTER = None
 PROXYFINDER = None
 V2RAYFINDER = None
 BOT_USER_ID = None
+BOT_MEMBER_CHAT_IDS = set()
+BOT_MEMBER_LAST_REFRESH = 0.0
 PIU_DUNGEON_INTERVAL = 3 * 60 * 60
 PIU_TASKS = {}
 PIU_LOCKS = {'dungeon': asyncio.Lock(), 'treasury': asyncio.Lock()}
@@ -2612,6 +3332,8 @@ def servicewatch_panel():
         f"گزارش سلامت: {'🟢 فعال' if cfg.get('status_publish_enabled') else '🔴 خاموش'}\n"
         f"حالت انتشار: <b>{PUBLISH_MODE_LABELS[mode]}</b>\n"
         f"مقصدهای فعال: {selected_groups} گروه · {selected_channels} کانال\n"
+        f"گروه/کانال بات: {len(STATE.get('bot_chat_inventory',{}).get('items',[]))} · منابع مالک/عمومی: {len(telegram_source_registry().get('items',{}))}\n"
+        f"آخرین جست‌وجوی عمومی: {datetime.fromtimestamp(telegram_source_registry().get('last_global_search',0)).strftime('%Y-%m-%d %H:%M') if telegram_source_registry().get('last_global_search') else 'هنوز انجام نشده'}\n"
         f"توقف حفاظتی تلگرام: {pause//60} دقیقه باقی‌مانده\n"
         f"آخرین بررسی: {datetime.fromtimestamp(cfg['last_scan']).strftime('%Y-%m-%d %H:%M:%S') if cfg.get('last_scan') else '—'}"
     )
@@ -2626,6 +3348,7 @@ def servicewatch_panel():
         [Button.inline('🧭 حالت انتشار', data=b'sw_pubmode')],
         [Button.inline('🎯 انتخاب گروه/کانال', data=b'sw_targets')],
         [Button.inline('⚙️ تنظیم جداگانه هر مقصد', data=b'sw_dest_settings_list')],
+        [Button.inline('🧭 منابع مالک و کشف‌شده', data=b'os_menu'), Button.inline('📦 پشتیبان‌گیری', data=b'bk_menu')],
         [Button.inline('⏱ فاصله پیش‌فرض انتشار', data=b'sw_pubinterval'), Button.inline('⏱ فاصله پیش‌فرض سلامت', data=b'sw_status_interval')],
         [Button.inline('⏱ فاصله بررسی منابع', data=b'sw_interval')],
         [Button.inline('⬅️ منوی اصلی', data=b'menu')],
@@ -2674,39 +3397,208 @@ def config_finder_panel():
     return text, rows
 
 
-async def group_choices():
-    owner = get_owner_user_client()
-    if owner is None:
-        return [], 'برای دیدن فهرست گروه‌ها و کانال‌های حساب، ابتدا سشن مالک را متصل کن.'
+
+
+def _rebuild_bot_member_ids():
+    """Rebuild the verified active membership set from persisted bot update evidence."""
+    global BOT_MEMBER_CHAT_IDS
+    items = STATE.setdefault("bot_chat_inventory", {}).get("items", [])
+    BOT_MEMBER_CHAT_IDS = {
+        int(row["peer_id"]) for row in items
+        if isinstance(row, dict)
+        and str(row.get("peer_id", "")).lstrip("-").isdigit()
+        and row.get("membership_verified") is True
+        and row.get("membership_status") == "active"
+    }
+    return BOT_MEMBER_CHAT_IDS
+
+
+def register_bot_chat_membership(entity, confirmed_by="bot_update"):
+    """Record a chat only after an update delivered to this bot proves it can access the chat."""
+    if entity is None:
+        return None
     try:
-        dialogs = await owner_api_call(owner.get_dialogs, limit=400, source="publish_target_choices")
-        out = []
-        seen = set()
-        for dialog in dialogs:
-            entity = getattr(dialog, 'entity', None)
-            if entity is None:
-                continue
-            is_megagroup = bool(getattr(entity, 'megagroup', False))
-            is_broadcast = bool(getattr(entity, 'broadcast', False))
-            is_group = bool(getattr(dialog, 'is_group', False) or is_megagroup)
-            is_channel = bool(is_broadcast and not is_megagroup)
-            if not (is_group or is_channel):
-                continue
-            peer_id = int(getattr(dialog, 'id', 0) or 0)
-            if not peer_id or peer_id in seen:
-                continue
-            seen.add(peer_id)
-            title = str(getattr(dialog, 'title', None) or getattr(entity, 'title', None) or peer_id)[:70]
-            kind = 'channel' if is_channel else 'group'
-            creator = bool(getattr(entity, 'creator', False))
-            admin_rights = getattr(entity, 'admin_rights', None)
-            owner_managed = creator or bool(admin_rights)
-            is_admin = bool(admin_rights)
-            out.append((peer_id, title, kind, owner_managed, is_admin))
-        out.sort(key=lambda x: (not x[3], x[2] != 'group', x[1].casefold()))
-        return out, None
+        peer_id = int(utils.get_peer_id(entity))
+    except Exception:
+        peer_id = int(getattr(entity, "id", 0) or 0)
+    if not peer_id:
+        return None
+    class_name = entity.__class__.__name__.lower()
+    megagroup = bool(getattr(entity, "megagroup", False))
+    broadcast = bool(getattr(entity, "broadcast", False))
+    is_group = megagroup or class_name == "chat" or bool(getattr(entity, "is_group", False))
+    is_channel = broadcast and not megagroup
+    if not (is_group or is_channel):
+        return None
+    kind = "channel" if is_channel else "group"
+    title = str(getattr(entity, "title", None) or getattr(entity, "username", None) or peer_id)[:100]
+    username = str(getattr(entity, "username", "") or "")[:64]
+    rights = getattr(entity, "admin_rights", None)
+    is_admin = bool(getattr(entity, "creator", False) or rights is not None)
+    if kind == "channel":
+        can_post = bool(getattr(entity, "creator", False) or getattr(rights, "post_messages", False))
+    else:
+        banned = getattr(entity, "default_banned_rights", None)
+        # Admins/creators may send even when the group's default member rights are restricted.
+        can_post = bool(getattr(entity, "creator", False) or rights is not None
+                        or not getattr(banned, "send_messages", False))
+    inv = STATE.setdefault("bot_chat_inventory", {})
+    items = inv.setdefault("items", [])
+    now = int(time.time())
+    existing = next((x for x in items if isinstance(x, dict) and int(x.get("peer_id", 0) or 0) == peer_id), None)
+    if existing is None:
+        existing = {"peer_id": peer_id}
+        items.append(existing)
+    existing.update({
+        "peer_id": peer_id, "title": title, "kind": kind, "username": username,
+        "membership_verified": True, "membership_status": "active",
+        "confirmed_by": str(confirmed_by)[:40], "confirmed_at": now,
+        "last_update_at": now, "can_post": bool(can_post), "is_admin": bool(is_admin),
+    })
+    inv["items"] = sorted(items, key=lambda x: (x.get("kind") != "group", str(x.get("title", "")).casefold()))[-2000:]
+    inv["last_refresh"] = now
+    inv["last_error"] = ""
+    inv["inventory_method"] = "bot_updates_only"
+    _rebuild_bot_member_ids()
+    save_state()
+    return existing
+
+
+def mark_bot_chat_left(peer_id, reason="left_update"):
+    try:
+        peer_id = int(peer_id)
+    except (TypeError, ValueError):
+        return False
+    inv = STATE.setdefault("bot_chat_inventory", {})
+    for row in inv.setdefault("items", []):
+        if isinstance(row, dict) and int(row.get("peer_id", 0) or 0) == peer_id:
+            row["membership_status"] = "left"
+            row["membership_verified"] = False
+            row["can_post"] = False
+            row["last_update_at"] = int(time.time())
+            row["left_reason"] = str(reason)[:40]
+            break
+    _rebuild_bot_member_ids()
+    save_state()
+    return True
+
+
+def mark_bot_chat_unpublishable(peer_id, reason="send_permission_unknown"):
+    """Stop retrying a destination after Telegram explicitly rejects bot posting rights."""
+    try:
+        peer_id = int(peer_id)
+    except (TypeError, ValueError):
+        return False
+    inv = STATE.setdefault("bot_chat_inventory", {})
+    for row in inv.setdefault("items", []):
+        if isinstance(row, dict) and int(row.get("peer_id", 0) or 0) == peer_id:
+            row["can_post"] = False
+            row["last_permission_error"] = str(reason)[:80]
+            row["last_update_at"] = int(time.time())
+            reason_lower = str(reason).lower()
+            if any(marker in reason_lower for marker in ("channelprivate", "userbannedinchannel", "chatidinvalid", "peeridinvalid")):
+                row["membership_verified"] = False
+                row["membership_status"] = "inaccessible"
+            break
+    _rebuild_bot_member_ids()
+    save_state()
+    return True
+
+
+def _is_permission_or_membership_error(exc):
+    name = type(exc).__name__.lower()
+    markers = ("chatwriteforbidden", "chatadminrequired", "channelprivate", "userbannedinchannel",
+               "chatidinvalid", "chatforbidden", "peeridinvalid", "notparticipant", "chatrestricted")
+    return any(marker in name for marker in markers)
+
+
+async def bot_chat_message_handler(event):
+    """A group/channel update received by this bot is evidence of current access, not a publish request."""
+    try:
+        if not (bool(getattr(event, "is_group", False)) or bool(getattr(event, "is_channel", False))):
+            return
+        chat = await event.get_chat()
+        register_bot_chat_membership(chat, "incoming_chat_update")
     except Exception as exc:
-        return [], f'{type(exc).__name__}: {str(exc)[:120]}'
+        print("[BOT CHAT INVENTORY UPDATE]", type(exc).__name__, str(exc)[:120])
+
+
+async def bot_chat_action_handler(event):
+    """Track only service actions where this bot itself was added or removed."""
+    try:
+        if not (bool(getattr(event, "is_group", False)) or bool(getattr(event, "is_channel", False))):
+            return
+        bot_user_id = int(BOT_USER_ID or 0)
+        affected_ids = set()
+        for affected_id in (getattr(event, "user_ids", None) or []):
+            try:
+                affected_ids.add(int(affected_id))
+            except (TypeError, ValueError):
+                pass
+        user_id = getattr(event, "user_id", None)
+        try:
+            if user_id is not None:
+                affected_ids.add(int(user_id))
+        except (TypeError, ValueError):
+            pass
+        if not bot_user_id or bot_user_id not in affected_ids:
+            return
+        chat = await event.get_chat()
+        if bool(getattr(event, "user_left", False)) or bool(getattr(event, "user_kicked", False)):
+            try:
+                peer_id = int(utils.get_peer_id(chat))
+            except Exception:
+                peer_id = int(getattr(chat, "id", 0) or 0)
+            mark_bot_chat_left(peer_id, "bot_removed")
+        elif bool(getattr(event, "user_added", False)) or bool(getattr(event, "user_joined", False)):
+            register_bot_chat_membership(chat, "bot_added_service_update")
+    except Exception as exc:
+        print("[BOT CHAT ACTION INVENTORY]", type(exc).__name__, str(exc)[:120])
+
+
+async def refresh_bot_chat_inventory(force=False):
+    """Return membership proven by updates delivered to the bot; bots cannot enumerate user-style dialogs."""
+    global BOT_MEMBER_LAST_REFRESH
+    now = time.time()
+    inv = STATE.setdefault("bot_chat_inventory", {})
+    inv.setdefault("items", [])
+    inv["inventory_method"] = "bot_updates_only"
+    active = [x for x in inv["items"] if isinstance(x, dict)
+              and x.get("membership_verified") is True
+              and x.get("membership_status") == "active"]
+    # Do not call iter_dialogs/get_dialogs with the bot account: Telegram does not expose
+    # the user's dialog list to bot accounts. Membership is learned from bot updates only.
+    BOT_MEMBER_LAST_REFRESH = now
+    _rebuild_bot_member_ids()
+    inv["last_refresh"] = int(now)
+    inv["last_error"] = ""
+    return active
+
+async def group_choices():
+    """Publishing destinations come only from chats where the bot itself is present."""
+    if bot is None:
+        return [], 'اتصال ربات در دسترس نیست.'
+    items = await refresh_bot_chat_inventory(force=True)
+    if not items:
+        detail = STATE.get("bot_chat_inventory", {}).get("last_error") or "هنوز رویدادی از گروه یا کانال به بات نرسیده است."
+        return [], detail + "\nبات‌ها فهرست گفت‌وگوهای مشابه حساب شخصی ندارند؛ پس از افزودن بات، در گروه یک پیام/دستور بفرست یا در کانال یک پست جدید ایجاد کن تا عضویت از روی رویداد واقعی ثبت شود."
+    out = []
+    read_only_ids = {int(pid) for pid, row in telegram_source_registry().get("items", {}).items()
+                     if isinstance(row, dict) and str(pid).lstrip("-").isdigit()}
+    for item in items:
+        peer_id = int(item["peer_id"])
+        if peer_id in read_only_ids or not item.get("can_post", False):
+            continue
+        target = next((x for x in PROXYHUNTER.cfg().get("publish_targets", [])
+                       if int(x.get("peer_id", 0) or 0) == peer_id), {})
+        stored = PROXYHUNTER.cfg().get("managed_chats", {}).get(str(peer_id), {})
+        enabled = bool(target) or bool(stored.get("selected_for_publish", False))
+        out.append((peer_id, item["title"], item["kind"], bool(stored.get("owner_managed", False)),
+                    bool(item.get("is_admin", False)), enabled, bool(item.get("can_post", False))))
+    out.sort(key=lambda x: (x[2] != 'group', x[1].casefold()))
+    if not out:
+        return [], "چت قابل‌انتشار پیدا نشد. منابع استخراج فقط‌خواندنی‌اند؛ مقصد باید عضویت تأییدشدهٔ خود بات و مجوز ارسال داشته باشد."
+    return out, None
 
 def destination_row_for_ui(peer_id):
     cfg = PROXYHUNTER.cfg()
@@ -2776,7 +3668,120 @@ def destination_settings_list_panel():
     rows.append([Button.inline('⬅️ ServiceWatch', data=b'sw_menu')])
     return '\n'.join(text_lines), rows
 
+
+def owner_sources_panel(page=0):
+    root = telegram_source_registry()
+    sources = list(root.get("items", {}).values())
+    sources.sort(key=lambda x: (not x.get("owner_member", False), x.get("kind") != "group", x.get("title", "").casefold()))
+    page_size = 10
+    page = max(0, int(page))
+    start = page * page_size
+    page_items = sources[start:start + page_size]
+    enabled = sum(1 for x in sources if x.get("enabled", True))
+    groups = sum(1 for x in sources if x.get("kind") == "group")
+    channels = sum(1 for x in sources if x.get("kind") == "channel")
+    text_lines = [
+        "🧭 <b>منابع استخراج Proxy و Config</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"کل منابع: {len(sources)} · روشن: {enabled}",
+        f"گروه‌ها: {groups} · کانال‌ها: {channels}",
+        f"جست‌وجوی عمومی: هر ۲۴ ساعت · آخرین: {datetime.fromtimestamp(root.get('last_global_search', 0)).strftime('%Y-%m-%d %H:%M') if root.get('last_global_search') else 'هنوز انجام نشده'}",
+        f"آخرین دستهٔ استخراج: {datetime.fromtimestamp(root.get('last_source_scan', 0)).strftime('%Y-%m-%d %H:%M') if root.get('last_source_scan') else '—'}",
+        f"استخراج خودکار: {'🟢 فعال' if root.get('auto_scan_enabled', True) else '🔴 خاموش'} · هر {int(root.get('scan_interval_seconds', 1800))//60} دقیقه",
+        "نکته: این منابع فقط خوانده و بررسی می‌شوند؛ هیچ پیامی داخل آن‌ها ارسال نمی‌شود.",
+        "",
+    ]
+    rows = []
+    for item in page_items:
+        peer_id = int(item.get("peer_id", 0) or 0)
+        status = "🟢" if item.get("enabled", True) else "🔴"
+        icon = "📣" if item.get("kind") == "channel" else "👥"
+        origin = "عضویت مالک" if item.get("owner_member") else ("کشف عمومی" if "public_search" in item.get("origins", []) else "افزوده‌شده دستی")
+        text_lines.append(f"{status} {icon} <b>{html.escape(str(item.get('title') or peer_id))}</b> · {origin}")
+        text_lines.append(f"<code>{html.escape(str(item.get('username') or peer_id))}</code> · آخرین بررسی: {datetime.fromtimestamp(item.get('last_scan', 0)).strftime('%m-%d %H:%M') if item.get('last_scan') else '—'}")
+        rows.append([Button.inline(f"{status} {icon} {str(item.get('title') or peer_id)[:35]}", data=f"os_toggle:{peer_id}:{page}".encode())])
+    if not sources:
+        text_lines.append("هنوز منبعی ثبت نشده است؛ ابتدا فهرست گروه‌ها/کانال‌های مالک را همگام کن.")
+    nav = []
+    if page > 0:
+        nav.append(Button.inline("⬅️ قبلی", data=f"os_page:{page-1}".encode()))
+    if start + page_size < len(sources):
+        nav.append(Button.inline("بعدی ➡️", data=f"os_page:{page+1}".encode()))
+    if nav:
+        rows.append(nav)
+    rows.extend([
+        [Button.inline("🔄 همگام‌سازی گروه‌های مالک", data=b"os_refresh"), Button.inline("🌐 جست‌وجوی عمومی الآن", data=b"os_search")],
+        [Button.inline("🔎 استخراج و تست دسته بعدی", data=b"os_scan"), Button.inline("▶️/⏸ استخراج خودکار", data=b"os_auto_toggle")],
+        [Button.inline("➕ افزودن منبع دستی", data=b"os_add")],
+        [Button.inline("⬅️ ServiceWatch", data=b"sw_menu")],
+    ])
+    return "\n".join(text_lines), rows
+
+
+def backup_panel():
+    cfg = STATE.setdefault("backup", {})
+    inv = STATE.get("bot_chat_inventory", {})
+    item_count = sum(1 for x in inv.get("items", []) if isinstance(x, dict)
+                     and x.get("membership_verified") is True and x.get("membership_status") == "active")
+    last = int(cfg.get("last_created", 0) or 0)
+    restored = len(cfg.get("last_restored_bot_inventory", []) or [])
+    text = (
+        "📦 <b>مرکز پشتیبان‌گیری و بازیابی</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"آخرین بکاپ: {datetime.fromtimestamp(last).strftime('%Y-%m-%d %H:%M:%S') if last else 'هنوز ساخته نشده'}\n"
+        f"گروه/کانال تأییدشدهٔ بات: {item_count}\n"
+        f"مقصدهای ذخیره‌شده در بکاپ بازیابی‌شده: {restored}\n"
+        f"بکاپ خودکار روزانه: {'🟢 فعال' if cfg.get('auto_enabled', False) else '🔴 خاموش'}\n\n"
+        "بکاپ شامل تنظیمات، نتایج Proxy/Config، تاریخچه ServiceWatch، منابع مالک، "
+        "فهرست مقصدهای بات و فایل‌های داده در پوشهٔ پایدار است. فایل خروجی با SESSION_KEY رمزنگاری می‌شود.\n"
+        "بکاپ خودکار فقط روی Volume ذخیره می‌شود؛ بکاپ دستی به همین پیوی ارسال می‌شود.\n\n"
+        "منابع مالک و گروه‌های استخراج فقط‌خواندنی هستند و هرگز مقصد انتشار نمی‌شوند. فهرست مقصدهای بات از رویدادهایی پر می‌شود که خود بات دریافت کرده؛ بات فهرست دیالوگ مانند حساب شخصی ندارد. عضویت واقعی در تلگرام با فایل بکاپ قابل ایجاد مجدد نیست."
+    )
+    rows = [
+        [Button.inline("📦 ساخت بکاپ کامل دستی", data=b"bk_create")],
+        [Button.inline("📤 بازیابی از فایل بکاپ", data=b"bk_restore")],
+        [Button.inline("▶️/⏸ بکاپ خودکار روزانه", data=b"bk_auto_toggle")],
+        [Button.inline("🧾 مقصدهای جاافتاده از بکاپ", data=b"bk_missing")],
+        [Button.inline("🔄 تازه‌سازی فهرست رویدادهای بات", data=b"bk_sync_bot")],
+        [Button.inline("➕ افزودن دستی مقصد بات", data=b"bk_add_destination")],
+        [Button.inline("➕ افزودن دستی منبع مالک", data=b"os_add")],
+        [Button.inline("⬅️ ServiceWatch", data=b"sw_menu")],
+    ]
+    return text, rows
+
+
+def missing_destinations_panel():
+    backup_cfg = STATE.setdefault("backup", {})
+    old = backup_cfg.get("last_restored_bot_inventory", []) or []
+    current = set(BOT_MEMBER_CHAT_IDS)
+    missing = [x for x in old if int(x.get("peer_id", 0) or 0) not in current]
+    targets = PROXYHUNTER.cfg().get("publish_targets", []) if PROXYHUNTER else []
+    pending = [x for x in targets if isinstance(x, dict) and x.get("requires_manual_reenable")]
+    lines = ["🧾 <b>بازیابی مقصدها از بکاپ</b>", "━━━━━━━━━━━━━━━━━━"]
+    rows = []
+    lines.append(f"عضویت‌هایی که بعد از Restore هنوز تأیید نشده‌اند: {len(missing)}")
+    for item in missing[:30]:
+        title = str(item.get("title") or item.get("peer_id"))
+        link = "@" + str(item.get("username")) if item.get("username") else str(item.get("peer_id"))
+        lines.append(f"• {html.escape(title)} · {html.escape(link)}")
+    lines.append("")
+    lines.append(f"مقصدهای انتخاب‌شدهٔ قبلی که برای جلوگیری از انتشار خودکار متوقف شده‌اند: {len(pending)}")
+    for item in pending[:30]:
+        title = str(item.get("title") or item.get("peer_id"))
+        link = "@" + str(item.get("username")) if item.get("username") else str(item.get("peer_id"))
+        lines.append(f"⏸ {html.escape(title)} · {html.escape(link)}")
+    if not missing and not pending:
+        lines.append("مقصد بازیابی‌نشده یا معلقی از بکاپ باقی نمانده است.")
+    else:
+        lines.append("۱) بات را دوباره به گروه اضافه کن؛ در کانال آن را ادمین کن و مجوز Post Messages بده.\n۲) پس از اضافه‌شدن، در گروه یک پیام/دستور ایجاد کن یا در کانال یک پست جدید منتشر کن تا رویداد واقعی به بات برسد.\n۳) از افزودن دستی مقصد استفاده کن تا مقصد انتخاب‌شده پس از تأیید دوباره فعال شود.\n۴) مقصدهای قدیمی بعد از Restore تا فعال‌سازی دستی منتشر نمی‌شوند.")
+    rows.append([Button.inline("➕ افزودن/فعال‌سازی دستی مقصد", data=b"bk_add_destination")])
+    rows.append([Button.inline("🔄 تازه‌سازی فهرست رویدادهای بات", data=b"bk_sync_bot")])
+    rows.append([Button.inline("⬅️ بازگشت", data=b"bk_menu")])
+    return "\n".join(lines), rows
+
+
 async def publish_status_report(force=False):
+    await refresh_bot_chat_inventory(force=False)
     cfg = PROXYHUNTER.cfg()
     rows = PROXYHUNTER.status_rows(100)
     if not rows:
@@ -2829,6 +3834,8 @@ async def publish_status_report(force=False):
                 failed += 1
                 break
             except Exception as exc:
+                if _is_permission_or_membership_error(exc):
+                    mark_bot_chat_unpublishable(peer_id, type(exc).__name__)
                 errors.append({'peer_id': peer_id, 'error': f'{type(exc).__name__}: {str(exc)[:120]}'})
                 failed += 1
         save_state()
@@ -2966,9 +3973,15 @@ async def callback_handler(event):
             if not 1800<=seconds<=86400: await event.answer('فاصله باید ۳۰ دقیقه تا ۲۴ ساعت باشد.',alert=True); return
             PROXYFINDER.cfg()['scan_interval']=seconds; save_state(); t,r=proxy_finder_panel(); await show(event,t,r)
         elif action=='pf_scan':
-            await event.answer('جست‌وجو و آزمایش پروکسی‌ها شروع شد؛ ممکن است چند دقیقه طول بکشد.')
+            await event.answer('گروه‌ها و کانال‌های منبع خوانده می‌شوند؛ در آن‌ها پیامی ارسال نمی‌شود.')
+            source_result=await scan_owner_source_batch(force=True)
             result=await PROXYFINDER.scan(); save_state()
-            await show(event,f"اسکن تمام شد\nکشف‌شده: {result.get('found',0)}\nتست‌شده: {result.get('tested',0)}\nتلگرام: {result.get('telegram',0)} | وب: {result.get('web',0)}\nمنابع: {result.get('sources',0)}\nخطا: {html.escape(str(PROXYFINDER.cfg().get('last_error') or '—')[:180])}",[[Button.inline('📋 نتایج',data=b'pf_results')],[Button.inline('⬅️ بازگشت',data=b'pf_menu')]])
+            t,r=proxy_finder_panel()
+            summary=(f"منابع بررسی‌شده: {source_result.get('sources',0)}\n"
+                     f"پروکسی استخراج‌شده: {source_result.get('proxies_found',0)}\n"
+                     f"کانفیگ استخراج‌شده: {source_result.get('configs_found',0)}\n"
+                     f"نتایج وب: {result.get('web',0)}\n\n")
+            await show(event,summary+t,r)
         elif action=='pf_results':
             items=sorted(PROXYFINDER.cfg().get('results',[]),key=lambda x:(x.get('status')!='TCP_OK',x.get('latency_ms') or 999999))[:10]
             lines=['📋 <b>۱۰ پروکسی برتر بر اساس تست TCP</b>','━━━━━━━━━━━━━━━━━━']
@@ -2992,9 +4005,15 @@ async def callback_handler(event):
             if not 1800<=seconds<=86400: await event.answer('فاصله باید ۳۰ دقیقه تا ۲۴ ساعت باشد.',alert=True); return
             V2RAYFINDER.cfg()['scan_interval']=seconds; save_state(); t,r=config_finder_panel(); await show(event,t,r)
         elif action=='cf_scan':
-            await event.answer('جست‌وجوی کانفیگ‌ها و بررسی TCP شروع شد.')
+            await event.answer('گروه‌ها و کانال‌های منبع خوانده می‌شوند؛ در آن‌ها پیامی ارسال نمی‌شود.')
+            source_result=await scan_owner_source_batch(force=True)
             result=await V2RAYFINDER.scan(); save_state()
-            await show(event,f"اسکن تمام شد\nکشف‌شده: {result.get('found',0)}\nتست TCP موفق: {result.get('tested',0)}\nتلگرام: {result.get('telegram',0)} | وب: {result.get('web',0)}\nمنابع: {result.get('sources',0)}",[[Button.inline('📋 نتایج',data=b'cf_results')],[Button.inline('⬅️ بازگشت',data=b'cf_menu')]])
+            t,r=config_finder_panel()
+            summary=(f"منابع بررسی‌شده: {source_result.get('sources',0)}\n"
+                     f"پروکسی استخراج‌شده: {source_result.get('proxies_found',0)}\n"
+                     f"کانفیگ استخراج‌شده: {source_result.get('configs_found',0)}\n"
+                     f"نتایج وب: {result.get('web',0)}\n\n")
+            await show(event,summary+t,r)
         elif action=='cf_results':
             items=sorted(V2RAYFINDER.cfg().get('results',[]),key=lambda x:(x.get('status')!='TCP_OK',x.get('latency_ms') or 999999))[:10]
             lines=['📋 <b>۱۰ کانفیگ برتر</b>','━━━━━━━━━━━━━━━━━━']
@@ -3092,7 +4111,7 @@ async def callback_handler(event):
             selected={int(x.get('peer_id')) for x in cfg.get('publish_targets',[]) if str(x.get('peer_id','')).lstrip('-').isdigit()}
             page_size=12; start_index=max(0,page)*page_size; page_items=choices[start_index:start_index+page_size]
             rows=[]
-            for pid,title,kind,owner_managed,is_admin in page_items:
+            for pid,title,kind,owner_managed,is_admin,*_extra in page_items:
                 mark='✅' if pid in selected else '➕'
                 icon='📣' if kind=='channel' else ('👑' if owner_managed else '👥')
                 suffix=' · مدیر' if is_admin and not owner_managed else ''
@@ -3103,12 +4122,12 @@ async def callback_handler(event):
             if nav: rows.append(nav)
             rows.append([Button.inline('⚙️ تنظیم مقصدهای انتخاب‌شده',data=b'sw_dest_settings_list')])
             rows.append([Button.inline('⬅️ بازگشت',data=b'sw_menu')])
-            await show(event,f'🎯 مقصدهای قابل‌دسترسی ربات\nصفحه {page+1} از {max(1,(len(choices)+page_size-1)//page_size)}\nفهرست از گفتگوهای سشن مالک خوانده می‌شود؛ خودِ ربات نیز باید در مقصد عضو باشد و مجوز ارسال داشته باشد.',rows)
+            await show(event,f'🎯 مقصدهای قابل‌دسترسی ربات\nصفحه {page+1} از {max(1,(len(choices)+page_size-1)//page_size)}\nفهرست فقط از گفتگوهای خودِ بات خوانده می‌شود؛ عضویت مالک کافی نیست و بات باید مجوز ارسال داشته باشد.',rows)
         elif action=='sw_target':
             target_parts=arg.split(':'); pid=int(target_parts[0]); page=int(target_parts[1]) if len(target_parts)>1 and target_parts[1].isdigit() else 0
             choices,error=await group_choices(); selected=next((x for x in choices if x[0]==pid),None)
             if not selected: await event.answer(error or 'گروه یا کانال در دسترس نیست.',alert=True); return
-            _,title,kind,owner_managed,is_admin=selected
+            _,title,kind,owner_managed,is_admin,*_extra=selected
             cfg=PROXYHUNTER.cfg(); targets=cfg.setdefault('publish_targets',[])
             existing=next((x for x in targets if int(x.get('peer_id',0))==pid),None)
             if existing:
@@ -3122,8 +4141,8 @@ async def callback_handler(event):
             selected_ids={int(x.get('peer_id')) for x in cfg.get('publish_targets',[])}
             rows=[]
             page_size=12; page_items=choices[page*page_size:(page+1)*page_size]
-            for gpid,gtitle,gkind,gowner,gadmin in page_items:
-                icon='📣' if gkind=='channel' else ('👑' if gowner else '👥')
+            for gpid,gtitle,gkind,gowner,gadmin,*_extra in page_items:
+                icon='📣' if gkind=='channel' else '👥'
                 rows.append([Button.inline(('✅ ' if gpid in selected_ids else '➕ ')+icon+' '+gtitle[:30],data=f'sw_target:{gpid}:{page}'.encode())])
             nav=[]
             if page>0: nav.append(Button.inline('⬅️ قبلی',data=f'sw_targets_page:{page-1}'.encode()))
@@ -3201,6 +4220,63 @@ async def callback_handler(event):
                 cfg.setdefault('managed_chats',{}).pop(str(pid),None)
                 save_state(); t,r=destination_settings_list_panel(); await show(event,'مقصد حذف شد.\n\n'+t,r); return
             save_state(); t,r=destination_settings_panel(peer_key); await show(event,'✅ تنظیم مقصد ذخیره شد.\n\n'+t,r)
+        elif action=='os_menu':
+            t,r=owner_sources_panel(0); await show(event,t,r)
+        elif action=='os_page':
+            t,r=owner_sources_panel(int(arg or 0)); await show(event,t,r)
+        elif action=='os_toggle':
+            parts=arg.split(':'); peer_key=parts[0]; page=int(parts[1]) if len(parts)>1 and parts[1].isdigit() else 0
+            row=telegram_source_registry().get('items',{}).get(str(int(peer_key)))
+            if row is None: await event.answer('منبع پیدا نشد.',alert=True); return
+            row['enabled']=not bool(row.get('enabled',True)); save_state()
+            t,r=owner_sources_panel(page); await show(event,'✅ وضعیت منبع تغییر کرد.\n\n'+t,r)
+        elif action=='os_refresh':
+            await event.answer('فهرست گروه‌ها و کانال‌های مالک همگام می‌شود…')
+            result=await sync_owner_dialog_sources(force=True); save_state()
+            t,r=owner_sources_panel(0)
+            await show(event,f"همگام‌سازی انجام شد: {result.get('groups',0)} گروه، {result.get('channels',0)} کانال.\n{result.get('error') or ''}\n\n"+t,r)
+        elif action=='os_search':
+            await event.answer('جست‌وجوی عمومی تلگرام شروع شد؛ در گروه‌ها پیامی ارسال نمی‌شود.')
+            await sync_owner_dialog_sources(force=True)
+            result=await discover_public_telegram_sources(force=True); save_state()
+            t,r=owner_sources_panel(0)
+            await show(event,f"نتایج عمومی پیدا‌شده: {result.get('found',0)} · خطا: {result.get('error') or 'ندارد'}\n\n"+t,r)
+        elif action=='os_scan':
+            await event.answer('استخراج و تست دسته بعدی شروع شد…')
+            result=await scan_owner_source_batch(force=True)
+            save_state(); t,r=owner_sources_panel(0)
+            await show(event,(f"منابع بررسی‌شده: {result.get('sources',0)}\n"
+                              f"Proxy: {result.get('proxies_found',0)} استخراج · {result.get('proxies_tested',0)} تست\n"
+                              f"Config: {result.get('configs_found',0)} استخراج · {result.get('configs_tested',0)} تست\n"
+                              f"خطا: {', '.join(result.get('errors',[])[:3]) or 'ندارد'}\n\n")+t,r)
+        elif action=='os_add':
+            FLOWS[user_id]={'step':'owner_source_add'}
+            await show(event,'➕ لینک عمومی، @username یا شناسه عددی گروه/کانال مالک را بفرست. برای گروه خصوصی می‌توانی یک پیام از همان گروه را فوروارد کنی.\nبات به هیچ گروهی خودکار ملحق نمی‌شود و در منبع پیام نمی‌فرستد.\nلغو: /cancel')
+        elif action=='os_auto_toggle':
+            root=telegram_source_registry(); root['auto_scan_enabled']=not bool(root.get('auto_scan_enabled',True)); save_state()
+            t,r=owner_sources_panel(0); await show(event,('✅ استخراج خودکار فعال شد.' if root['auto_scan_enabled'] else '⏸ استخراج خودکار متوقف شد.')+'\n\n'+t,r)
+        elif action=='bk_add_destination':
+            FLOWS[user_id]={'step':'bot_destination_add'}
+            await show(event,'➕ مقصد انتشار را وارد کن: @username یا شناسه عددی.\n\nابتدا خود بات را به مقصد اضافه کن؛ در گروه یک پیام/دستور یا در کانال یک پست تازه ایجاد شود تا عضویت واقعی بات ثبت شود. فقط چت‌هایی که بات در آن‌ها امکان ارسال دارد و منبع استخراجِ فقط‌خواندنی نیستند، قابل انتشارند. عضویت مالک کافی نیست.\nلغو: /cancel')
+        elif action=='bk_menu':
+            t,r=backup_panel(); await show(event,t,r)
+        elif action=='bk_create':
+            await event.answer('در حال ساخت بکاپ کامل رمزنگاری‌شده…')
+            path=await send_full_backup_to_owner()
+            t,r=backup_panel(); await show(event,'✅ فایل بکاپ کامل در همین گفت‌وگو ارسال شد.\n'+html.escape(path.name)+'\n\n'+t,r)
+        elif action=='bk_auto_toggle':
+            cfg=STATE.setdefault('backup',{}); cfg['auto_enabled']=not bool(cfg.get('auto_enabled',False)); save_state()
+            t,r=backup_panel(); await show(event,('✅ بکاپ خودکار هر ۲۴ ساعت فعال شد.' if cfg['auto_enabled'] else '⏸ بکاپ خودکار خاموش شد.')+'\n\n'+t,r)
+        elif action=='bk_restore':
+            FLOWS[user_id]={'step':'backup_restore'}
+            await show(event,'📤 فایل بکاپ رمزنگاری‌شده با پسوند <code>.ppbackup</code> را همین‌جا به‌صورت Document ارسال کن.\nبکاپ باید با همین SESSION_KEY ساخته شده باشد.\nلغو: /cancel')
+        elif action=='bk_missing':
+            await refresh_bot_chat_inventory(force=True)
+            t,r=missing_destinations_panel(); await show(event,t,r)
+        elif action=='bk_sync_bot':
+            result=await refresh_bot_chat_inventory(force=True)
+            t,r=backup_panel()
+            await show(event,f"فهرست عضویت‌های واقعی بات تازه شد: {len(result)} گروه/کانال.\n\n"+t,r)
         elif action=='sw_status_interval':
             vals=(5,10,15,30,60,120,360,720,1440)
             rows=[[Button.inline(f'{v} دقیقه',data=f'sw_status_interval_set:{v*60}'.encode()) for v in vals[i:i+3]] for i in range(0,len(vals),3)]
@@ -3229,6 +4305,24 @@ async def callback_handler(event):
 async def message_handler(event):
     uid=int(event.sender_id); text=(event.raw_text or '').strip()
     if uid != OWNER_ID: return
+    flow_now=FLOWS.get(uid,{})
+    if flow_now.get('step')=='backup_restore' and getattr(event.message,'media',None) is not None:
+        file_info=getattr(event.message,'file',None)
+        filename=str(getattr(file_info,'name','') or '')
+        size=int(getattr(file_info,'size',0) or 0)
+        if not filename.lower().endswith('.ppbackup'):
+            await event.respond('فقط فایل بکاپ با پسوند .ppbackup پذیرفته می‌شود.'); return
+        if size and size>100*1024*1024:
+            await event.respond('حجم بکاپ بیشتر از ۱۰۰ مگابایت است.'); return
+        buffer=io.BytesIO()
+        try:
+            await event.download_media(file=buffer)
+            result=await restore_full_backup_bytes(buffer.getvalue())
+            FLOWS.pop(uid,None)
+            await event.respond(f"✅ بازیابی انجام شد. فایل‌های بازیابی‌شده: {result.get('restored',0)}.\\nبرای اعمال کامل داده‌های پایگاه، برنامه را یک‌بار در Railway Restart کن.\\nگروه‌هایی که بات در آن‌ها عضو نیست از تلگرام دوباره به بات اضافه کن و سپس همگام‌سازی را بزن.")
+        except Exception as exc:
+            await event.respond(f"بازیابی انجام نشد: {type(exc).__name__}: {str(exc)[:180]}")
+        return
     if text in ('/start','/menu'):
         t,r=main_panel(); await event.respond(t,buttons=r); return
     if text=='/status':
@@ -3290,6 +4384,26 @@ async def message_handler(event):
         else: row['status_interval_seconds']=minutes*60
         FLOWS.pop(uid,None); save_state()
         t,r=destination_settings_panel(peer_key); await event.respond('✅ فاصله مقصد ذخیره شد.\n\n'+t,buttons=r); return
+    if step=='owner_source_add':
+        try:
+            forwarded = event.message if getattr(event.message,'fwd_from',None) else None
+            row=await add_owner_source_manually(text, forwarded_message=forwarded)
+            FLOWS.pop(uid,None); save_state()
+            t,r=owner_sources_panel(0)
+            await event.respond(f"✅ منبع ثبت شد: {html.escape(row.get('title',''))}\\nهیچ پیامی به آن گروه/کانال ارسال نمی‌شود.\\n\\n"+t,buttons=r)
+        except Exception as exc:
+            await event.respond(f"ثبت منبع ناموفق بود: {type(exc).__name__}: {str(exc)[:180]}")
+        return
+    if step=='bot_destination_add':
+        try:
+            forwarded = event.message if getattr(event.message,'fwd_from',None) else None
+            row=await add_bot_publish_destination_manually(text, forwarded_message=forwarded)
+            FLOWS.pop(uid,None); save_state()
+            t,r=backup_panel()
+            await event.respond(f"✅ مقصد انتشار ثبت شد: {html.escape(row.get('title',''))}\nفقط چون خود بات عضو آن است به فهرست مقصدها اضافه شد.\n\n"+t,buttons=r)
+        except Exception as exc:
+            await event.respond(f"افزودن مقصد انجام نشد: {type(exc).__name__}: {str(exc)[:180]}")
+        return
     if step=='piu_interval':
         try: v=int(text)
         except ValueError: await event.respond('فقط عدد صحیح بین ۵ تا ۱۴۴۰ بفرست.'); return
@@ -3315,6 +4429,33 @@ async def background_loop():
         now=time.time()
         try:
             cfg=PROXYHUNTER.cfg()
+            source_root=telegram_source_registry()
+            owner_ready=get_owner_user_client() is not None
+            if owner_ready:
+                if now-float(source_root.get('last_owner_dialog_sync_attempt',0) or 0)>=86400:
+                    result=await sync_owner_dialog_sources(force=False)
+                    if result.get('groups') or result.get('channels') or result.get('error'):
+                        print('[OWNER SOURCE INVENTORY]',result)
+                if now-float(source_root.get('last_global_search_attempt',0) or 0)>=86400:
+                    result=await discover_public_telegram_sources(force=False)
+                    if result.get('found') or result.get('error'):
+                        print('[PUBLIC TELEGRAM SEARCH]',result)
+                source_root=telegram_source_registry()
+                if source_root.get('auto_scan_enabled',True) and now-float(source_root.get('last_source_scan_attempt',0) or 0)>=int(source_root.get('scan_interval_seconds',1800)) and owner_api_pause_remaining()<=0:
+                    result=await scan_owner_source_batch(force=False)
+                    if result.get('sources') or result.get('errors') or result.get('reason')=='no_sources':
+                        print('[OWNER SOURCES SCAN]',result)
+            backup_cfg=STATE.setdefault('backup',{})
+            backup_interval=max(86400,int(backup_cfg.get('interval_seconds',86400) or 86400))
+            if backup_cfg.get('auto_enabled',False) and now-float(backup_cfg.get('last_auto_attempt',0) or 0)>=backup_interval:
+                backup_cfg['last_auto_attempt']=int(now); save_state()
+                try:
+                    backup_path,_=await create_full_backup_file()
+                    if backup_cfg.get('auto_send_to_owner',False) and bot is not None:
+                        await bot.send_file(OWNER_ID,str(backup_path),caption='📦 پشتیبان خودکار روزانه')
+                    print('[AUTO BACKUP]',backup_path.name)
+                except Exception as backup_exc:
+                    print('[AUTO BACKUP ERROR]',type(backup_exc).__name__,str(backup_exc)[:160])
             if cfg.get('auto_discovery',False) and now-float(cfg.get('last_discovery_attempt',0) or 0)>=int(cfg.get('auto_discovery_interval',21600) or 21600):
                 cfg['last_discovery_attempt']=int(now); save_state()
                 result=await PROXYHUNTER.discover_public_status_sources()
@@ -3350,14 +4491,19 @@ async def background_loop():
 async def main():
     global bot, PROXYHUNTER, PROXYFINDER, V2RAYFINDER, BOT_USER_ID, BACKGROUND_TASK
     load_state()
+    apply_pending_bot_session_restore()
     bot=TelegramClient(str(BOT_SESSION_FILE),API_ID,API_HASH)
     await bot.start(bot_token=BOT_TOKEN)
     me=await bot.get_me(); BOT_USER_ID=int(me.id)
     PROXYHUNTER=ProxyHunter(DATA_DIR,STATE,bot,OWNER_ID)
     PROXYFINDER=ProxyFinder(STATE,bot=bot,owner_id=OWNER_ID,engine=PROXYHUNTER)
     V2RAYFINDER=V2RayFinder(STATE)
+    await refresh_bot_chat_inventory(force=True)
     bot.add_event_handler(callback_handler,events.CallbackQuery())
     bot.add_event_handler(message_handler,events.NewMessage(incoming=True,func=lambda e:e.is_private))
+    # The bot cannot enumerate dialogs. Inventory is learned from updates it actually receives.
+    bot.add_event_handler(bot_chat_message_handler,events.NewMessage(incoming=True,func=lambda e: bool(e.is_group or e.is_channel)))
+    bot.add_event_handler(bot_chat_action_handler,events.ChatAction())
     authorized=await load_owner_session()
     if authorized and piu_config().get('enabled') and piu_config().get('chat_id'):
         piu_start_tasks()
