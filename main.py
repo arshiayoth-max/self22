@@ -2840,8 +2840,8 @@ async def proxy_background_loop(engine, state, save_state):
 API_ID = 36006348
 API_HASH = "caa664949252baecd0b18ce3bf589b91"
 
-# توکن فقط از متغیر محیطی خوانده می‌شود؛ توکن افشاشده را دوباره استفاده نکن.
-BOT_TOKEN = "9077647903:AAHJXJcZbTUotjnkoATYB-4uVb6f6FsVcJA"
+# توکن جدید ربات را اینجا قرار بده؛ توکن قبلی افشا شده و نباید دوباره استفاده شود.
+BOT_TOKEN = "PASTE_NEW_BOT_TOKEN_HERE"
 
 OWNER_ID = 6646045908
 OWNER_USERNAME = "@Arshia25a"
@@ -2857,42 +2857,29 @@ except Exception as exc:
 
 if not API_ID or not API_HASH or not OWNER_ID:
     raise SystemExit("API_ID، API_HASH و OWNER_ID باید در ابتدای بخش تنظیمات main.py مقدار داشته باشند.")
-if (
-    not BOT_TOKEN
-    or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE"
-    or ":" not in BOT_TOKEN
-    or len(BOT_TOKEN.split(":", 1)[0]) < 5
-):
-    raise SystemExit(
-        "توکن ربات تنظیم نشده است. مقدار BOT_TOKEN را در همین فایل main.py "
-        "با توکن جدیدی که از BotFather گرفته‌ای جایگزین کن."
-    )
+if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE" or ":" not in BOT_TOKEN:
+    raise SystemExit("توکن جدید BotFather را در مقدار BOT_TOKEN داخل main.py قرار بده.")
 
-# مسیر داده: ابتدا مسیر Volume واقعی Railway، سپس /data در صورت دسترس،
-# و در نهایت پوشه data کنار main.py. در حالت بدون Volume اطلاعات پس از
-# جایگزینی/ری‌استارت کانتینر ممکن است پایدار نمانند.
-RAILWAY_VOLUME_PATH = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
-_candidate_paths = []
-if RAILWAY_VOLUME_PATH:
-    _candidate_paths.append(Path(RAILWAY_VOLUME_PATH))
-_candidate_paths.extend([Path("/data"), Path(__file__).resolve().parent / "data"])
+# انتخاب مسیر ذخیره‌سازی قابل‌نوشتن؛ Volume پایدار Railway در اولویت است.
+def _choose_data_dir():
+    candidates = []
+    railway_volume = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+    if railway_volume:
+        candidates.append(Path(railway_volume))
+    candidates.extend((Path("/data"), Path(__file__).resolve().parent / "data"))
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return candidate
+        except Exception:
+            continue
+    raise SystemExit("هیچ مسیر قابل‌نوشتنی برای ذخیره اطلاعات ربات پیدا نشد.")
 
-DATA_DIR = None
-_storage_errors = []
-for _candidate in _candidate_paths:
-    try:
-        _candidate.mkdir(parents=True, exist_ok=True)
-        _probe = _candidate / ".write_test"
-        _probe.write_text("ok", encoding="utf-8")
-        _probe.unlink(missing_ok=True)
-        DATA_DIR = _candidate
-        break
-    except Exception as _storage_error:
-        _storage_errors.append(f"{_candidate}: {type(_storage_error).__name__}")
-
-if DATA_DIR is None:
-    raise SystemExit("هیچ مسیر قابل‌نوشتنی برای داده‌ها پیدا نشد: " + "; ".join(_storage_errors))
-
+DATA_DIR = _choose_data_dir()
+RAILWAY_HAS_PERSISTENT_VOLUME = bool(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"))
 STATE_FILE = DATA_DIR / "bot_state.json"
 
 
@@ -2937,34 +2924,23 @@ def acquire_instance_lock():
 
 
 def claim_incoming_update(event, kind):
-    """Persistently accept each Telegram update only once."""
+    """Deduplicate Telegram delivery IDs without blocking later button presses."""
     try:
         if kind == "callback":
+            # A callback query gets its own unique query_id on every tap.
+            # Never fall back to (message_id, button_data): that pair stays the
+            # same forever and would permanently disable that button after tap 1.
             identity = getattr(event, "query_id", None)
             if identity is None:
-                message = getattr(event, "message", None)
-                identity = (
-                    getattr(event, "chat_id", None),
-                    getattr(message, "id", None),
-                    (getattr(event, "data", b"") or b"").decode(errors="ignore"),
-                )
+                return True
         elif kind == "chat_action":
             message = (
                 getattr(event, "action_message", None)
                 or getattr(event, "message", None)
             )
-            action_id = (
-                getattr(message, "id", None)
-                or getattr(event, "id", None)
-            )
+            action_id = getattr(message, "id", None) or getattr(event, "id", None)
             if action_id is None:
-                action_id = (
-                    getattr(event, "user_id", None),
-                    str(getattr(event, "date", "")),
-                    bool(getattr(event, "user_added", False)),
-                    bool(getattr(event, "user_left", False)),
-                    bool(getattr(event, "user_kicked", False)),
-                )
+                return True
             identity = (getattr(event, "chat_id", None), action_id)
         else:
             message = getattr(event, "message", None)
@@ -2972,8 +2948,6 @@ def claim_incoming_update(event, kind):
             if message_id is None:
                 return True
             identity = (getattr(event, "chat_id", None), message_id)
-        if identity is None:
-            return True
 
         key = hashlib.sha256(
             (kind + ":" + repr(identity)).encode("utf-8", errors="replace")
@@ -3003,8 +2977,10 @@ def claim_incoming_update(event, kind):
         finally:
             con.close()
     except Exception as exc:
-        print("[UPDATE DEDUPE ERROR]", kind, type(exc).__name__, str(exc)[:160])
-        return False
+        # A storage hiccup must not make every inline button appear dead.
+        # Telegram's callback query_id remains unique for each actual tap.
+        print("[UPDATE DEDUPE ERROR - FAIL OPEN]", kind, type(exc).__name__, str(exc)[:160])
+        return True
 
 
 # تنظیمات اختیاری وب‌اپ و پشتیبانی نیز در همین فایل قابل تغییرند.
@@ -7598,8 +7574,10 @@ async def managed_group_action_handler(event):
 async def panel_callback(event):
 
     if not claim_incoming_update(event, "callback"):
+        # Duplicate delivery of the exact same Telegram callback update.
+        # Answer silently; do not show a stale warning to the user.
         try:
-            await event.answer("این درخواست قبلاً پردازش شده است.")
+            await event.answer()
         except Exception:
             pass
         return
@@ -8717,14 +8695,9 @@ async def main():
     print("=" * 54)
 
     on_railway = bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
-    configured_volume = bool(RAILWAY_VOLUME_PATH) and DATA_DIR.resolve() == Path(RAILWAY_VOLUME_PATH).resolve()
-    has_volume = configured_volume or os.path.ismount(str(DATA_DIR))
+    has_volume = RAILWAY_HAS_PERSISTENT_VOLUME or os.path.ismount(str(DATA_DIR))
     if on_railway and not has_volume:
-        print(
-            "[STORAGE WARNING] Railway Volume is not detected. "
-            "The bot will start using writable local storage, but data may be lost "
-            "when the container is replaced. Keep the service to one replica."
-        )
+        print("[STORAGE WARNING] Volume پایدار تنظیم نشده؛ داده‌های محلی ممکن است پس از جایگزینی کانتینر از بین بروند.")
     acquire_instance_lock()
 
     await bot.start(bot_token=BOT_TOKEN)
@@ -8776,12 +8749,11 @@ async def main():
         proxy_background_loop(PROXYHUNTER, STATE, save_bot_state),
         name="proxy-servicewatch-loop",
     )
-    web_runner = None
     try:
         web_runner = await start_support_web_server()
     except Exception as exc:
-        print("[SUPPORT WEB SERVER START ERROR]", type(exc).__name__, str(exc)[:240])
-        print("[SUPPORT WEB SERVER] disabled for this run; Telegram bot will continue.")
+        web_runner = None
+        print("[SUPPORT WEBAPP START ERROR]", type(exc).__name__, str(exc)[:240])
 
     message = (
         f"✅ سرویس بالا آمد. تعداد اکانت‌ها: {len(accounts_meta)}/{get_max_accounts()}\n"
@@ -8821,7 +8793,6 @@ if __name__ == "__main__":
 
         print("\nProgram stopped.")
 
-    except Exception:
+    except Exception as error:
 
-        logging.exception("FATAL ERROR: application startup/runtime failed")
-        raise
+        print("\nFATAL ERROR:", repr(error))
