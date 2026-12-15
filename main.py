@@ -70,7 +70,6 @@ import sqlite3
 # تنظیمات سریع بات — توکن تازه را فقط همین‌جا وارد کن
 # =========================================================
 BOT_TOKEN = "9077647903:AAHJXJcZbTUotjnkoATYB-4uVb6f6FsVcJA"
-
 # =========================================================
 # SERVICEWATCH — پایش سلامت وب‌سایت‌ها و کانال‌های تحت مدیریت مالک
 # =========================================================
@@ -3004,9 +3003,38 @@ if not API_ID or not API_HASH or not OWNER_ID:
 if not BOT_TOKEN or ":" not in BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
     raise SystemExit("توکن تازه بات را در ابتدای main.py داخل BOT_TOKEN قرار بده.")
 
-# مسیر Volume در Railway؛ باید Volume با Mount Path برابر /data متصل باشد.
-DATA_DIR = Path("/data")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+# ذخیره‌سازی خودکار؛ نیازی به ساخت یا تنظیم دستی /data نیست.
+# اول مسیر Volume خودکار Railway (اگر وجود داشته باشد)، سپس DATA_DIR،
+# و در غیر این صورت پوشه data کنار همین فایل انتخاب می‌شود.
+# اگر هیچ‌کدام قابل نوشتن نباشند، مسیر موقت سیستم استفاده خواهد شد.
+_storage_candidates = [
+    os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"),
+    os.environ.get("DATA_DIR"),
+    str(Path(__file__).resolve().parent / "data"),
+    str(Path(tempfile.gettempdir()) / "piupiu_data"),
+]
+DATA_DIR = None
+_storage_errors = []
+for _candidate in _storage_candidates:
+    if not _candidate:
+        continue
+    _candidate_path = Path(_candidate).expanduser()
+    try:
+        _candidate_path.mkdir(parents=True, exist_ok=True)
+        _probe = _candidate_path / ".piupiu_write_test"
+        _probe.write_text("ok", encoding="utf-8")
+        _probe.unlink(missing_ok=True)
+        DATA_DIR = _candidate_path
+        break
+    except OSError as _storage_error:
+        _storage_errors.append(f"{_candidate}: {type(_storage_error).__name__}")
+
+if DATA_DIR is None:
+    raise RuntimeError(
+        "هیچ مسیر قابل نوشتنی برای ذخیره اطلاعات پیدا نشد: "
+        + "; ".join(_storage_errors)
+    )
+
 STATE_FILE = DATA_DIR / "bot_state.json"
 
 
@@ -8794,14 +8822,20 @@ async def main():
     print("PIU PIU  |  PROXY FINDER  |  CONFIG FINDER  |  SERVICEWATCH")
     print("=" * 54)
 
-    on_railway = bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
-    has_volume = bool(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")) or os.path.ismount(str(DATA_DIR))
-    if on_railway and not has_volume:
-        raise RuntimeError(
-            "برای جلوگیری از اجرای چند نمونه و ارسال پیام تکراری، "
-            "Volume پایدار Railway با Mount Path برابر /data الزامی است."
+    configured_volume = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+    has_volume = bool(configured_volume) and Path(configured_volume).expanduser().resolve() == DATA_DIR.resolve()
+    if not has_volume and (os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID")):
+        print(
+            "[STORAGE INFO] Volume جداگانه تنظیم نشده؛ ربات بدون /data اجرا می‌شود. "
+            "مسیر خودکار ذخیره‌سازی: " + str(DATA_DIR)
+            + " | توجه: فایل‌های محلی ممکن است پس از جایگزینی سرویس پاک شوند."
         )
     acquire_instance_lock()
+
+    if not BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE" or ":" not in BOT_TOKEN:
+        raise RuntimeError(
+            "BOT_TOKEN تنظیم نشده است؛ توکن تازه را در ابتدای main.py وارد کن."
+        )
 
     await bot.start(bot_token=BOT_TOKEN)
     bot_me = await bot.get_me()
@@ -8852,7 +8886,16 @@ async def main():
         proxy_background_loop(PROXYHUNTER, STATE, save_bot_state),
         name="proxy-servicewatch-loop",
     )
-    web_runner = await start_support_web_server()
+    web_runner = None
+    try:
+        web_runner = await start_support_web_server()
+    except Exception as web_error:
+        # پورت یا وب‌اپ پشتیبانی نباید اجرای خود ربات تلگرام را متوقف کند.
+        print(
+            "[SUPPORT WEBAPP START ERROR]",
+            type(web_error).__name__,
+            str(web_error)[:240],
+        )
 
     message = (
         f"✅ سرویس بالا آمد. تعداد اکانت‌ها: {len(accounts_meta)}/{get_max_accounts()}\n"
