@@ -2841,7 +2841,7 @@ API_ID = 36006348
 API_HASH = "caa664949252baecd0b18ce3bf589b91"
 
 # توکن جدید ربات را اینجا قرار بده؛ توکن قبلی افشا شده و نباید دوباره استفاده شود.
-BOT_TOKEN = "PASTE_NEW_BOT_TOKEN_HERE"
+BOT_TOKEN = "9077647903:AAHJXJcZbTUotjnkoATYB-4uVb6f6FsVcJA"
 
 OWNER_ID = 6646045908
 OWNER_USERNAME = "@Arshia25a"
