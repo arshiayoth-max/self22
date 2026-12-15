@@ -1,62 +1,62 @@
-# -*- coding: utf-8 -*-
-"""Clean standalone Telegram automation bot: Piu Piu, Proxy Finder, Config Finder, ServiceWatch.
-Only the four requested tools are included; unrelated game and commerce modules are excluded.
-"""
-import asyncio, base64, hashlib, html, ipaddress, json, os, random, re, secrets, socket, sqlite3, time, urllib.parse, uuid
-import io, shutil, tempfile, zipfile, mimetypes
+import asyncio
+import contextvars
+import logging
+import secrets
+import shutil
+import tempfile
+import zipfile
+import json
+import base64
+import os
+import re
+import random
+import time
+import math
+import mimetypes
+import hashlib
+import hmac
+import urllib.parse
+import uuid
+import html
+from html.parser import HTMLParser
 
-try:
-    import fcntl
-except ImportError:  # Windows development environment
-    fcntl = None
-from datetime import datetime, timezone
+from aiohttp import ClientSession, web
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from html.parser import HTMLParser
-from telethon import TelegramClient, events, Button, functions, utils
-from telethon.sessions import StringSession
-from telethon.errors import (
-    FloodWaitError, PhoneNumberInvalidError, PhoneCodeInvalidError,
-    PhoneCodeExpiredError, SessionPasswordNeededError,
-)
-from cryptography.fernet import Fernet
-import aiohttp
-
-
-# ==================== تنظیمات اصلی ربات ====================
-# مقادیر شخصی خودت را فقط در همین قسمت وارد کن.
-# نکته امنیتی: اگر مخزن GitHub عمومی باشد، این اطلاعات برای همه قابل مشاهده است.
-
-API_ID = 36006348                      # عدد API ID از my.telegram.org
-API_HASH = "caa664949252baecd0b18ce3bf589b91"                       # API HASH از my.telegram.org
-BOT_TOKEN = "9077647903:AAHJXJcZbTUotjnkoATYB-4uVb6f6FsVcJA"                      # توکن ربات از @BotFather
-OWNER_ID = 6646045908                       # آیدی عددی اکانت مالک تلگرام
-SESSION_KEY = "IBdqwaPSDexzliykGR76Jw0WRqVmaYwm-2aCsKGsL0c="  # کلید Fernet
-DATA_DIR = Path("/data")            # مسیر Volume در Railway؛ باید Volume روی همین مسیر وصل شود
-
-# ===========================================================
 
 try:
     from PIL import Image, ImageDraw, ImageFont
 except Exception:
     Image = ImageDraw = ImageFont = None
 
-try:
-    import pytesseract
-except Exception:
-    pytesseract = None
+from telethon import TelegramClient, events, connection, Button, utils, functions
+from telethon.sessions import StringSession
+from cryptography.fernet import Fernet
 
-try:
-    from pyzbar.pyzbar import decode as decode_qr
-except Exception:
-    decode_qr = None
+# خطاهای Handlerها در لاگ Railway دیده شوند
+logging.basicConfig(level=logging.WARNING)
+from telethon.errors import (
+    SessionPasswordNeededError,
+    PhoneCodeInvalidError,
+    PhoneCodeExpiredError,
+    PasswordHashInvalidError,
+    PhoneNumberInvalidError,
+    FloodWaitError
+)
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except Exception:
-    pass
 
+
+# ServiceWatch dependencies (integrated into this single file)
+import aiohttp
+import ipaddress
+import socket
+import sqlite3
+
+
+# =========================================================
+# SERVICEWATCH — پایش سلامت وب‌سایت‌ها و کانال‌های تحت مدیریت مالک
+# =========================================================
 
 DEFAULT_PROXY_CONFIG = {
     "enabled": True,
@@ -65,201 +65,17 @@ DEFAULT_PROXY_CONFIG = {
     "sources": [],
     "publish_enabled": False,
     "publish_interval": 600,
-    "publish_mode": "owner_only",
+    "publish_mode": "owner",
     "publish_targets": [],
-    "owner_destination": {},
     "last_publish": 0,
     "last_scan": 0,
-    "auto_discovery": False,
-    "auto_discovery_confirmed": False,
-    "auto_discovery_interval": 21600,
+    "auto_discovery": True,
     "last_discovery": 0,
     "managed_chats": {},
     "group_timezone": "Asia/Tehran",
     "activity_pause_below": 20,
     "activity_resume_at": 50,
 }
-
-
-PUBLISH_MODE_LABELS = {
-    "owner_only": "فقط پیوی مالک",
-    "groups_only": "فقط گروه‌های انتخاب‌شده",
-    "channels_only": "فقط کانال‌های انتخاب‌شده",
-    "owner_groups_only": "فقط گروه‌های مالک/مدیریت‌شده",
-    "owner_groups_and_owner": "گروه‌های مالک/مدیریت‌شده + پیوی مالک",
-    "groups_and_owner": "گروه‌ها + پیوی مالک",
-    "channels_and_owner": "کانال‌ها + پیوی مالک",
-    "groups_channels": "گروه‌ها و کانال‌ها",
-    "all_selected": "همه مقصدهای انتخاب‌شده + پیوی مالک",
-}
-
-PUBLISH_MODE_ALIASES = {
-    "owner": "owner_only",
-    "targets": "groups_channels",
-    "both": "all_selected",
-    "groups": "groups_only",
-    "channels": "channels_only",
-}
-
-
-def normalize_publish_mode(value):
-    value = PUBLISH_MODE_ALIASES.get(str(value or "").strip().lower(), str(value or "").strip().lower())
-    return value if value in PUBLISH_MODE_LABELS else "owner_only"
-
-
-def ensure_destination_row(cfg, peer_id, title="", kind="group", owner_managed=False, owner_private=False):
-    """Return a normalized, persistent configuration row for one destination."""
-    peer_id = int(peer_id)
-    registry = cfg.setdefault("managed_chats", {})
-    if owner_private:
-        row = cfg.setdefault("owner_destination", {})
-    else:
-        row = registry.setdefault(str(peer_id), {})
-    defaults = {
-        "peer_id": peer_id,
-        "title": str(title or ("پیوی مالک" if owner_private else peer_id))[:100],
-        "kind": "private" if owner_private else ("channel" if kind == "channel" else "group"),
-        "owner_managed": bool(owner_managed),
-        "enabled": True,
-        "publish_proxy_config": True,
-        "publish_status": True,
-        "interval_seconds": int(cfg.get("publish_interval", 900) or 900),
-        "status_interval_seconds": int(cfg.get("status_publish_interval", 900) or 900),
-        "schedule_mode": "always",
-        "start_time": "00:00",
-        "end_time": "23:59",
-        "timezone": str(cfg.get("group_timezone", "Europe/Berlin") or "Europe/Berlin"),
-        "last_publish": 0,
-        "last_status_publish": 0,
-        "last_status_fingerprint": "",
-        "published_config_keys": [],
-        "published_proxy_keys": [],
-        "pin_messages": False,
-    }
-    for key, value in defaults.items():
-        row.setdefault(key, value.copy() if isinstance(value, list) else value)
-    row["peer_id"] = peer_id
-    if title:
-        row["title"] = str(title)[:100]
-    if not owner_private and kind in ("group", "channel"):
-        row["kind"] = kind
-    row["owner_managed"] = bool(row.get("owner_managed", owner_managed))
-    row["enabled"] = bool(row.get("enabled", True))
-    legacy_proxy_config = bool(row.get("publish_proxy_config", True))
-    row.setdefault("publish_configs", legacy_proxy_config)
-    row.setdefault("publish_proxies", legacy_proxy_config)
-    row["publish_configs"] = bool(row.get("publish_configs", legacy_proxy_config))
-    row["publish_proxies"] = bool(row.get("publish_proxies", legacy_proxy_config))
-    row["publish_proxy_config"] = bool(row["publish_configs"] or row["publish_proxies"])
-    row["publish_status"] = bool(row.get("publish_status", True))
-    row["pin_messages"] = bool(row.get("pin_messages", False))
-    row["interval_seconds"] = max(300, min(86400, int(row.get("interval_seconds", 900) or 900)))
-    row["status_interval_seconds"] = max(300, min(86400, int(row.get("status_interval_seconds", 900) or 900)))
-    row["schedule_mode"] = "window" if row.get("schedule_mode") == "window" else "always"
-    row["published_config_keys"] = list(row.get("published_config_keys", []))[-1000:]
-    row["published_proxy_keys"] = list(row.get("published_proxy_keys", []))[-1000:]
-    row["timezone"] = str(row.get("timezone") or cfg.get("group_timezone") or "Europe/Berlin")[:80]
-    return row
-
-
-def destination_mode_allows(mode, row, owner_private=False):
-    mode = normalize_publish_mode(mode)
-    if owner_private:
-        return mode in ("owner_only", "owner_groups_and_owner", "groups_and_owner", "channels_and_owner", "all_selected")
-    kind = row.get("kind", "group")
-    if mode == "owner_only":
-        return False
-    if mode == "groups_only":
-        return kind == "group"
-    if mode == "channels_only":
-        return kind == "channel"
-    if mode == "owner_groups_only":
-        return kind == "group" and bool(row.get("owner_managed"))
-    if mode == "owner_groups_and_owner":
-        return kind == "group" and bool(row.get("owner_managed"))
-    if mode == "groups_and_owner":
-        return kind == "group"
-    if mode == "channels_and_owner":
-        return kind == "channel"
-    if mode in ("groups_channels", "all_selected"):
-        return kind in ("group", "channel")
-    return False
-
-
-def destination_is_due(row, purpose, now=None, force=False):
-    now = float(time.time() if now is None else now)
-    if not row.get("enabled", True):
-        return False
-    if purpose == "proxy_config":
-        if not row.get("publish_proxy_config", True):
-            return False
-        last = float(row.get("last_publish", 0) or 0)
-        interval = int(row.get("interval_seconds", 900) or 900)
-    else:
-        if not row.get("publish_status", True):
-            return False
-        last = float(row.get("last_status_publish", 0) or 0)
-        interval = int(row.get("status_interval_seconds", 900) or 900)
-    if force:
-        return True
-    if not group_schedule_active(row, now, str(row.get("timezone") or "Europe/Berlin")):
-        return False
-    return now - last >= max(300, min(86400, interval))
-
-
-def eligible_publish_destinations(cfg, owner_id, purpose, force=False, now=None):
-    """Build destinations only from verified bot membership; monitored sources are read-only."""
-    now = float(time.time() if now is None else now)
-    mode = normalize_publish_mode(cfg.get("publish_mode", "owner_only"))
-    cfg["publish_mode"] = mode
-    out = []
-    owner_row = ensure_destination_row(cfg, int(owner_id), "پیوی مالک", "private", owner_private=True)
-    if destination_mode_allows(mode, owner_row, owner_private=True) and destination_is_due(owner_row, purpose, now, force):
-        out.append({"peer_id": int(owner_id), "title": "پیوی مالک", "row": owner_row, "owner_private": True, "may_pin": False})
-
-    inventory = STATE.get("bot_chat_inventory", {}).get("items", [])
-    inventory_by_id = {int(x.get("peer_id", 0)): x for x in inventory
-                       if isinstance(x, dict) and str(x.get("peer_id", "")).lstrip("-").isdigit()}
-    member_ids = globals().get("BOT_MEMBER_CHAT_IDS")
-    if not isinstance(member_ids, set):
-        member_ids = set()
-    # Any chat registered as an extraction source is permanently read-only for publishing.
-    source_ids = {int(pid) for pid, row in telegram_source_registry().get("items", {}).items()
-                  if isinstance(row, dict) and str(pid).lstrip("-").isdigit()}
-
-    seen = set()
-    for target in cfg.get("publish_targets", []):
-        try:
-            peer_id = int(target.get("peer_id"))
-        except (TypeError, ValueError, AttributeError):
-            continue
-        if peer_id in seen:
-            continue
-        seen.add(peer_id)
-        if peer_id not in member_ids or peer_id in source_ids:
-            continue
-        if target.get("requires_manual_reenable", False):
-            continue
-        member_row = inventory_by_id.get(peer_id, {})
-        if not member_row.get("membership_verified") or member_row.get("membership_status") != "active":
-            continue
-        if not member_row.get("can_post", False):
-            continue
-        kind = target.get("kind", member_row.get("kind", "group"))
-        kind = "channel" if kind == "channel" else "group"
-        row = ensure_destination_row(
-            cfg, peer_id, target.get("title") or str(peer_id), kind,
-            bool(target.get("owner_managed", False)), False
-        )
-        if not row.get("enabled", True):
-            continue
-        if not destination_mode_allows(mode, row, False):
-            continue
-        if not destination_is_due(row, purpose, now, force):
-            continue
-        out.append({"peer_id": peer_id, "title": row.get("title") or str(peer_id), "row": row,
-                    "owner_private": False, "may_pin": bool(row.get("pin_messages", False))})
-    return out
 
 
 def proxy_config(state):
@@ -299,30 +115,17 @@ def proxy_config(state):
         seen_target_ids.add(peer_id)
         target["peer_id"] = peer_id
         normalized_targets.append(target)
-        if len(normalized_targets) >= 1000:
+        if len(normalized_targets) >= 30:
             break
     cfg["publish_targets"] = normalized_targets
-    cfg["publish_mode"] = normalize_publish_mode(cfg.get("publish_mode", "owner_only"))
-    cfg.setdefault("owner_destination", {})
-    for target in cfg.get("publish_targets", []):
-        row = ensure_destination_row(
-            cfg, target["peer_id"], target.get("title") or str(target["peer_id"]),
-            target.get("kind", "group"), bool(target.get("owner_managed", False)), False
-        )
-        target["kind"] = row["kind"]
-        target["owner_managed"] = bool(row.get("owner_managed"))
+    if cfg.get("publish_mode") not in ("owner", "targets", "both"):
+        cfg["publish_mode"] = "owner"
     cfg["notify"] = bool(cfg.get("notify", True))
     cfg["enabled"] = bool(cfg.get("enabled", True))
     cfg["publish_enabled"] = bool(cfg.get("publish_enabled", False))
     cfg["last_publish"] = float(cfg.get("last_publish", 0) or 0)
     cfg["last_scan"] = float(cfg.get("last_scan", 0) or 0)
-    # Older builds defaulted this to True. Require an explicit owner toggle once
-    # before any automatic self-session discovery can run after an upgrade.
-    if not cfg.get("auto_discovery_confirmed", False):
-        cfg["auto_discovery"] = False
-        cfg["auto_discovery_confirmed"] = True
-    cfg["auto_discovery"] = bool(cfg.get("auto_discovery", False))
-    cfg["auto_discovery_interval"] = max(3600, min(86400, int(cfg.get("auto_discovery_interval", 21600) or 21600)))
+    cfg["auto_discovery"] = bool(cfg.get("auto_discovery", True))
     cfg["last_discovery"] = float(cfg.get("last_discovery", 0) or 0)
     return cfg
 
@@ -348,10 +151,6 @@ async def validate_source_url(url):
     return await _public_source_url(url)
 
 
-class DuplicatePublishSuppressed(RuntimeError):
-    """An identical message was already sent or is being sent to this chat."""
-
-
 class ProxyHunter:
     """Service health monitor; class name retained for backwards-compatible wiring."""
     def __init__(self, data_dir, state, bot, owner_id):
@@ -360,7 +159,6 @@ class ProxyHunter:
         self.lock = asyncio.Lock()
         # One shared lock prevents scheduled and manual publication runs from overlapping.
         self.publish_lock = asyncio.Lock()
-        self.last_publish_send_monotonic = 0.0
         con = sqlite3.connect(str(self.db_path), timeout=15)
         try:
             con.execute("PRAGMA journal_mode=WAL")
@@ -383,111 +181,12 @@ class ProxyHunter:
                 fail_count INTEGER NOT NULL DEFAULT 0,
                 detail TEXT DEFAULT ''
             )""")
-            con.execute("""CREATE TABLE IF NOT EXISTS outgoing_message_dedupe (
-                message_key TEXT PRIMARY KEY,
-                peer_id INTEGER NOT NULL,
-                claim_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                updated_at REAL NOT NULL
-            )""")
             con.commit()
         finally:
             con.close()
 
     def cfg(self):
         return proxy_config(self.state)
-
-    def _reserve_publish_message(self, peer_id, message, dedupe_seconds=300):
-        """Atomically reserve an outgoing message so concurrent workers cannot duplicate it."""
-        text = str(message or '')
-        stable_lines = []
-        for line in text.splitlines():
-            # Generated timestamps differ between duplicate workers; ignore only timestamp rows.
-            if '🕒' in line or re.search(r'20\d{2}-\d{2}-\d{2}\s+\d{2}:\d{2}', line):
-                continue
-            stable_lines.append(line.rstrip())
-        stable_text = '\n'.join(stable_lines).strip()
-        message_key = hashlib.sha256(f'{int(peer_id)}\0{stable_text}'.encode('utf-8')).hexdigest()
-        claim_id = uuid.uuid4().hex
-        now = time.time()
-        con = sqlite3.connect(str(self.db_path), timeout=20)
-        try:
-            con.execute('BEGIN IMMEDIATE')
-            existing = con.execute(
-                'SELECT status, updated_at FROM outgoing_message_dedupe WHERE message_key=?',
-                (message_key,)
-            ).fetchone()
-            if existing:
-                status, updated_at = existing
-                age = now - float(updated_at or 0)
-                active_window = dedupe_seconds if status == 'sent' else 90
-                if age < active_window:
-                    con.rollback()
-                    return None
-                con.execute('DELETE FROM outgoing_message_dedupe WHERE message_key=?', (message_key,))
-            con.execute(
-                'INSERT INTO outgoing_message_dedupe(message_key,peer_id,claim_id,status,updated_at) VALUES(?,?,?,?,?)',
-                (message_key, int(peer_id), claim_id, 'pending', now)
-            )
-            # Keep the table bounded while retaining a generous duplicate history.
-            con.execute('DELETE FROM outgoing_message_dedupe WHERE updated_at < ?', (now - 86400,))
-            con.commit()
-            return message_key, claim_id
-        except Exception:
-            con.rollback()
-            raise
-        finally:
-            con.close()
-
-    def _finish_publish_reservation(self, reservation, sent):
-        if not reservation:
-            return
-        message_key, claim_id = reservation
-        con = sqlite3.connect(str(self.db_path), timeout=20)
-        try:
-            if sent:
-                con.execute(
-                    "UPDATE outgoing_message_dedupe SET status='sent', updated_at=? WHERE message_key=? AND claim_id=?",
-                    (time.time(), message_key, claim_id)
-                )
-            else:
-                con.execute(
-                    'DELETE FROM outgoing_message_dedupe WHERE message_key=? AND claim_id=?',
-                    (message_key, claim_id)
-                )
-            con.commit()
-        finally:
-            con.close()
-
-    async def send_publish_message(self, peer_id, message, **kwargs):
-        """Send once per destination and suppress identical concurrent/recent publications."""
-        cfg = self.cfg()
-        paused_until = float(cfg.get("publish_pause_until", 0) or 0)
-        if paused_until > time.time():
-            raise RuntimeError(f"انتشار تا {int(paused_until - time.time())} ثانیه به‌دلیل محدودیت تلگرام متوقف است.")
-
-        reservation = self._reserve_publish_message(peer_id, message)
-        if reservation is None:
-            raise DuplicatePublishSuppressed('پیام یکسان قبلاً ارسال شده یا ارسال آن در حال انجام است.')
-
-        spacing = max(2.0, min(8.0, float(cfg.get("send_spacing_seconds", 3) or 3)))
-        wait = spacing - (time.monotonic() - self.last_publish_send_monotonic)
-        try:
-            if wait > 0:
-                await asyncio.sleep(wait)
-            result = await self.bot.send_message(peer_id, message, **kwargs)
-            self.last_publish_send_monotonic = time.monotonic()
-            self._finish_publish_reservation(reservation, sent=True)
-            return result
-        except FloodWaitError as exc:
-            self._finish_publish_reservation(reservation, sent=False)
-            seconds = max(60, int(getattr(exc, "seconds", 60) or 60))
-            cfg["publish_pause_until"] = time.time() + seconds + 5
-            self.state["servicewatch"] = cfg
-            raise
-        except BaseException:
-            self._finish_publish_reservation(reservation, sent=False)
-            raise
 
     @staticmethod
     def source_id(kind, value):
@@ -567,10 +266,6 @@ class ProxyHunter:
         not collect or test connection endpoints.
         """
         cfg = self.cfg()
-        owner_pause = owner_api_pause_remaining()
-        if owner_pause > 0:
-            return {"added": 0, "found": 0, "websites": 0, "telegram": 0,
-                    "reason": "owner_flood_wait", "retry_after": owner_pause}
         if len(cfg["sources"]) >= 300:
             return {"added": 0, "found": 0, "websites": 0, "telegram": 0, "reason": "capacity"}
 
@@ -604,19 +299,12 @@ class ProxyHunter:
 
         # Telegram public broadcast channels: Persian and non-Persian titles are
         # both eligible; requiring Persian text was the main cause of missed hits.
-        search_client = get_owner_user_client()
         for query in telegram_queries:
-            if search_client is None:
-                break
             try:
                 result = await asyncio.wait_for(
-                    search_client(functions.contacts.SearchRequest(q=query, limit=50)), timeout=20
+                    self.bot(functions.contacts.SearchRequest(q=query, limit=50)), timeout=20
                 )
             except Exception as exc:
-                if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
-                    seconds = record_owner_floodwait(exc, "servicewatch_discovery")
-                    return {"added": 0, "found": len(discovered), "websites": 0,
-                            "telegram": 0, "reason": "owner_flood_wait", "retry_after": seconds}
                 print("[SERVICEWATCH TELEGRAM DISCOVERY ERROR]", query, type(exc).__name__)
                 continue
             for chat in getattr(result, "chats", []) or []:
@@ -636,7 +324,6 @@ class ProxyHunter:
                         "kind": "telegram", "value": value, "title": title[:120],
                         "enabled": True, "discovered_by": "auto_multilingual_status",
                     }
-            await asyncio.sleep(2.0)
 
         # Public web search for Persian and international status pages.
         timeout = aiohttp.ClientTimeout(total=18, connect=7)
@@ -840,48 +527,84 @@ class ProxyHunter:
             return await self._publish_best_locked(force=force)
 
     async def _publish_best_locked(self, force=False):
+        """Publish two messages per destination: V2Ray configs, then Telegram proxies."""
         cfg = self.cfg()
         now = time.time()
-        await refresh_bot_chat_inventory(force=False)
-        paused_until = float(cfg.get("publish_pause_until", 0) or 0)
-        if paused_until > now:
-            return {"sent": 0, "failed": 0, "pinned": 0, "reason": "flood_wait_pause",
-                    "retry_after": int(paused_until - now)}
-
-        destinations = eligible_publish_destinations(cfg, self.owner_id, "proxy_config", force=force, now=now)
+        mode = cfg.get("publish_mode", "owner")
+        timezone_name = str(cfg.get("group_timezone", "Asia/Tehran"))
+        destinations = []
+        if mode in ("owner", "both"):
+            owner_interval = max(60, int(cfg.get("publish_interval", 900)))
+            if force or now - float(cfg.get("owner_last_publish", 0) or 0) >= owner_interval:
+                destinations.append({"peer_id": self.owner_id, "title": "پیوی مالک", "may_pin": False, "row": None})
+        if mode in ("targets", "both"):
+            registry = cfg.setdefault("managed_chats", {})
+            seen_peer_ids = set()
+            for target in cfg.get("publish_targets", []):
+                try:
+                    peer_id = int(target["peer_id"])
+                except Exception:
+                    continue
+                # Duplicate entries in legacy state must never create duplicate sends.
+                if peer_id in seen_peer_ids:
+                    continue
+                seen_peer_ids.add(peer_id)
+                row = registry.get(str(peer_id))
+                if row is None:
+                    row = {
+                        "peer_id": peer_id, "title": target.get("title", str(peer_id)), "username": "",
+                        "kind": "group", "member_count": None, "first_seen": int(now), "last_seen": int(now),
+                        "discovered_by": "legacy_target", "enabled": True, "owner_id": None,
+                        "schedule_mode": "always", "start_time": "12:00", "end_time": "22:00",
+                        "interval_seconds": int(cfg.get("publish_interval", 600)), "interval_custom": False, "last_publish": 0,
+                        "last_pinned_id": None, "activity_paused": False, "activity_day": "",
+                        "activity_count": 0, "previous_day_count": None, "activity_limit_exempt": False,
+                    }
+                    registry[str(peer_id)] = row
+                # publish_targets is the selected-destination source of truth. Older
+                # versions could leave enabled=False in the registry after a restore.
+                row["enabled"] = True
+                activity_exempt = bool(row.get("activity_limit_exempt", False))
+                # Manual "publish now" is an explicit owner action: bypass local
+                # activity pause and schedule window, but never Telegram permissions.
+                if not force and row.get("activity_paused") and not activity_exempt:
+                    continue
+                if not force and not group_schedule_active(row, now, timezone_name):
+                    continue
+                stored_interval = int(row.get("interval_seconds", 0) or 0)
+                legacy_custom = stored_interval not in (0, 3600) and "interval_custom" not in row
+                use_custom = bool(row.get("interval_custom", False) or legacy_custom)
+                interval = max(60, min(86400, stored_interval if use_custom and stored_interval else int(cfg.get("publish_interval", 600))))
+                if not force and now - float(row.get("last_publish", 0) or 0) < interval:
+                    continue
+                destinations.append({"peer_id": peer_id, "title": row.get("title") or target.get("title") or str(peer_id), "may_pin": True, "row": row})
         if not destinations:
-            any_enabled = bool(cfg.get("publish_targets")) or bool(cfg.get("owner_destination", {}).get("enabled", True))
-            return {"sent": 0, "failed": 0, "pinned": 0,
-                    "reason": "not_due" if any_enabled else "no_destinations"}
+            has_destinations = bool((mode in ("owner", "both")) or (mode in ("targets", "both") and cfg.get("publish_targets")))
+            return {"sent": 0, "failed": 0, "pinned": 0, "reason": "not_due" if has_destinations else "no_destinations"}
 
-        # Load / refresh a bounded pool once. Destination history is independent,
-        # so a later destination can receive the same item without duplicating it
-        # in a destination that already received it.
-        config_pool = []
+        # Gather the best newly discovered V2Ray/Xray configs. Never claim TCP reachability means secure.
+        config_items = []
         if V2RAYFINDER is not None:
-            config_pool = [x for x in V2RAYFINDER.cfg().get("results", []) if x.get("status") == "TCP_OK"]
-            config_pool.sort(key=lambda x: float(x.get("latency_ms") or 10**9))
-            if not config_pool:
+            config_items = V2RAYFINDER.best_unpublished(10)
+            if not config_items:
                 try:
                     await V2RAYFINDER.scan()
-                    config_pool = [x for x in V2RAYFINDER.cfg().get("results", []) if x.get("status") == "TCP_OK"]
-                    config_pool.sort(key=lambda x: float(x.get("latency_ms") or 10**9))
+                    config_items = V2RAYFINDER.best_unpublished(10)
                 except Exception as exc:
                     print("[V2RAY PUBLISH SCAN ERROR]", type(exc).__name__, str(exc)[:180])
 
-        proxy_pool, proxy_info = ([], {"tested": 0})
+        # The second message contains Telegram MTProto/SOCKS proxies only.
+        proxy_items, proxy_info = ([], {"tested": 0})
         if PROXYFINDER is not None:
-            proxy_pool, proxy_info = await PROXYFINDER.retest_best(10, exclude_published=False)
+            proxy_items, proxy_info = await PROXYFINDER.retest_best(10)
             if proxy_info.get("busy"):
                 return {"sent": 0, "failed": 0, "pinned": 0, "reason": "proxy_test_busy"}
         proxy_tested = int(proxy_info.get("tested", 0))
-
         try:
-            timezone_name = str(cfg.get("group_timezone") or "Europe/Berlin")
-            stamp = datetime.now(ZoneInfo(timezone_name)).strftime("%Y-%m-%d  %H:%M")
+            local_now = datetime.now(ZoneInfo(timezone_name))
         except Exception:
-            stamp = datetime.now().strftime("%Y-%m-%d  %H:%M")
-
+            local_now = datetime.now()
+        stamp = local_now.strftime("%Y-%m-%d  %H:%M")
         footer_cfg = cfg.setdefault("publish_footer", {})
         footer_cfg.setdefault("bot_enabled", True)
         footer_cfg.setdefault("owner_enabled", True)
@@ -891,7 +614,8 @@ class ProxyHunter:
             try:
                 bot_me = await self.bot.get_me()
                 bot_tag = "@" + str(bot_me.username) if getattr(bot_me, "username", None) else "بات"
-                footer_parts.append("🤖 " + html.escape(bot_tag))
+                bot_numeric_id = str(getattr(bot_me, "id", "—"))
+                footer_parts.append("🤖 " + html.escape(bot_tag) + " · ID: " + html.escape(bot_numeric_id))
             except Exception:
                 footer_parts.append("🤖 ServiceWatch Bot")
         if footer_cfg.get("owner_enabled", True):
@@ -899,169 +623,163 @@ class ProxyHunter:
         for entry in footer_cfg.get("extra_ids", [])[:15]:
             if isinstance(entry, dict) and entry.get("enabled", True) and str(entry.get("value", "")).strip():
                 footer_parts.append("👤 " + html.escape(str(entry["value"]).strip()))
-        footer = "\n\n━━━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(footer_parts) if footer_parts else ""
+        publish_footer = "\n\n━━━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(footer_parts) if footer_parts else ""
 
-        sent = failed = pinned = chunks_sent = config_count = proxy_count = 0
-        errors = []
+        config_lines = [
+            "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      🚀 <b>V2RAY CONFIGS</b>",
+            "   <b>بهترین کانفیگ‌های کشف‌شده</b>", "╰━━━━━━━━━━━━━━━━━━━━━━╯",
+            f"🕒 <code>{stamp}</code>",
+            f"🟢 کانفیگ‌های پاسخ‌گوی TCP: <b>{len(config_items)}</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━", ""
+        ]
+        config_buttons = []
+        included_config_items = []
+        for index, item in enumerate(config_items, 1):
+            uri = str(item.get("uri") or "").strip()
+            if not uri:
+                continue
+            scheme = html.escape(str(item.get("scheme") or uri.split(":", 1)[0]).upper())
+            label = html.escape(str(item.get("label") or f"کانفیگ {index}")[:55])
+            ping = float(item.get("latency_ms") or 0)
+            # Keep the original share URI intact (e.g. vmess://, vless://, trojan://, ss://).
+            config_lines.extend([
+                f"<b>◆ {index:02d} · {scheme}</b>  ·  ⚡ <b>{ping:.1f} ms</b>",
+                f"🏷 {label}",
+                "📋 برای دریافت لینک دقیق همین کانفیگ، دکمهٔ کپی زیر پیام را بزن.",
+                ""
+            ])
+            included_config_items.append(item)
+            config_buttons.append([Button.inline(f"📋 کپی کانفیگ {index:02d}", data=f"v2ray_copy_one:{len(included_config_items)-1}".encode())])
+            if len("\n".join(config_lines)) > 3450:
+                config_lines = config_lines[:-4]
+                included_config_items.pop()
+                config_buttons.pop()
+                break
+        if not included_config_items:
+            config_lines.append("در این نوبت کانفیگ تازه و پاسخ‌گوی TCP پیدا نشد.")
+        config_lines.extend([
+            "━━━━━━━━━━━━━━━━━━━━━━",
+            "<i>پاسخ‌گویی TCP به‌تنهایی اتصال کامل یا امنیت کانفیگ را تضمین نمی‌کند.</i>"
+        ])
+        if publish_footer:
+            config_lines.append(publish_footer)
+        config_message = "\n".join(config_lines)
+        copy_button = [Button.inline("📋 کپی کانفیگ‌ها", data=b"v2ray_copy_configs")]
+        config_buttons.append(copy_button)
+
+        proxy_lines = [
+            "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      🌐 <b>TELEGRAM PROXIES</b>",
+            "   <b>پروکسی‌های منتخب تلگرام</b>", "╰━━━━━━━━━━━━━━━━━━━━━━╯",
+            f"🕒 <code>{stamp}</code>",
+            f"🧪 بررسی‌شده در این نوبت: <b>{proxy_tested}</b>",
+            "━━━━━━━━━━━━━━━━━━━━━━", ""
+        ]
+        proxy_buttons = []
+        included_proxy_items = []
+        for index, item in enumerate(proxy_items, 1):
+            host = html.escape(str(item.get("host") or "—"))
+            port = int(item.get("port", 0) or 0)
+            kind = html.escape(str(item.get("type") or "PROXY"))
+            ping = float(item.get("latency_ms", 0) or 0)
+            link = self._proxy_connection_link(item)
+            proxy_lines.append(f"<b>◆ {index:02d}  {kind}</b>")
+            proxy_lines.append(f"<code>{host}:{port}</code>   ·   ⚡ <b>{ping:.1f} ms</b>")
+            if item.get("type") == "MTProto":
+                proxy_lines.append("🔐 Secret: <code>" + html.escape(str(item.get("secret") or "—")) + "</code>")
+            else:
+                if item.get("username"):
+                    proxy_lines.append("👤 User: <code>" + html.escape(str(item.get("username"))) + "</code>")
+                if item.get("password"):
+                    proxy_lines.append("🔐 Pass: <code>" + html.escape(str(item.get("password"))) + "</code>")
+            proxy_lines.append(f'↗️ <a href="{html.escape(link, quote=True)}">اتصال به پروکسی</a>')
+            proxy_lines.append("")
+            if len("\n".join(proxy_lines)) > 3450:
+                proxy_lines = proxy_lines[:-5]
+                break
+            included_proxy_items.append(item)
+            proxy_buttons.append([Button.url(f"↗️ اتصال پروکسی {index:02d}", link)])
+        if not included_proxy_items:
+            proxy_lines.append("در این نوبت پروکسی تازه‌ای برای انتشار باقی نمانده است.")
+        proxy_lines.extend(["━━━━━━━━━━━━━━━━━━━━━━", "<i>ترتیب بر اساس کمترین تأخیر پاسخ‌گویی TCP است.</i>"])
+        if publish_footer:
+            proxy_lines.append(publish_footer)
+        proxy_message = "\n".join(proxy_lines)
+        if len(config_message) > 4090 or len(proxy_message) > 4090:
+            return {"sent": 0, "failed": 0, "pinned": 0, "reason": "report_too_long"}
+
+        # The copy button sends every exact config URI as plain text for easy selection/copying.
+        if V2RAYFINDER is not None:
+            V2RAYFINDER.cfg()["last_copy_configs"] = "\n".join(str(x.get("uri") or "") for x in included_config_items)
+            V2RAYFINDER.cfg()["last_copy_config_items"] = [str(x.get("uri") or "") for x in included_config_items]
+        # Do not publish empty placeholder reports on every interval.
+        if not included_config_items and not included_proxy_items:
+            return {"sent": 0, "failed": 0, "pinned": 0, "reason": "no_new_items",
+                    "chunks": 0, "configs_included": 0, "proxy_tested": proxy_tested,
+                    "proxies_included": 0, "destinations_due": len(destinations)}
+
+        sent = failed = pinned = chunks_sent = 0
+        publish_errors = []
+        configs_delivered = proxies_delivered = False
         for destination in destinations:
             peer_id = int(destination["peer_id"])
-            title = str(destination.get("title") or peer_id)
-            row = destination["row"]
-            delivered_any = False
-            duplicate_suppressed = False
-            paused = False
+            title = str(destination["title"])
+            row = destination.get("row")
+            destination_sent = False
+            sent_proxy = None
 
-            seen_config = set(row.get("published_config_keys", []))
-            seen_proxy = set(row.get("published_proxy_keys", []))
-            config_items = [x for x in config_pool if str(x.get("fingerprint") or hashlib.sha256(str(x.get("uri", "")).encode()).hexdigest()) not in seen_config][:10]
-            proxy_items = [x for x in proxy_pool if PROXYFINDER.fingerprint(x) not in seen_proxy][:10] if PROXYFINDER else []
-            if not row.get("publish_configs", True):
-                config_items = []
-            if not row.get("publish_proxies", True):
-                proxy_items = []
-            if not config_items and not proxy_items:
-                continue
-
-            # Create per-message copy tokens, so buttons from old messages never
-            # accidentally point at a different destination's newest config batch.
-            config_buttons = []
-            config_lines = [
-                "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      🚀 <b>V2RAY CONFIGS</b>",
-                "   <b>کانفیگ‌های تازهٔ این مقصد</b>", "╰━━━━━━━━━━━━━━━━━━━━━━╯",
-                f"🕒 <code>{stamp}</code>", f"🟢 تعداد پاسخ‌گوی TCP: <b>{len(config_items)}</b>",
-                "━━━━━━━━━━━━━━━━━━━━━━", ""
-            ]
-            included_config = []
-            token = uuid.uuid4().hex[:8]
-            for index, item in enumerate(config_items, 1):
-                uri = str(item.get("uri") or "").strip()
-                key = str(item.get("fingerprint") or hashlib.sha256(uri.encode()).hexdigest())
-                if not uri:
-                    continue
-                label = html.escape(str(item.get("label") or f"کانفیگ {index}")[:55])
-                scheme = html.escape(str(item.get("scheme") or uri.split(":", 1)[0]).upper())
-                ping = float(item.get("latency_ms") or 0)
-                candidate_lines = [
-                    f"<b>◆ {index:02d} · {scheme}</b> · ⚡ <b>{ping:.1f} ms</b>",
-                    f"🏷 {label}",
-                    "📋 برای دریافت لینک، دکمهٔ کپی را بزن.", ""
-                ]
-                if len("\n".join(config_lines + candidate_lines)) > 3450:
-                    break
-                config_lines.extend(candidate_lines)
-                included_config.append((item, key))
-                config_buttons.append([Button.inline(f"📋 کپی کانفیگ {index:02d}", data=f"v2ray_copy_one:{token}:{len(included_config)-1}".encode())])
-            if included_config:
-                config_lines.extend(["━━━━━━━━━━━━━━━━━━━━━━", "<i>TCP_OK فقط پاسخ‌گویی پورت را نشان می‌دهد و تضمین امنیت یا اتصال کامل نیست.</i>"])
-                config_lines.append(f"\n🏷 مقصد: {html.escape(title)}")
-                config_lines.append(footer)
-                config_lines.append("\n<i>لینک‌های اصلی فقط با دکمهٔ کپی برای مالک ارسال می‌شوند.</i>")
-                cache = V2RAYFINDER.cfg().setdefault("copy_cache", {})
-                cache[token] = {"items": [str(x[0].get("uri") or "") for x in included_config], "created": int(time.time())}
-                for old_token, old_row in list(cache.items()):
-                    if int(old_row.get("created", 0) or 0) < time.time() - 7 * 86400:
-                        cache.pop(old_token, None)
-                config_buttons.append([Button.inline("📋 ارسال همه لینک‌ها به پیوی مالک", data=f"v2ray_copy_all:{token}".encode())])
+            if included_config_items:
                 try:
-                    await self.send_publish_message(peer_id, "\n".join(config_lines), buttons=config_buttons,
-                                                    parse_mode="html", link_preview=False)
-                    delivered_any = True
+                    await self.bot.send_message(peer_id, config_message,
+                        buttons=config_buttons, parse_mode="html", link_preview=False)
+                    destination_sent = True
                     chunks_sent += 1
-                    config_count += len(included_config)
-                    row["published_config_keys"] = (list(row.get("published_config_keys", [])) + [x[1] for x in included_config])[-1000:]
-                    row["last_config_publish"] = now
-                except DuplicatePublishSuppressed:
-                    duplicate_suppressed = True
-                    print("[PUBLISH DEDUPE] config already sent", peer_id, title)
-                except FloodWaitError as exc:
-                    paused = True
-                    errors.append({"peer_id": peer_id, "kind": "config", "error": f"FloodWait {getattr(exc, 'seconds', '?')}s"})
+                    configs_delivered = True
                 except Exception as exc:
-                    errors.append({"peer_id": peer_id, "kind": "config", "error": f"{type(exc).__name__}: {str(exc)[:120]}"})
-                    print("[PUBLISH CONFIG ERROR]", peer_id, title, type(exc).__name__, str(exc)[:180])
+                    publish_errors.append({"peer_id": peer_id, "kind": "config", "error": f"{type(exc).__name__}: {str(exc)[:160]}"})
+                    print("[SERVICEWATCH CONFIG PUBLISH ERROR]", peer_id, title, type(exc).__name__, str(exc)[:300])
 
-            if not paused and proxy_items:
-                proxy_lines = [
-                    "╭━━━━━━━━━━━━━━━━━━━━━━╮", "      🌐 <b>TELEGRAM PROXIES</b>",
-                    "   <b>پروکسی‌های منتخب تلگرام</b>", "╰━━━━━━━━━━━━━━━━━━━━━━╯",
-                    f"🕒 <code>{stamp}</code>", f"🧪 موارد بررسی‌شده: <b>{proxy_tested}</b>",
-                    "━━━━━━━━━━━━━━━━━━━━━━", ""
-                ]
-                proxy_buttons = []
-                included_proxy = []
-                for index, item in enumerate(proxy_items, 1):
-                    host = html.escape(str(item.get("host") or "—"))
-                    port = int(item.get("port", 0) or 0)
-                    kind = html.escape(str(item.get("type") or "PROXY"))
-                    ping = float(item.get("latency_ms", 0) or 0)
-                    link = self._proxy_connection_link(item)
-                    lines = [f"<b>◆ {index:02d} · {kind}</b>", f"<code>{host}:{port}</code> · ⚡ <b>{ping:.1f} ms</b>"]
-                    if item.get("type") == "MTProto":
-                        lines.append("🔐 Secret: <code>" + html.escape(str(item.get("secret") or "—")) + "</code>")
-                    else:
-                        if item.get("username"):
-                            lines.append("👤 User: <code>" + html.escape(str(item.get("username"))) + "</code>")
-                        if item.get("password"):
-                            lines.append("🔐 Pass: <code>" + html.escape(str(item.get("password"))) + "</code>")
-                    lines.append(f'↗️ <a href="{html.escape(link, quote=True)}">اتصال به پروکسی</a>')
-                    lines.append("")
-                    if len("\n".join(proxy_lines + lines)) > 3450:
-                        break
-                    proxy_lines.extend(lines)
-                    included_proxy.append(item)
-                    proxy_buttons.append([Button.url(f"↗️ اتصال پروکسی {index:02d}", link)])
-                if included_proxy:
-                    proxy_lines.extend(["━━━━━━━━━━━━━━━━━━━━━━", "<i>نتیجه بر اساس دسترسی TCP و زمان پاسخ مرتب شده است.</i>"])
-                    proxy_lines.append(f"\n🏷 مقصد: {html.escape(title)}")
-                    proxy_lines.append(footer)
-                    try:
-                        sent_proxy = await self.send_publish_message(peer_id, "\n".join(proxy_lines),
-                            buttons=proxy_buttons or None, parse_mode="html", link_preview=False)
-                        delivered_any = True
-                        chunks_sent += 1
-                        proxy_count += len(included_proxy)
-                        keys = [PROXYFINDER.fingerprint(x) for x in included_proxy]
-                        row["published_proxy_keys"] = (list(row.get("published_proxy_keys", [])) + keys)[-1000:]
-                        row["last_proxy_publish"] = now
-                        if destination.get("may_pin") and sent_proxy is not None:
-                            try:
-                                await self.bot.pin_message(peer_id, sent_proxy, notify=False)
-                                pinned += 1
-                            except FloodWaitError as exc:
-                                seconds = max(60, int(getattr(exc, "seconds", 60) or 60))
-                                cfg["publish_pause_until"] = time.time() + seconds + 5
-                                paused = True
-                                errors.append({"peer_id": peer_id, "kind": "pin", "error": f"FloodWait {seconds}s"})
-                            except Exception as exc:
-                                print("[PUBLISH PIN SKIPPED]", peer_id, type(exc).__name__, str(exc)[:140])
-                    except DuplicatePublishSuppressed:
-                        duplicate_suppressed = True
-                        print("[PUBLISH DEDUPE] proxy already sent", peer_id, title)
-                    except FloodWaitError as exc:
-                        paused = True
-                        errors.append({"peer_id": peer_id, "kind": "proxy", "error": f"FloodWait {getattr(exc, 'seconds', '?')}s"})
-                    except Exception as exc:
-                        if _is_permission_or_membership_error(exc):
-                            mark_bot_chat_unpublishable(peer_id, type(exc).__name__)
-                        errors.append({"peer_id": peer_id, "kind": "proxy", "error": f"{type(exc).__name__}: {str(exc)[:120]}"})
-                        print("[PUBLISH PROXY ERROR]", peer_id, title, type(exc).__name__, str(exc)[:180])
+            if included_proxy_items:
+                try:
+                    sent_proxy = await self.bot.send_message(peer_id, proxy_message,
+                        buttons=proxy_buttons or None, parse_mode="html", link_preview=False)
+                    destination_sent = True
+                    chunks_sent += 1
+                    proxies_delivered = True
+                except Exception as exc:
+                    publish_errors.append({"peer_id": peer_id, "kind": "proxy", "error": f"{type(exc).__name__}: {str(exc)[:160]}"})
+                    print("[SERVICEWATCH PROXY PUBLISH ERROR]", peer_id, title, type(exc).__name__, str(exc)[:300])
 
-            if delivered_any:
-                row["last_publish"] = now
+            if destination_sent:
                 sent += 1
-            elif not duplicate_suppressed:
+                if row is None:
+                    cfg["owner_last_publish"] = now
+                else:
+                    row["last_publish"] = now
+            else:
                 failed += 1
-            if paused:
-                break
 
-        self.state["servicewatch"] = cfg
-        if sent:
-            save_state()
-        return {"sent": sent, "failed": failed, "pinned": pinned, "chunks": chunks_sent,
-                "configs_included": config_count, "proxy_tested": proxy_tested,
-                "proxies_included": proxy_count, "destinations_due": len(destinations),
-                "reason": "flood_wait_pause" if paused else (None if sent else "no_new_items"),
-                "errors": errors[:15]}
+            if sent_proxy is not None and destination.get("may_pin"):
+                try:
+                    await self.bot.pin_message(peer_id, sent_proxy, notify=False)
+                    pinned += 1
+                    old_pin = row.get("last_pinned_id") if row else None
+                    if old_pin and int(old_pin) != int(sent_proxy.id):
+                        try: await self.bot.unpin_message(peer_id, int(old_pin))
+                        except Exception as unpin_error: print("[SERVICEWATCH OLD PIN SKIPPED]", peer_id, type(unpin_error).__name__)
+                    if row is not None: row["last_pinned_id"] = int(sent_proxy.id)
+                except Exception as pin_error:
+                    print("[SERVICEWATCH PIN SKIPPED]", peer_id, type(pin_error).__name__, str(pin_error)[:200])
+
+        # Mark each category only if that exact message was delivered somewhere.
+        # This prevents a partial-send failure from causing already-delivered content to repeat.
+        if proxies_delivered and PROXYFINDER is not None and included_proxy_items:
+            PROXYFINDER.mark_published(included_proxy_items)
+        if configs_delivered and V2RAYFINDER is not None and included_config_items:
+            V2RAYFINDER.mark_published(included_config_items)
+        return {"sent": sent, "failed": failed, "pinned": pinned, "reason": None,
+                "chunks": chunks_sent, "configs_included": len(included_config_items),
+                "proxy_tested": proxy_tested, "proxies_included": len(included_proxy_items),
+                "destinations_due": len(destinations), "errors": publish_errors[:10]}
 
     @staticmethod
     def _proxy_connection_link(item):
@@ -1078,6 +796,990 @@ class ProxyHunter:
         return "tg://socks?" + urllib.parse.urlencode(query)
 
 
+
+# =========================================================
+# PROXY FINDER — فقط با سشن اکانت مالک
+# =========================================================
+
+PROXY_FINDER_QUERIES = (
+    "mtproto proxy", "telegram proxy", "socks5 proxy", "proxy list",
+    "free mtproto", "public mtproto proxy", "telegram mtproxy", "mtproxy list",
+    "working telegram proxy", "telegram proxies", "socks5 list", "public socks5",
+    "proxy channel", "telegram proxy channel", "mtproxy channel", "socks5 channel",
+    "پروکسی تلگرام", "پروکسی MTProto", "فهرست پروکسی", "پروکسی رایگان تلگرام",
+    "کانال پروکسی تلگرام", "کانال MTProto", "کانال پروکسی فعال", "پروکسی فعال",
+    "لیست MTProto", "پروکسی socks5",
+)
+
+
+def get_owner_user_client():
+    """Return only the explicitly registered owner user session; never a user self."""
+    candidates = []
+    for account_id, meta in accounts_meta.items():
+        if meta.get("kind") != "owner":
+            continue
+        if int(meta.get("bot_user") or -1) != int(OWNER_ID):
+            continue
+        account = accounts.get(account_id)
+        if account and account.authorized and account.client:
+            candidates.append((account_id, account.client))
+    return candidates[0][1] if candidates else None
+
+
+async def owner_session_authorized():
+    client = get_owner_user_client()
+    if client is None:
+        return False
+    try:
+        return bool(await client.is_user_authorized())
+    except Exception:
+        return False
+
+
+class ProxyFinder:
+    def __init__(self, state, bot=None, owner_id=None, engine=None):
+        self.state = state
+        self.bot = bot
+        self.owner_id = int(owner_id) if owner_id is not None else None
+        self.engine = engine
+        self.lock = asyncio.Lock()
+
+    def cfg(self):
+        cfg = self.state.setdefault("proxy_finder", {})
+        cfg.setdefault("results", [])
+        cfg.setdefault("sources", [])
+        cfg.setdefault("source_cursor", 0)
+        cfg.setdefault("published_keys", [])
+        cfg.setdefault("last_scan", 0)
+        cfg.setdefault("last_auto_scan", 0)
+        cfg.setdefault("scan_interval", 900)
+        cfg.setdefault("last_error", "")
+        cfg.setdefault("publish_enabled", False)
+        cfg.setdefault("publish_interval", 900)
+        cfg.setdefault("auto_connect_enabled", False)
+        cfg.setdefault("last_publish", 0)
+        cfg["scan_interval"] = max(600, min(21600, int(cfg.get("scan_interval", 900) or 900)))
+        cfg["publish_interval"] = max(300, min(86400, int(cfg.get("publish_interval", 900) or 900)))
+        cfg["publish_enabled"] = bool(cfg.get("publish_enabled", False))
+        cfg["last_publish"] = float(cfg.get("last_publish", 0) or 0)
+        cfg["results"] = cfg["results"][:500]
+        cfg["sources"] = cfg["sources"][:500]
+        return cfg
+
+    @staticmethod
+    def fingerprint(item):
+        return "|".join((str(item.get("type", "")).upper(), str(item.get("host", "")).lower(),
+                         str(int(item.get("port", 0) or 0)), str(item.get("secret", "")),
+                         str(item.get("username", "")), str(item.get("password", ""))))
+
+    def mark_published(self, items):
+        cfg = self.cfg()
+        keys = list(cfg.get("published_keys", []))
+        for item in items:
+            key = self.fingerprint(item)
+            if key:
+                keys = [old for old in keys if old != key]
+                keys.append(key)
+        cfg["published_keys"] = keys[-50:]
+
+    @staticmethod
+    def _extract(text):
+        found = []
+        text = html.unescape(str(text or ""))
+        patterns = [
+            r'(?:https?://)?t\.me/proxy\?[^\s<>"\']+',
+            r'tg://proxy\?[^\s<>"\']+',
+            r'socks5://[^\s<>"\']+',
+            r'(?P<host>(?:\d{1,3}\.){3}\d{1,3}|[a-zA-Z0-9.-]+)\s*[:|]\s*(?P<port>\d{2,5})\s+(?:secret|رمز)\s*[:=]\s*(?P<secret>[0-9a-fA-F]{16,})',
+        ]
+        for pattern in patterns[:3]:
+            found.extend(re.findall(pattern, text, flags=re.I))
+        for match in re.finditer(patterns[3], text, flags=re.I):
+            found.append(f"mtproto://{match.group('host')}:{match.group('port')}?secret={match.group('secret')}")
+        parsed = []
+        for raw in found:
+            try:
+                raw = raw.strip(".,);]}")
+                if raw.startswith("t.me/proxy"):
+                    raw = "https://" + raw
+                if raw.startswith("https://t.me/proxy") or raw.startswith("tg://proxy"):
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
+                    host, port, secret = q.get("server", [""])[0], int(q.get("port", [0])[0]), q.get("secret", [""])[0]
+                    kind = "MTProto"
+                    username, password = "", ""
+                elif raw.startswith("socks5://"):
+                    u = urllib.parse.urlparse(raw)
+                    host, port, secret, kind = u.hostname or "", u.port or 0, "", "SOCKS5"
+                    username = urllib.parse.unquote(u.username or "")
+                    password = urllib.parse.unquote(u.password or "")
+                else:
+                    u = urllib.parse.urlparse(raw)
+                    host, port, secret, kind = u.hostname or "", u.port or 0, urllib.parse.parse_qs(u.query).get("secret", [""])[0], "MTProto"
+                    username, password = "", ""
+                if host and 1 <= port <= 65535:
+                    parsed.append({"type": kind, "host": host, "port": port, "secret": secret,
+                                   "username": username, "password": password, "source": "public"})
+            except Exception:
+                continue
+        unique = {}
+        for item in parsed:
+            key = (item["type"], item["host"].lower(), item["port"], item["secret"], item.get("username", ""), item.get("password", ""))
+            unique[key] = item
+        return list(unique.values())
+
+    async def _search_web(self, session, query):
+        url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
+        try:
+            async with session.get(url, timeout=15, allow_redirects=True) as resp:
+                if resp.status != 200:
+                    return []
+                body = await resp.text(errors="ignore")
+        except Exception as exc:
+            print("[PROXY FINDER WEB SEARCH]", type(exc).__name__, str(exc)[:200])
+            return []
+        links = re.findall(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"', body, re.I)
+        pages = []
+        for link in links[:8]:
+            link = html.unescape(link)
+            parsed = urllib.parse.urlparse(link)
+            if "duckduckgo.com/l/" in link:
+                link = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
+            if link and await _public_source_url(link):
+                pages.append(link)
+        return pages
+
+    async def _collect_web(self):
+        timeout = aiohttp.ClientTimeout(total=18, connect=6)
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; ProxySourceResearch/1.0)"}
+        results = []
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for query in ("public MTProto proxy list", "public SOCKS5 proxy list", "لیست پروکسی تلگرام MTProto"):
+                for page in await self._search_web(session, query):
+                    try:
+                        async with session.get(page, allow_redirects=False) as resp:
+                            if resp.status != 200 or "text" not in resp.headers.get("Content-Type", "text/plain"):
+                                continue
+                            body = await resp.text(errors="ignore")
+                            results.extend(self._extract(body))
+                    except Exception as exc:
+                        print("[PROXY FINDER PAGE]", type(exc).__name__)
+        return results
+
+    async def _collect_telegram(self):
+        owner = get_owner_user_client()
+        if owner is None:
+            raise RuntimeError("سشن اکانت مالک متصل نیست؛ هیچ سشن دیگری استفاده نمی‌شود.")
+        cfg = self.cfg()
+        source_map = {}
+        dialog_entities = {}
+        for source in cfg.get("sources", []):
+            if isinstance(source, dict) and source.get("id"):
+                source_map[str(source["id"])] = source
+
+        # Discover channels using a broader set of queries, then revisit saved sources.
+        for query in PROXY_FINDER_QUERIES:
+            try:
+                found = await asyncio.wait_for(
+                    owner(functions.contacts.SearchRequest(q=query, limit=40)), timeout=25
+                )
+                for chat in getattr(found, "chats", []) or []:
+                    username = getattr(chat, "username", None)
+                    chat_id = getattr(chat, "id", None)
+                    # Only public broadcast channels are registered as extraction sources.
+                    if not username or not chat_id or not bool(getattr(chat, "broadcast", False)):
+                        continue
+                    previous = source_map.get(str(chat_id), {})
+                    source_map[str(chat_id)] = {
+                        "id": int(chat_id), "username": str(username),
+                        "title": str(getattr(chat, "title", "") or username),
+                        "added_at": previous.get("added_at", int(time.time())),
+                        "last_seen": int(time.time()),
+                    }
+            except Exception as exc:
+                # Telegram flood limits are respected: do not retry/bypass them in a tight loop.
+                if "FloodWait" in type(exc).__name__:
+                    print("[PROXY FINDER FLOOD WAIT]", getattr(exc, "seconds", "unknown"))
+                    break
+                print("[PROXY FINDER SEARCH]", query, type(exc).__name__)
+
+        # Also register public broadcast channels already visible in the owner's dialogs.
+        # This provides a second discovery path when Telegram search returns few results.
+        try:
+            async for dialog in owner.iter_dialogs(limit=500):
+                chat = getattr(dialog, "entity", None)
+                username = getattr(chat, "username", None) if chat is not None else None
+                chat_id = getattr(chat, "id", None) if chat is not None else None
+                if not chat_id or not bool(getattr(chat, "broadcast", False)):
+                    continue
+                dialog_entities[str(chat_id)] = chat
+                previous = source_map.get(str(chat_id), {})
+                source_map[str(chat_id)] = {
+                    "id": int(chat_id), "username": str(username or ""),
+                    "title": str(getattr(chat, "title", "") or username or chat_id),
+                    "added_at": previous.get("added_at", int(time.time())),
+                    "last_seen": int(time.time()),
+                }
+        except Exception as exc:
+            print("[PROXY FINDER DIALOG DISCOVERY]", type(exc).__name__, str(exc)[:180])
+
+        cfg["sources"] = sorted(source_map.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:500]
+        results = []
+        checked = set()
+        saved_sources = cfg["sources"]
+        if saved_sources:
+            cursor = int(cfg.get("source_cursor", 0) or 0) % len(saved_sources)
+            batch = (saved_sources + saved_sources)[cursor:cursor + min(100, len(saved_sources))]
+            cfg["source_cursor"] = (cursor + len(batch)) % len(saved_sources)
+        else:
+            batch = []
+        for source in batch:
+            chat_id = int(source["id"])
+            if chat_id in checked:
+                continue
+            checked.add(chat_id)
+            try:
+                username = str(source.get("username", "") or "").lstrip("@")
+                peer = ("@" + username) if username else dialog_entities.get(str(chat_id))
+                if peer is None:
+                    continue
+                async for msg in owner.iter_messages(peer, limit=80):
+                    results.extend(self._extract(getattr(msg, "message", "")))
+                    for entity in getattr(msg, "entities", []) or []:
+                        url = getattr(entity, "url", None)
+                        if url:
+                            results.extend(self._extract(url))
+            except Exception as exc:
+                if "FloodWait" in type(exc).__name__:
+                    print("[PROXY FINDER CHANNEL FLOOD WAIT]", source.get("username"), getattr(exc, "seconds", "unknown"))
+                    break
+                print("[PROXY FINDER CHANNEL]", source.get("username"), type(exc).__name__)
+        cfg["last_source_scan"] = int(time.time())
+        return results
+
+    async def _test_one(self, item):
+        host, port = item["host"], int(item["port"])
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            if not infos or any(not ipaddress.ip_address(x[4][0]).is_global for x in infos):
+                return None
+            started = time.perf_counter()
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3.5)
+            latency = round((time.perf_counter() - started) * 1000, 1)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return {**item, "latency_ms": latency, "status": "TCP_OK", "tested_at": int(time.time())}
+        except Exception:
+            return None
+
+    @staticmethod
+    def connection_url(item):
+        host = str(item.get("host", ""))
+        port = int(item.get("port", 0))
+        if item.get("type") == "MTProto":
+            query = urllib.parse.urlencode({"server": host, "port": port, "secret": str(item.get("secret", ""))})
+            return "https://t.me/proxy?" + query
+        query = {"server": host, "port": port}
+        if item.get("username"):
+            query["user"] = str(item["username"])
+        if item.get("password"):
+            query["pass"] = str(item["password"])
+        return "tg://socks?" + urllib.parse.urlencode(query)
+
+    async def retest_best(self, limit=15):
+        """Re-test a bounded pool; rotate away from recently published items when possible."""
+        cfg = self.cfg()
+        if self.lock.locked():
+            return [], {"busy": True, "tested": 0}
+        candidates = list(cfg.get("results", []))
+        if not candidates:
+            scan_result = await self.scan()
+            if scan_result.get("busy"):
+                return [], {"busy": True, "tested": 0}
+            cfg = self.cfg()
+            candidates = list(cfg.get("results", []))
+        # Test a bounded pool of the best-known candidates, including previously
+        # published ones. A lifetime blacklist otherwise eventually prevents all
+        # future scheduled reports when the public proxy pool stops changing.
+        candidates.sort(key=lambda x: float(x.get("latency_ms") or 10**9))
+        candidates = candidates[:max(50, min(200, int(limit) * 10))]
+        semaphore = asyncio.Semaphore(25)
+
+        async def guarded_test(item):
+            async with semaphore:
+                return await self._test_one(item)
+
+        tested = await asyncio.gather(*(guarded_test(item) for item in candidates), return_exceptions=True)
+        valid = [x for x in tested if isinstance(x, dict)]
+        valid.sort(key=lambda x: float(x.get("latency_ms", 10**9)))
+        recent = set(cfg.get("published_keys", [])[-50:])
+        fresh = [x for x in valid if self.fingerprint(x) not in recent]
+        count = max(1, min(15, int(limit)))
+        # Prefer unseen/recently-unpublished proxies, but fall back to the best
+        # reachable entries instead of silently disabling publication forever.
+        fresh_keys = {self.fingerprint(x) for x in fresh}
+        best = (fresh + [x for x in valid if self.fingerprint(x) not in fresh_keys])[:count]
+        by_key = {self.fingerprint(x): x for x in cfg.get("results", [])}
+        by_key.update({self.fingerprint(x): x for x in valid})
+        cfg["results"] = sorted(by_key.values(), key=lambda x: float(x.get("latency_ms") or 10**9))[:500]
+        cfg["last_retest"] = int(time.time())
+        return best, {"busy": False, "tested": len(candidates), "available": len(valid)}
+
+    async def scan(self):
+        if self.lock.locked():
+            return {"busy": True, "tested": 0, "found": 0}
+        async with self.lock:
+            cfg = self.cfg()
+            cfg["last_error"] = ""
+            telegram, web = [], []
+            try:
+                telegram = await self._collect_telegram()
+            except Exception as exc:
+                cfg["last_error"] = str(exc)[:250]
+            try:
+                web = await self._collect_web()
+            except Exception as exc:
+                print("[PROXY FINDER WEB]", type(exc).__name__, str(exc)[:200])
+            unique = {}
+            for item in list(cfg.get("results", [])) + telegram + web:
+                unique[self.fingerprint(item)] = item
+            candidates = list(unique.values())[:500]
+            semaphore = asyncio.Semaphore(25)
+
+            async def guarded_test(item):
+                async with semaphore:
+                    return await self._test_one(item)
+
+            tested = await asyncio.gather(*(guarded_test(x) for x in candidates), return_exceptions=True)
+            valid = [x for x in tested if isinstance(x, dict)]
+            valid.sort(key=lambda x: x["latency_ms"])
+            # Retain prior known candidates as well; unreachable ones may recover later.
+            merged = {self.fingerprint(x): x for x in candidates}
+            merged.update({self.fingerprint(x): x for x in valid})
+            cfg["results"] = sorted(merged.values(), key=lambda x: float(x.get("latency_ms", 10**9)))[:500]
+            cfg["last_scan"] = int(time.time())
+            cfg["last_auto_scan"] = int(time.time())
+            return {"busy": False, "found": len(candidates), "tested": len(valid),
+                    "telegram": len(telegram), "web": len(web),
+                    "sources": len(cfg.get("sources", []))}
+
+
+# =========================================================
+# V2RAY FINDER — جمع‌آوری خودکار کانفیگ‌های عمومی
+# =========================================================
+
+V2RAY_FINDER_QUERIES = (
+    "public v2ray configs", "free vless vmess config", "vless config list",
+    "vmess trojan shadowsocks configs", "کانفیگ V2Ray رایگان",
+    "کانفیگ VLESS", "کانفیگ VMess", "کانفیگ های V2Ray",
+)
+
+
+class V2RayFinder:
+    """Collect public V2Ray/Xray share links; only perform a TCP reachability check.
+
+    TCP_OK is not a protocol handshake and does not establish privacy or trust.
+    Configs are never executed locally.
+    """
+    SCHEMES = ("vless", "vmess", "trojan", "ss")
+
+    def __init__(self, state):
+        self.state = state
+        self.lock = asyncio.Lock()
+
+    def cfg(self):
+        cfg = self.state.setdefault("v2ray_finder", {})
+        cfg.setdefault("enabled", True)
+        cfg.setdefault("results", [])
+        cfg.setdefault("sources", [])
+        cfg.setdefault("source_cursor", 0)
+        cfg.setdefault("last_scan", 0)
+        cfg.setdefault("last_auto_scan", 0)
+        cfg.setdefault("scan_interval", 3600)
+        cfg.setdefault("published_keys", [])
+        cfg.setdefault("owned_configs", [])
+        cfg.setdefault("last_error", "")
+        cfg["results"] = cfg["results"][:300]
+        cfg["sources"] = cfg["sources"][:300]
+        cfg["scan_interval"] = max(1800, min(86400, int(cfg.get("scan_interval", 3600) or 3600)))
+        cfg["enabled"] = bool(cfg.get("enabled", True))
+        return cfg
+
+    @staticmethod
+    def _decode_b64(value):
+        value = str(value or "").strip()
+        if not value:
+            return ""
+        value += "=" * ((4 - len(value) % 4) % 4)
+        try:
+            return base64.urlsafe_b64decode(value.encode()).decode("utf-8", "ignore")
+        except Exception:
+            return ""
+
+    @classmethod
+    def _extract(cls, text, source="public"):
+        text = html.unescape(str(text or ""))
+        # Subscription responses are often base64-encoded lists of share links.
+        if not re.search(r"(?:vless|vmess|trojan|ss)://", text, re.I) and len(text.strip()) < 2_000_000:
+            decoded = cls._decode_b64(re.sub(r"\s+", "", text))
+            if decoded and re.search(r"(?:vless|vmess|trojan|ss)://", decoded, re.I):
+                text += "\n" + decoded
+        pattern = r"(?:vless|vmess|trojan|ss)://[^\s<>\"']+"
+        raw_links = re.findall(pattern, text, flags=re.I)
+        items = {}
+        for raw in raw_links:
+            raw = raw.strip(".,;)]}\r\n\t")
+            scheme = raw.split(":", 1)[0].lower()
+            try:
+                host = ""; port = 0; label = ""
+                if scheme == "vmess":
+                    payload = cls._decode_b64(raw.split("://", 1)[1].split("#", 1)[0])
+                    obj = json.loads(payload) if payload else {}
+                    host = str(obj.get("add") or obj.get("host") or "")
+                    port = int(obj.get("port") or 0)
+                    label = str(obj.get("ps") or urllib.parse.unquote(urllib.parse.urlparse(raw).fragment))
+                elif scheme == "ss":
+                    u = urllib.parse.urlsplit(raw)
+                    if u.hostname and u.port:
+                        host, port = u.hostname, int(u.port)
+                    else:
+                        payload = cls._decode_b64(u.netloc or u.path)
+                        # legacy ss://base64(method:password@host:port)
+                        if "@" in payload:
+                            endpoint = urllib.parse.urlsplit("//" + payload.rsplit("@", 1)[1])
+                            host, port = endpoint.hostname or "", endpoint.port or 0
+                    label = urllib.parse.unquote(u.fragment or "")
+                else:
+                    u = urllib.parse.urlsplit(raw)
+                    host, port = u.hostname or "", int(u.port or 0)
+                    label = urllib.parse.unquote(u.fragment or "")
+                if not host or not (1 <= int(port) <= 65535) or len(raw) > 5000:
+                    continue
+                # Reject local/private literals immediately; DNS is checked again before TCP.
+                try:
+                    ip = ipaddress.ip_address(host.strip("[]"))
+                    if not ip.is_global:
+                        continue
+                except ValueError:
+                    if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", host):
+                        continue
+                key = hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()
+                items[key] = {"scheme": scheme.upper(), "host": host, "port": int(port),
+                              "uri": raw, "label": label[:100], "source": source[:180],
+                              "status": "UNCHECKED", "latency_ms": None, "fingerprint": key}
+            except Exception:
+                continue
+        return list(items.values())
+
+    async def _search_web_pages(self, session, query, limit=12):
+        """Find public pages that may contain share links or subscription text."""
+        search_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
+        try:
+            async with session.get(search_url, allow_redirects=True) as response:
+                if response.status != 200:
+                    return []
+                body = await response.text(errors="ignore")
+        except Exception as exc:
+            print("[V2RAY FINDER SEARCH WEB]", type(exc).__name__)
+            return []
+
+        links = re.findall(
+            r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"',
+            body, flags=re.I | re.S,
+        )
+        pages = []
+        seen = set()
+        for raw_link in links:
+            link = html.unescape(raw_link.strip())
+            parsed = urllib.parse.urlparse(link)
+            if "duckduckgo.com/l/" in link:
+                link = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
+            link = urllib.parse.urldefrag(link)[0]
+            if not link or link in seen or not await _public_source_url(link):
+                continue
+            seen.add(link)
+            pages.append(link)
+            if len(pages) >= limit:
+                break
+        return pages
+
+    async def _collect_web(self):
+        found = {}
+        timeout = aiohttp.ClientTimeout(total=22, connect=7)
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; PublicConfigResearch/2.0)"}
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            # Search every query, including Persian and English, while bounding
+            # total pages so one scan does not overwhelm public sites.
+            page_budget = 100
+            for query in V2RAY_FINDER_QUERIES:
+                if page_budget <= 0:
+                    break
+                pages = await self._search_web_pages(session, query, limit=min(10, page_budget))
+                for page in pages:
+                    page_budget -= 1
+                    try:
+                        async with session.get(page, allow_redirects=True) as response:
+                            if response.status != 200:
+                                continue
+                            content_type = response.headers.get("Content-Type", "").lower()
+                            if not any(t in content_type for t in ("text", "json", "octet-stream")):
+                                continue
+                            body = await response.text(errors="ignore")
+                            for item in self._extract(body, page):
+                                found[item["fingerprint"]] = item
+                    except Exception as exc:
+                        print("[V2RAY FINDER PAGE]", type(exc).__name__)
+                        continue
+        return list(found.values())
+
+    async def _collect_telegram(self):
+        owner = get_owner_user_client()
+        if owner is None:
+            raise RuntimeError("برای جست‌وجوی خودکار کانال‌های عمومی، سشن اکانت مالک باید متصل باشد.")
+        cfg = self.cfg(); sources = {str(x.get("id")): x for x in cfg["sources"] if isinstance(x, dict) and x.get("id")}
+        dialog_entities = {}
+        for query in V2RAY_FINDER_QUERIES:
+            try:
+                result = await asyncio.wait_for(owner(functions.contacts.SearchRequest(q=query, limit=30)), timeout=25)
+                for chat in getattr(result, "chats", []) or []:
+                    username = getattr(chat, "username", None); chat_id = getattr(chat, "id", None)
+                    if username and chat_id:
+                        sources[str(chat_id)] = {"id": int(chat_id), "username": str(username),
+                            "title": str(getattr(chat, "title", "") or username), "last_seen": int(time.time())}
+            except Exception as exc:
+                if "FloodWait" in type(exc).__name__:
+                    print("[V2RAY FINDER FLOOD WAIT]", getattr(exc, "seconds", "unknown")); break
+                print("[V2RAY FINDER SEARCH]", type(exc).__name__)
+        # Also include public channels/supergroups already present in the owner's dialogs.
+        # Search above is independent, so discovered public channels need not be joined.
+        try:
+            async for dialog in owner.iter_dialogs(limit=500):
+                chat = getattr(dialog, "entity", None)
+                username = getattr(chat, "username", None) if chat is not None else None
+                chat_id = getattr(chat, "id", None) if chat is not None else None
+                is_public_channel = bool(chat is not None and (
+                    getattr(chat, "broadcast", False) or getattr(chat, "megagroup", False)
+                ))
+                if not chat_id or not is_public_channel:
+                    continue
+                dialog_entities[str(chat_id)] = chat
+                previous = sources.get(str(chat_id), {})
+                sources[str(chat_id)] = {
+                    "id": int(chat_id), "username": str(username or ""),
+                    "title": str(getattr(chat, "title", "") or username or chat_id),
+                    "last_seen": int(time.time()), "discovered_by": "owner_dialog",
+                    "added_at": previous.get("added_at", int(time.time())),
+                }
+        except Exception as exc:
+            print("[V2RAY FINDER DIALOG DISCOVERY]", type(exc).__name__, str(exc)[:180])
+        cfg["sources"] = sorted(sources.values(), key=lambda x: x.get("last_seen", 0), reverse=True)[:300]
+        collected = []
+        # Rotate through all saved and joined public channels over successive scans.
+        all_sources = cfg["sources"]
+        if all_sources:
+            cursor = int(cfg.get("source_cursor", 0) or 0) % len(all_sources)
+            batch = (all_sources + all_sources)[cursor:cursor + min(60, len(all_sources))]
+            cfg["source_cursor"] = (cursor + len(batch)) % len(all_sources)
+        else:
+            batch = []
+        for src in batch:
+            try:
+                username = str(src.get("username") or "").lstrip("@")
+                peer = ("@" + username) if username else dialog_entities.get(str(src.get("id")))
+                if peer is None:
+                    continue
+                source_label = ("t.me/" + username) if username else str(src.get("title") or "private channel")
+                async for msg in owner.iter_messages(peer, limit=50):
+                    collected.extend(self._extract(getattr(msg, "message", ""), source_label))
+                    for entity in getattr(msg, "entities", []) or []:
+                        if getattr(entity, "url", None):
+                            collected.extend(self._extract(entity.url, source_label))
+            except Exception as exc:
+                if "FloodWait" in type(exc).__name__:
+                    print("[V2RAY FINDER CHANNEL FLOOD WAIT]", getattr(exc, "seconds", "unknown")); break
+                continue
+        return collected
+
+    async def _test_one(self, item):
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(item["host"], int(item["port"]), type=socket.SOCK_STREAM)
+            if not infos or any(not ipaddress.ip_address(x[4][0]).is_global for x in infos):
+                return None
+            started = time.perf_counter()
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(item["host"], int(item["port"])), timeout=3.5)
+            latency = round((time.perf_counter() - started) * 1000, 1)
+            writer.close()
+            try: await writer.wait_closed()
+            except Exception: pass
+            return {**item, "status": "TCP_OK", "latency_ms": latency, "tested_at": int(time.time())}
+        except Exception:
+            return None
+
+    async def scan(self):
+        if self.lock.locked(): return {"busy": True, "found": 0, "tested": 0}
+        async with self.lock:
+            cfg = self.cfg(); cfg["last_error"] = ""
+            telegram = web_items = []
+            try: telegram = await self._collect_telegram()
+            except Exception as exc: cfg["last_error"] = str(exc)[:220]
+            try: web_items = await self._collect_web()
+            except Exception as exc: print("[V2RAY FINDER WEB]", type(exc).__name__)
+            merged = {x.get("fingerprint") or hashlib.sha256(str(x.get("uri", "")).encode()).hexdigest(): x for x in cfg["results"]}
+            for item in telegram + web_items:
+                merged[item["fingerprint"]] = item
+            fresh_keys = [x["fingerprint"] for x in telegram + web_items if x.get("fingerprint")]
+            fresh_candidates = [merged[k] for k in dict.fromkeys(fresh_keys) if k in merged]
+            old_candidates = [x for k, x in merged.items() if k not in set(fresh_keys)]
+            candidates = (fresh_candidates + old_candidates)[:1000]
+            sem = asyncio.Semaphore(15)
+            async def test(item):
+                async with sem: return await self._test_one(item)
+            checked = await asyncio.gather(*(test(x) for x in candidates), return_exceptions=True)
+            valid = [x for x in checked if isinstance(x, dict)]
+            valid_keys = {x["fingerprint"] for x in valid}
+            for item in candidates:
+                if item["fingerprint"] not in valid_keys:
+                    item["status"] = "TCP_FAILED"
+                    item["latency_ms"] = None
+            merged.update({x["fingerprint"]: x for x in valid})
+            cfg["results"] = sorted(merged.values(), key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:1000]
+            cfg["last_scan"] = cfg["last_auto_scan"] = int(time.time())
+            return {"busy": False, "found": len(telegram) + len(web_items), "tested": len(valid),
+                    "telegram": len(telegram), "web": len(web_items), "sources": len(cfg["sources"])}
+
+
+    async def add_owned_config(self, raw):
+        """Validate and TCP-check a single owner-provided share link."""
+        items = self._extract(raw, source="owner-managed")
+        if len(items) != 1:
+            raise ValueError("یک لینک معتبر VLESS/VMess/Trojan/Shadowsocks بفرست.")
+        item = items[0]
+        result = await self._test_one(item)
+        if result is None:
+            result = {**item, "status": "TCP_FAILED", "latency_ms": None, "tested_at": int(time.time())}
+        cfg = self.cfg()
+        rows = cfg.setdefault("owned_configs", [])
+        rows = [x for x in rows if x.get("fingerprint") != item.get("fingerprint")]
+        rows.insert(0, result)
+        cfg["owned_configs"] = rows[:100]
+        return result
+
+    def best_unpublished(self, limit=5):
+        cfg = self.cfg()
+        recent = set(cfg.get("published_keys", [])[-50:])
+        rows = [x for x in cfg["results"] if x.get("status") == "TCP_OK"]
+        rows.sort(key=lambda x: float(x.get("latency_ms") or 999999))
+        fresh = [x for x in rows if x.get("fingerprint") not in recent]
+        return (fresh or rows)[:max(1, min(10, int(limit)))]
+
+    def mark_published(self, items):
+        cfg = self.cfg()
+        keys = list(cfg.get("published_keys", []))
+        for item in items:
+            key = item.get("fingerprint")
+            if key:
+                keys = [old for old in keys if old != key]
+                keys.append(key)
+        cfg["published_keys"] = keys[-50:]
+
+
+V2RAYFINDER = None
+
+
+PROXYFINDER = None
+
+def proxy_main_menu(engine):
+    cfg = engine.cfg()
+    stats = engine.stats()
+    state = "🟢 روشن" if cfg["enabled"] else "🔴 خاموش"
+    avg = f"{stats['avg']:.1f} ms" if stats["avg"] is not None else "—"
+    websites = sum(1 for x in cfg["sources"] if x["kind"] == "website")
+    channels = sum(1 for x in cfg["sources"] if x["kind"] == "telegram")
+    last = time.strftime("%Y-%m-%d %H:%M", time.localtime(cfg["last_scan"])) if cfg["last_scan"] else "هنوز انجام نشده"
+    text = (
+        "📡 <b>ServiceWatch | پایش سلامت سرویس‌ها</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"پایش خودکار: {state}\nفاصله بررسی: {cfg['interval'] // 60} دقیقه\n"
+        f"🌐 وب‌سایت‌ها: {websites}\n📣 کانال‌ها/گروه‌های تلگرام: {channels}\n"
+        f"🟢 سالم: {stats['up']} | 🔴 قطع/خطادار: {stats['down']}\n"
+        f"میانگین زمان پاسخ: {avg}\nآخرین بررسی: {last}\n"
+        f"اعلان تغییر وضعیت: {'فعال' if cfg['notify'] else 'غیرفعال'}"
+    )
+    rows = [
+        [Button.inline("🔎 بررسی همه منابع", data=b"proxy_scan")],
+        [Button.inline("📊 وضعیت سرویس‌ها", data=b"proxy_best"), Button.inline("📜 تاریخچه", data=b"proxy_history")],
+        [Button.inline("🌐 مدیریت منابع", data=b"proxy_sources"), Button.inline("⚙️ تنظیمات", data=b"proxy_settings")],
+        [Button.inline("📣 انتشار گزارش", data=b"proxy_publish")],
+        [Button.inline("🛰️ کشف و تست پروکسی‌ها", data=b"proxy_finder")],
+        [Button.inline("⏸ خاموش‌کردن پایش" if cfg["enabled"] else "▶️ روشن‌کردن پایش", data=b"proxy_toggle")],
+        [Button.inline("⬅️ پنل مالک", data=b"menu")],
+    ]
+    return text, rows
+
+
+def proxy_best_panel(engine):
+    text, rows = engine.status_message(50)
+    rows = [[Button.inline("🔄 تازه‌سازی", data=b"proxy_scan")], [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")]]
+    return text, rows
+
+
+def proxy_sources_panel(engine, page=0):
+    cfg = engine.cfg()
+    sources = cfg["sources"]
+    websites = [x for x in sources if x["kind"] == "website"]
+    channels = [x for x in sources if x["kind"] == "telegram"]
+    page_size = 15
+    max_page = max(0, (len(sources) - 1) // page_size)
+    page = max(0, min(int(page), max_page))
+    start = page * page_size
+    visible = sources[start:start + page_size]
+    lines = ["🌐 <b>منابع پایش ServiceWatch</b>", "━━━━━━━━━━━━━━━━━━",
+             f"مجموع منابع: {len(sources)} / ۳۰۰", f"وب‌سایت‌ها: {len(websites)}",
+             f"کانال‌ها/گروه‌های تلگرام: {len(channels)}", f"صفحه: {page + 1} از {max_page + 1}", ""]
+    for offset, item in enumerate(visible):
+        index = start + offset
+        kind = "🌐 سایت" if item["kind"] == "website" else "📣 تلگرام"
+        lines.append(f"{index + 1}. {kind} — <b>{html.escape(str(item.get('title') or item['value']))}</b>")
+        lines.append(f"   <code>{html.escape(str(item['value'])[:140])}</code>")
+    if not sources:
+        lines.append("هنوز منبعی ثبت نشده است.")
+    rows = [
+        [Button.inline("➕ افزودن وب‌سایت", data=b"proxy_addsource"), Button.inline("➕ افزودن کانال تلگرام", data=b"proxy_addtelegram")],
+        [Button.inline("🌍 کشف خودکار منابع فارسی و خارجی", data=b"proxy_discover_auto")],
+        [Button.inline("🔎 بررسی همه منابع", data=b"proxy_scan")],
+    ]
+    for offset, item in enumerate(visible):
+        index = start + offset
+        title = str(item.get("title") or item["value"])[:18]
+        rows.append([Button.inline(f"🗑 حذف {index + 1}: {title}", data=f"proxy_delsource:{index}".encode())])
+    nav = []
+    if page > 0:
+        nav.append(Button.inline("⬅️ قبلی", data=f"proxy_sources:{page - 1}".encode()))
+    if page < max_page:
+        nav.append(Button.inline("بعدی ➡️", data=f"proxy_sources:{page + 1}".encode()))
+    if nav:
+        rows.append(nav)
+    rows.append([Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")])
+    return "\n".join(lines), rows
+
+
+def proxy_settings_panel(engine):
+    cfg = engine.cfg()
+    rows = [
+        [Button.inline("۱ دقیقه", data=b"proxy_interval:60"), Button.inline("۵ دقیقه", data=b"proxy_interval:300"), Button.inline("۱۰ دقیقه", data=b"proxy_interval:600")],
+        [Button.inline("۱۵ دقیقه", data=b"proxy_interval:900"), Button.inline("۳۰ دقیقه", data=b"proxy_interval:1800"), Button.inline("۱ ساعت", data=b"proxy_interval:3600")],
+        [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")],
+    ]
+    text = ("⚙️ <b>تنظیمات ServiceWatch</b>\n━━━━━━━━━━━━━━━━━━\n"
+            f"فاصله بررسی: هر {cfg['interval'] // 60} دقیقه\n"
+            "اعلان تغییر وضعیت به پیوی مالک ارسال نمی‌شود.\n"
+            "وب‌سایت‌ها با درخواست HTTP و کانال‌های تلگرام با بررسی دسترسی و آخرین پیام پایش می‌شوند.")
+    return text, rows
+
+
+def _servicewatch_cfg(engine):
+    return engine.cfg()
+
+
+def _group_record(cfg, peer_id):
+    return cfg.setdefault("managed_chats", {}).get(str(int(peer_id)))
+
+
+def register_managed_chat(chat, source="update"):
+    """Persist a group/channel discovered from a real bot update or a dialog scan."""
+    if PROXYHUNTER is None or chat is None:
+        return None
+    try:
+        peer_id = int(utils.get_peer_id(chat))
+    except Exception:
+        return None
+    title = str(getattr(chat, "title", None) or getattr(chat, "username", None) or peer_id)[:120]
+    username = str(getattr(chat, "username", "") or "")
+    broadcast = bool(getattr(chat, "broadcast", False))
+    count = getattr(chat, "participants_count", None)
+    cfg = PROXYHUNTER.cfg()
+    registry = cfg.setdefault("managed_chats", {})
+    old = registry.get(str(peer_id), {})
+    now = int(time.time())
+    row = {
+        **old,
+        "peer_id": peer_id,
+        "title": title,
+        "username": username,
+        "kind": "channel" if broadcast else "group",
+        "member_count": int(count) if count is not None else old.get("member_count"),
+        "first_seen": int(old.get("first_seen", now)),
+        "last_seen": now,
+        "discovered_by": source,
+        "membership_status": old.get("membership_status", "member"),
+        "enabled": bool(old.get("enabled", any(int(x.get("peer_id", 0)) == peer_id for x in cfg.get("publish_targets", [])))),
+        "owner_id": old.get("owner_id"),
+        "schedule_mode": old.get("schedule_mode", "always"),
+        "start_time": old.get("start_time", "12:00"),
+        "end_time": old.get("end_time", "22:00"),
+        "interval_seconds": int(old.get("interval_seconds", cfg.get("publish_interval", 600))),
+        "interval_custom": bool(old.get("interval_custom", False)),
+        "last_publish": float(old.get("last_publish", 0) or 0),
+        "last_pinned_id": old.get("last_pinned_id"),
+        "activity_paused": bool(old.get("activity_paused", False)),
+        "activity_limit_exempt": bool(old.get("activity_limit_exempt", False)),
+        "activity_day": old.get("activity_day", ""),
+        "activity_count": int(old.get("activity_count", 0) or 0),
+        "previous_day_count": old.get("previous_day_count"),
+    }
+    registry[str(peer_id)] = row
+    return row
+
+
+
+async def refresh_managed_chats_from_bot():
+    """Best-effort inventory. Telegram may not expose historical dialogs to bot accounts."""
+    if PROXYHUNTER is None:
+        return {"added": 0, "checked": 0, "warning": "not_ready"}
+    cfg = PROXYHUNTER.cfg()
+    before = len(cfg.get("managed_chats", {}))
+    checked = 0
+    # Existing configured targets are always revalidated and imported.
+    for target in cfg.get("publish_targets", []):
+        try:
+            entity = await bot.get_entity(int(target["peer_id"]))
+            row = register_managed_chat(entity, source="saved_target")
+            if row is not None:
+                row["enabled"] = True
+            checked += 1
+        except Exception as exc:
+            print("[GROUP RESTORE TARGET]", target.get("peer_id"), type(exc).__name__)
+    # Some Telethon/Telegram combinations permit dialog enumeration for bots;
+    # if not, live updates will rebuild the registry without losing saved rows.
+    try:
+        async for dialog in bot.iter_dialogs(limit=None):
+            entity = getattr(dialog, "entity", None)
+            if entity is not None and (getattr(entity, "megagroup", False) or getattr(entity, "broadcast", False)
+                                       or getattr(entity, "gigagroup", False) or getattr(dialog, "is_group", False)
+                                       or getattr(dialog, "is_channel", False)):
+                row = register_managed_chat(entity, source="startup_dialog_scan")
+                if row is not None:
+                    row["membership_status"] = "member"
+                checked += 1
+    except Exception as exc:
+        print("[GROUP DIALOG ENUMERATION UNAVAILABLE]", type(exc).__name__, str(exc)[:180])
+    after = len(cfg.get("managed_chats", {}))
+    return {"added": max(0, after-before), "checked": checked, "total": after}
+
+
+async def refresh_one_group(peer_id):
+    if PROXYHUNTER is None:
+        return None
+    entity = await bot.get_entity(int(peer_id))
+    await bot.get_messages(entity, limit=1)
+    row = register_managed_chat(entity, source="owner_refresh")
+    row["membership_status"] = "member"
+    try:
+        participants = await bot.get_participants(entity, limit=1)
+        total = getattr(participants, "total", None)
+        if total is not None:
+            row["member_count"] = int(total)
+    except Exception:
+        count = getattr(entity, "participants_count", None)
+        if count is not None:
+            row["member_count"] = int(count)
+    return row
+
+
+def _activity_local_day(timestamp=None):
+    try:
+        return datetime.fromtimestamp(timestamp or time.time(), ZoneInfo("Asia/Tehran")).strftime("%Y-%m-%d")
+    except Exception:
+        return datetime.fromtimestamp(timestamp or time.time()).strftime("%Y-%m-%d")
+
+
+async def _notify_group_activity(row, enabled):
+    try:
+        if enabled:
+            message = ("🟢 <b>انتشار خودکار دوباره فعال شد</b>\n"
+                       "فعالیت گروه به حداقل ۵۰ پیام در یک روز رسید. انتشار طبق زمان‌بندی مالک از سر گرفته می‌شود.")
+        else:
+            message = ("⏸ <b>انتشار خودکار موقتاً متوقف شد</b>\n"
+                       "فعالیت گروه در روز گذشته کمتر از ۲۰ پیام بود. برای فعال‌شدن دوباره، در یک روز حداقل ۵۰ پیام لازم است.")
+        await bot.send_message(int(row["peer_id"]), message, parse_mode="html")
+    except Exception as exc:
+        print("[GROUP ACTIVITY NOTICE ERROR]", row.get("peer_id"), type(exc).__name__)
+
+
+async def record_group_activity(event):
+    if PROXYHUNTER is None:
+        return
+    try:
+        chat = await event.get_chat()
+        if chat is None:
+            return
+        row = register_managed_chat(chat, source="group_message")
+        if not row or row.get("kind") != "group":
+            return
+        if row.get("activity_limit_exempt"):
+            if row.get("activity_paused"):
+                row["activity_paused"] = False
+                save_bot_state()
+            return
+        if getattr(event, "out", False) or getattr(event.message, "action", None):
+            return
+        try:
+            sender = await event.get_sender()
+            if getattr(sender, "bot", False):
+                return
+        except Exception:
+            pass
+        cfg = PROXYHUNTER.cfg()
+        today = _activity_local_day()
+        previous_day = str(row.get("activity_day") or "")
+        if not previous_day:
+            row["activity_day"] = today
+            row["activity_count"] = 1
+            save_bot_state()
+            return
+        if previous_day != today:
+            yesterday_count = int(row.get("activity_count", 0) or 0)
+            row["previous_day_count"] = yesterday_count
+            if not row.get("activity_paused") and yesterday_count < int(cfg.get("activity_pause_below", 20)):
+                row["activity_paused"] = True
+                row["activity_paused_at"] = int(time.time())
+                await _notify_group_activity(row, False)
+            row["activity_day"] = today
+            row["activity_count"] = 1
+        else:
+            row["activity_count"] = int(row.get("activity_count", 0) or 0) + 1
+        if row.get("activity_paused") and int(row["activity_count"]) >= int(cfg.get("activity_resume_at", 50)):
+            row["activity_paused"] = False
+            row["activity_resumed_at"] = int(time.time())
+            await _notify_group_activity(row, True)
+        save_bot_state()
+    except Exception as exc:
+        print("[GROUP ACTIVITY TRACK ERROR]", type(exc).__name__, str(exc)[:180])
+
+
+async def evaluate_group_activity():
+    if PROXYHUNTER is None:
+        return
+    cfg = PROXYHUNTER.cfg()
+    today = _activity_local_day()
+    for row in list(cfg.get("managed_chats", {}).values()):
+        if row.get("activity_limit_exempt"):
+            if row.get("activity_paused"):
+                row["activity_paused"] = False
+            continue
+        previous_day = str(row.get("activity_day") or "")
+        if previous_day and previous_day != today and not row.get("activity_paused"):
+            yesterday_count = int(row.get("activity_count", 0) or 0)
+            row["previous_day_count"] = yesterday_count
+            if yesterday_count < int(cfg.get("activity_pause_below", 20)):
+                row["activity_paused"] = True
+                row["activity_paused_at"] = int(time.time())
+                await _notify_group_activity(row, False)
+            row["activity_day"] = today
+            row["activity_count"] = 0
+    save_bot_state()
+
 def _time_value(value):
     try:
         hour, minute = str(value).strip().split(":", 1)
@@ -1089,15 +1791,13 @@ def _time_value(value):
         return None
 
 
-def group_schedule_active(row, now=None, timezone_name=None):
+def group_schedule_active(row, now=None, timezone_name="Asia/Tehran"):
     if row.get("schedule_mode", "always") == "always":
         return True
-    timezone_name = str(timezone_name or row.get("timezone") or "Europe/Berlin")
-    stamp = time.time() if now is None else float(now)
     try:
-        local_now = datetime.fromtimestamp(stamp, ZoneInfo(timezone_name))
+        local_now = datetime.fromtimestamp(now or time.time(), ZoneInfo(timezone_name))
     except Exception:
-        local_now = datetime.fromtimestamp(stamp)
+        local_now = datetime.fromtimestamp(now or time.time())
     start = _time_value(row.get("start_time", "12:00"))
     end = _time_value(row.get("end_time", "22:00"))
     if start is None or end is None:
@@ -1167,2174 +1867,2563 @@ def _render_report_card(title, stamp, up, down, proxy_items, destination_id):
         return None
 
 
-PROXY_FINDER_QUERIES = (
-    "mtproto proxy", "telegram proxy", "socks5 proxy", "proxy list",
-    "free mtproto", "public mtproto proxy", "telegram mtproxy", "mtproxy list",
-    "working telegram proxy", "telegram proxies", "socks5 list", "public socks5",
-    "proxy channel", "telegram proxy channel", "mtproxy channel", "socks5 channel",
-    "پروکسی تلگرام", "پروکسی MTProto", "فهرست پروکسی", "پروکسی رایگان تلگرام",
-    "کانال پروکسی تلگرام", "کانال MTProto", "کانال پروکسی فعال", "پروکسی فعال",
-    "لیست MTProto", "پروکسی socks5",
-)
+def proxy_groups_panel(engine, page=0):
+    cfg = engine.cfg()
+    registry = list(cfg.get("managed_chats", {}).values())
+    registry.sort(key=lambda x: (not bool(x.get("enabled")), str(x.get("title", "")).casefold()))
+    page_size = 8
+    max_page = max(0, (len(registry)-1)//page_size)
+    page = max(0, min(int(page), max_page))
+    start = page * page_size
+    visible = registry[start:start+page_size]
+    lines = ["🗂 <b>مدیریت گروه‌ها و کانال‌ها</b>", "━━━━━━━━━━━━━━━━━━━━━━",
+             f"ثبت‌شده: <b>{len(registry)}</b> مقصد | انتخاب‌شده برای انتشار: <b>{sum(1 for x in registry if x.get('enabled'))}</b>",
+             "گروه‌ها و کانال‌های ثبت‌شده، تنظیمات هر مقصد و انتخاب‌های انتشار در bot_state.json و فایل پشتیبان ذخیره می‌شوند.", ""]
+    rows = []
+    for i, item in enumerate(visible, start+1):
+        status = "🟢 روشن" if item.get("enabled") else "⚫ خاموش"
+        activity = "⏸ توقف به‌علت کم‌فعالیتی" if item.get("activity_paused") else "فعالیت عادی"
+        members = item.get("member_count")
+        member_text = str(members) if members is not None else "نامشخص"
+        lines.append(f"{i}. <b>{html.escape(str(item.get('title') or item['peer_id']))}</b>")
+        lines.append(f"   {status} · 👥 {member_text} عضو · {activity}")
+        rows.append([Button.inline(f"⚙️ {str(item.get('title') or item['peer_id'])[:24]}", data=f"proxy_group:{item['peer_id']}".encode())])
+    if not visible:
+        lines.append("هنوز گروه یا کانالی از طریق بات شناسایی نشده است.")
+    nav=[]
+    if page: nav.append(Button.inline("⬅️ قبلی", data=f"proxy_groups:{page-1}".encode()))
+    if page < max_page: nav.append(Button.inline("بعدی ➡️", data=f"proxy_groups:{page+1}".encode()))
+    if nav: rows.append(nav)
+    rows.extend([[Button.inline("🔄 تازه‌سازی اطلاعات عضویت", data=b"proxy_groups_refresh")],
+                 [Button.inline("⬅️ انتشار گزارش", data=b"proxy_publish")]])
+    return "\n".join(lines), rows
 
 
-class ProxyFinder:
-    def __init__(self, state, bot=None, owner_id=None, engine=None):
-        self.state = state
-        self.bot = bot
-        self.owner_id = int(owner_id) if owner_id is not None else None
-        self.engine = engine
-        self.lock = asyncio.Lock()
-
-    def cfg(self):
-        cfg = self.state.setdefault("proxy_finder", {})
-        cfg.setdefault("results", [])
-        cfg.setdefault("sources", [])
-        cfg.setdefault("source_cursor", 0)
-        cfg.setdefault("published_keys", [])
-        cfg.setdefault("last_scan", 0)
-        cfg.setdefault("last_auto_scan", 0)
-        cfg.setdefault("auto_scan_enabled", False)
-        cfg.setdefault("scan_interval", 3600)
-        cfg.setdefault("last_error", "")
-        cfg.setdefault("publish_enabled", False)
-        cfg.setdefault("publish_interval", 900)
-        cfg.setdefault("auto_connect_enabled", False)
-        cfg.setdefault("last_publish", 0)
-        cfg["auto_scan_enabled"] = bool(cfg.get("auto_scan_enabled", False))
-        cfg["scan_interval"] = max(1800, min(86400, int(cfg.get("scan_interval", 3600) or 3600)))
-        cfg["publish_interval"] = max(300, min(86400, int(cfg.get("publish_interval", 900) or 900)))
-        cfg["publish_enabled"] = bool(cfg.get("publish_enabled", False))
-        cfg["last_publish"] = float(cfg.get("last_publish", 0) or 0)
-        cfg["results"] = cfg["results"][:500]
-        cfg["sources"] = cfg["sources"][:500]
-        return cfg
-
-    @staticmethod
-    def fingerprint(item):
-        return "|".join((str(item.get("type", "")).upper(), str(item.get("host", "")).lower(),
-                         str(int(item.get("port", 0) or 0)), str(item.get("secret", "")),
-                         str(item.get("username", "")), str(item.get("password", ""))))
-
-    def mark_published(self, items):
-        cfg = self.cfg()
-        keys = list(cfg.get("published_keys", []))
-        for item in items:
-            key = self.fingerprint(item)
-            if key:
-                keys = [old for old in keys if old != key]
-                keys.append(key)
-        cfg["published_keys"] = keys[-500:]
-
-    @staticmethod
-    def _extract(text):
-        """Extract common Telegram proxy representations from captions, text, and OCR output."""
-        text = html.unescape(str(text or "")).replace("\\/", "/")
-        if not re.search(r"(?:t\.me/proxy|tg://(?:proxy|socks)|(?:socks5|socks|mtproto)://)", text, re.I) and len(text.strip()) < 2_000_000:
-            compact_b64 = re.sub(r"\s+", "", text)
-            if re.fullmatch(r"[A-Za-z0-9_+/=-]{80,}", compact_b64):
-                try:
-                    decoded_b64 = base64.urlsafe_b64decode(compact_b64 + "=" * ((4 - len(compact_b64) % 4) % 4)).decode("utf-8", "ignore")
-                    if re.search(r"(?:t\.me/proxy|tg://(?:proxy|socks)|(?:socks5|socks|mtproto)://)", decoded_b64, re.I):
-                        text += "\n" + decoded_b64
-                except Exception:
-                    pass
-        candidates = []
-        patterns = (
-            r'(?:https?://)?t\.me/proxy\?[^\s<>"\']+',
-            r'tg://(?:proxy|socks)\?[^\s<>"\']+',
-            r'(?:socks5|socks|mtproto)://[^\s<>"\']+',
-        )
-        for pattern in patterns:
-            candidates.extend(re.findall(pattern, text, flags=re.I))
-
-        parsed = []
-        def add(kind, host, port, secret="", username="", password=""):
-            try:
-                host = str(host or "").strip().strip("[]")
-                port = int(port or 0)
-                if not host or not (1 <= port <= 65535) or len(host) > 253:
-                    return
-                parsed.append({"type": kind, "host": host, "port": port,
-                               "secret": str(secret or ""), "username": str(username or ""),
-                               "password": str(password or ""), "source": "telegram"})
-            except Exception:
-                return
-
-        for raw in candidates:
-            raw = raw.strip(".,;)]}>\r\n\t،؛")
-            try:
-                if raw.startswith("t.me/proxy"):
-                    raw = "https://" + raw
-                u = urllib.parse.urlsplit(raw)
-                scheme = (u.scheme or "").lower()
-                if "t.me/proxy" in raw or scheme in ("http", "https") and u.netloc.lower() == "t.me":
-                    q = urllib.parse.parse_qs(u.query)
-                    add("MTProto", q.get("server", [""])[0], q.get("port", [0])[0], q.get("secret", [""])[0])
-                elif scheme == "tg" and u.netloc.lower() == "proxy":
-                    q = urllib.parse.parse_qs(u.query)
-                    add("MTProto", q.get("server", [""])[0], q.get("port", [0])[0], q.get("secret", [""])[0])
-                elif scheme == "tg" and u.netloc.lower() == "socks":
-                    q = urllib.parse.parse_qs(u.query)
-                    add("SOCKS5", q.get("server", [""])[0], q.get("port", [0])[0],
-                        username=q.get("user", [""])[0], password=q.get("pass", [""])[0])
-                elif scheme in ("socks5", "socks"):
-                    add("SOCKS5", u.hostname or "", u.port or 0,
-                        username=urllib.parse.unquote(u.username or ""),
-                        password=urllib.parse.unquote(u.password or ""))
-                elif scheme == "mtproto":
-                    add("MTProto", u.hostname or "", u.port or 0,
-                        urllib.parse.parse_qs(u.query).get("secret", [""])[0])
-            except Exception:
-                continue
-
-        # Labelled plain-text layouts: Server / Host / IP + Port + Secret, including
-        # Persian labels and formats where the fields are on separate lines.
-        host_re = r'(?:(?:\d{1,3}\.){3}\d{1,3}|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,})'
-        labelled = re.compile(
-            rf'(?is)(?:server|host|ip|آدرس|سرور)\s*[:=：]\s*(?P<host>{host_re})'
-            rf'.{{0,180}}?(?:port|پورت)\s*[:=：]\s*(?P<port>\d{{2,5}})'
-            rf'.{{0,180}}?(?:secret|رمز|کلید)\s*[:=：]\s*(?P<secret>[0-9a-fA-F]{{16,}})'
-        )
-        for match in labelled.finditer(text):
-            add("MTProto", match.group("host"), match.group("port"), match.group("secret"))
-
-        # Compact host:port secret forms, also common in pasted proxy lists.
-        compact = re.compile(
-            rf'(?i)(?P<host>{host_re})\s*[:|]\s*(?P<port>\d{{2,5}})\s+'
-            rf'(?:secret|رمز|کلید)\s*[:=：]\s*(?P<secret>[0-9a-fA-F]{{16,}})'
-        )
-        for match in compact.finditer(text):
-            add("MTProto", match.group("host"), match.group("port"), match.group("secret"))
-
-        # JSON objects and key/value snippets used by proxy-list bots.
-        for block in re.findall(r'\{[^{}]{0,3000}\}', text, flags=re.S):
-            try:
-                obj = json.loads(block)
-            except Exception:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            host = obj.get("server") or obj.get("host") or obj.get("ip")
-            port = obj.get("port")
-            secret = obj.get("secret") or obj.get("key")
-            if host and port and secret:
-                add("MTProto", host, port, secret)
-            elif host and port and (obj.get("type") or obj.get("protocol")) in ("socks", "socks5"):
-                add("SOCKS5", host, port, username=obj.get("username") or obj.get("user"),
-                    password=obj.get("password") or obj.get("pass"))
-
-        unique = {}
-        for item in parsed:
-            key = (item["type"], item["host"].lower(), item["port"], item["secret"], item["username"], item["password"])
-            unique[key] = item
-        return list(unique.values())
-
-    async def _search_web(self, session, query):
-        url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
-        try:
-            async with session.get(url, timeout=15, allow_redirects=True) as resp:
-                if resp.status != 200:
-                    return []
-                body = await resp.text(errors="ignore")
-        except Exception as exc:
-            print("[PROXY FINDER WEB SEARCH]", type(exc).__name__, str(exc)[:200])
-            return []
-        links = re.findall(r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"', body, re.I)
-        pages = []
-        for link in links[:8]:
-            link = html.unescape(link)
-            parsed = urllib.parse.urlparse(link)
-            if "duckduckgo.com/l/" in link:
-                link = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
-            if link and await _public_source_url(link):
-                pages.append(link)
-        return pages
-
-    async def _collect_web(self):
-        timeout = aiohttp.ClientTimeout(total=18, connect=6)
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; ProxySourceResearch/1.0)"}
-        results = []
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            for query in ("public MTProto proxy list", "public SOCKS5 proxy list", "لیست پروکسی تلگرام MTProto"):
-                for page in await self._search_web(session, query):
-                    try:
-                        async with session.get(page, allow_redirects=False) as resp:
-                            if resp.status != 200 or "text" not in resp.headers.get("Content-Type", "text/plain"):
-                                continue
-                            body = await resp.text(errors="ignore")
-                            results.extend(self._extract(body))
-                    except Exception as exc:
-                        print("[PROXY FINDER PAGE]", type(exc).__name__)
-        return results
-
-    async def _collect_telegram(self):
-        # Telegram source discovery and group/channel scanning are centralized in
-        # scan_owner_source_batch(); global search is performed at most once per 24h.
-        return []
-
-    async def _test_one(self, item):
-        host, port = item["host"], int(item["port"])
-        try:
-            infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            if not infos or any(not ipaddress.ip_address(x[4][0]).is_global for x in infos):
-                return None
-            started = time.perf_counter()
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3.5)
-            latency = round((time.perf_counter() - started) * 1000, 1)
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-            return {**item, "latency_ms": latency, "status": "TCP_OK", "tested_at": int(time.time())}
-        except Exception:
-            return None
-
-    @staticmethod
-    def connection_url(item):
-        host = str(item.get("host", ""))
-        port = int(item.get("port", 0))
-        if item.get("type") == "MTProto":
-            query = urllib.parse.urlencode({"server": host, "port": port, "secret": str(item.get("secret", ""))})
-            return "https://t.me/proxy?" + query
-        query = {"server": host, "port": port}
-        if item.get("username"):
-            query["user"] = str(item["username"])
-        if item.get("password"):
-            query["pass"] = str(item["password"])
-        return "tg://socks?" + urllib.parse.urlencode(query)
-
-    async def retest_best(self, limit=15, exclude_published=True):
-        """Re-test a bounded pool; destination-specific history is applied by the publisher."""
-        cfg = self.cfg()
-        if self.lock.locked():
-            return [], {"busy": True, "tested": 0}
-        candidates = list(cfg.get("results", []))
-        if not candidates:
-            scan_result = await self.scan()
-            if scan_result.get("busy"):
-                return [], {"busy": True, "tested": 0}
-            cfg = self.cfg()
-            candidates = list(cfg.get("results", []))
-        # Test a bounded pool of the best-known candidates, including previously
-        # published ones. A lifetime blacklist otherwise eventually prevents all
-        # future scheduled reports when the public proxy pool stops changing.
-        candidates.sort(key=lambda x: float(x.get("latency_ms") or 10**9))
-        candidates = candidates[:max(50, min(200, int(limit) * 10))]
-        semaphore = asyncio.Semaphore(25)
-
-        async def guarded_test(item):
-            async with semaphore:
-                return await self._test_one(item)
-
-        tested = await asyncio.gather(*(guarded_test(item) for item in candidates), return_exceptions=True)
-        valid = [x for x in tested if isinstance(x, dict)]
-        valid.sort(key=lambda x: float(x.get("latency_ms", 10**9)))
-        recent = set(cfg.get("published_keys", []))
-        fresh = [x for x in valid if self.fingerprint(x) not in recent]
-        count = max(1, min(15, int(limit)))
-        # With per-destination history enabled, return the tested pool and let
-        # each destination suppress only items it has already received.
-        best = (fresh if exclude_published else valid)[:count]
-        by_key = {self.fingerprint(x): x for x in cfg.get("results", [])}
-        by_key.update({self.fingerprint(x): x for x in valid})
-        cfg["results"] = sorted(by_key.values(), key=lambda x: float(x.get("latency_ms") or 10**9))[:500]
-        cfg["last_retest"] = int(time.time())
-        return best, {"busy": False, "tested": len(candidates), "available": len(valid)}
-
-    async def scan(self):
-        if self.lock.locked():
-            return {"busy": True, "tested": 0, "found": 0}
-        async with self.lock:
-            cfg = self.cfg()
-            cfg["last_error"] = ""
-            telegram, web = [], []
-            try:
-                telegram = await self._collect_telegram()
-            except Exception as exc:
-                cfg["last_error"] = str(exc)[:250]
-            try:
-                web = await self._collect_web()
-            except Exception as exc:
-                print("[PROXY FINDER WEB]", type(exc).__name__, str(exc)[:200])
-            unique = {}
-            for item in list(cfg.get("results", [])) + telegram + web:
-                unique[self.fingerprint(item)] = item
-            candidates = list(unique.values())[:500]
-            semaphore = asyncio.Semaphore(25)
-
-            async def guarded_test(item):
-                async with semaphore:
-                    return await self._test_one(item)
-
-            tested = await asyncio.gather(*(guarded_test(x) for x in candidates), return_exceptions=True)
-            valid = [x for x in tested if isinstance(x, dict)]
-            valid.sort(key=lambda x: x["latency_ms"])
-            # Retain prior known candidates as well; unreachable ones may recover later.
-            merged = {self.fingerprint(x): x for x in candidates}
-            merged.update({self.fingerprint(x): x for x in valid})
-            cfg["results"] = sorted(merged.values(), key=lambda x: float(x.get("latency_ms", 10**9)))[:500]
-            cfg["last_scan"] = int(time.time())
-            cfg["last_auto_scan"] = int(time.time())
-            return {"busy": False, "found": len(candidates), "tested": len(valid),
-                    "telegram": len(telegram), "web": len(web),
-                    "sources": len(cfg.get("sources", []))}
-
-
-V2RAY_FINDER_QUERIES = (
-    "public v2ray configs", "free vless vmess config", "vless config list",
-    "vmess trojan shadowsocks configs", "کانفیگ V2Ray رایگان",
-    "کانفیگ VLESS", "کانفیگ VMess", "کانفیگ های V2Ray",
-)
-
-
-class V2RayFinder:
-    """Collect public V2Ray/Xray share links; only perform a TCP reachability check.
-
-    TCP_OK is not a protocol handshake and does not establish privacy or trust.
-    Configs are never executed locally.
-    """
-    SCHEMES = ("vless", "vmess", "trojan", "ss")
-
-    def __init__(self, state):
-        self.state = state
-        self.lock = asyncio.Lock()
-
-    def cfg(self):
-        cfg = self.state.setdefault("v2ray_finder", {})
-        cfg.setdefault("enabled", False)
-        cfg.setdefault("auto_scan_enabled", False)
-        cfg.setdefault("results", [])
-        cfg.setdefault("sources", [])
-        cfg.setdefault("source_cursor", 0)
-        cfg.setdefault("last_scan", 0)
-        cfg.setdefault("last_auto_scan", 0)
-        cfg.setdefault("scan_interval", 3600)
-        cfg.setdefault("published_keys", [])
-        cfg.setdefault("owned_configs", [])
-        cfg.setdefault("last_error", "")
-        cfg["results"] = cfg["results"][:300]
-        cfg["sources"] = cfg["sources"][:300]
-        cfg["scan_interval"] = max(1800, min(86400, int(cfg.get("scan_interval", 3600) or 3600)))
-        cfg["enabled"] = bool(cfg.get("enabled", False))
-        cfg["auto_scan_enabled"] = bool(cfg.get("auto_scan_enabled", False))
-        return cfg
-
-    @staticmethod
-    def _decode_b64(value):
-        value = str(value or "").strip()
-        if not value:
-            return ""
-        value += "=" * ((4 - len(value) % 4) % 4)
-        try:
-            return base64.urlsafe_b64decode(value.encode()).decode("utf-8", "ignore")
-        except Exception:
-            return ""
-
-    @classmethod
-    def _extract(cls, text, source="public"):
-        text = html.unescape(str(text or "")).replace("\\/", "/")
-        # Subscription responses are often base64-encoded lists of share links.
-        if not re.search(r"(?:vless|vmess|trojan|ss)://", text, re.I) and len(text.strip()) < 2_000_000:
-            decoded = cls._decode_b64(re.sub(r"\s+", "", text))
-            if decoded and re.search(r"(?:vless|vmess|trojan|ss)://", decoded, re.I):
-                text += "\n" + decoded
-        pattern = r"(?:vless|vmess|trojan|ss)://[^\s<>\"']+"
-        raw_links = re.findall(pattern, text, flags=re.I)
-        items = {}
-        for raw in raw_links:
-            raw = raw.strip(".,;)]}\r\n\t")
-            scheme = raw.split(":", 1)[0].lower()
-            try:
-                host = ""; port = 0; label = ""
-                if scheme == "vmess":
-                    payload = cls._decode_b64(raw.split("://", 1)[1].split("#", 1)[0])
-                    obj = json.loads(payload) if payload else {}
-                    host = str(obj.get("add") or obj.get("host") or "")
-                    port = int(obj.get("port") or 0)
-                    label = str(obj.get("ps") or urllib.parse.unquote(urllib.parse.urlparse(raw).fragment))
-                elif scheme == "ss":
-                    u = urllib.parse.urlsplit(raw)
-                    if u.hostname and u.port:
-                        host, port = u.hostname, int(u.port)
-                    else:
-                        payload = cls._decode_b64(u.netloc or u.path)
-                        # legacy ss://base64(method:password@host:port)
-                        if "@" in payload:
-                            endpoint = urllib.parse.urlsplit("//" + payload.rsplit("@", 1)[1])
-                            host, port = endpoint.hostname or "", endpoint.port or 0
-                    label = urllib.parse.unquote(u.fragment or "")
-                else:
-                    u = urllib.parse.urlsplit(raw)
-                    host, port = u.hostname or "", int(u.port or 0)
-                    label = urllib.parse.unquote(u.fragment or "")
-                if not host or not (1 <= int(port) <= 65535) or len(raw) > 5000:
-                    continue
-                # Reject local/private literals immediately; DNS is checked again before TCP.
-                try:
-                    ip = ipaddress.ip_address(host.strip("[]"))
-                    if not ip.is_global:
-                        continue
-                except ValueError:
-                    if not re.fullmatch(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", host):
-                        continue
-                key = hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()
-                items[key] = {"scheme": scheme.upper(), "host": host, "port": int(port),
-                              "uri": raw, "label": label[:100], "source": source[:180],
-                              "status": "UNCHECKED", "latency_ms": None, "fingerprint": key}
-            except Exception:
-                continue
-
-        # Clash-style YAML is common in channels and attached .yaml/.yml files.
-        # Convert only the requested protocols to canonical share links for storage/testing.
-        blocks = re.split(r'(?m)(?=^\s*-\s*(?:name|type|server)\s*:)', text)
-        for block in blocks:
-            if not re.search(r'(?im)^\s*(?:-\s*)?type\s*:\s*(?:vless|vmess|trojan|ss)\s*$', block):
-                continue
-            def field(name, default=""):
-                m = re.search(rf'(?im)^\s*{re.escape(name)}\s*:\s*["\']?([^\r\n"\']+)', block)
-                return m.group(1).strip().rstrip(",") if m else default
-            protocol = field("type").lower()
-            host = field("server")
-            try: port = int(field("port", "0"))
-            except Exception: port = 0
-            if not host or not 1 <= port <= 65535:
-                continue
-            name = field("name", f"{protocol}-{host}")
-            network = field("network", "tcp")
-            tls = field("tls", "false").lower() in ("true", "yes", "1")
-            if protocol == "vless":
-                user = field("uuid")
-                if not user: continue
-                q = {"type": network, "security": "tls" if tls else "none", "encryption": "none"}
-                sni = field("servername") or field("sni")
-                if sni: q["sni"] = sni
-                uri = f"vless://{urllib.parse.quote(user)}@{host}:{port}?{urllib.parse.urlencode(q)}#{urllib.parse.quote(name)}"
-            elif protocol == "trojan":
-                password = field("password")
-                if not password: continue
-                q = {"type": network, "security": "tls" if tls else "none"}
-                sni = field("sni") or field("servername")
-                if sni: q["sni"] = sni
-                uri = f"trojan://{urllib.parse.quote(password)}@{host}:{port}?{urllib.parse.urlencode(q)}#{urllib.parse.quote(name)}"
-            elif protocol == "vmess":
-                obj = {"v": "2", "ps": name, "add": host, "port": str(port),
-                       "id": field("uuid"), "aid": field("alterId", "0"),
-                       "scy": field("cipher", "auto"), "net": network,
-                       "tls": "tls" if tls else "", "host": field("ws-headers")}
-                if not obj["id"]: continue
-                payload = base64.b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode()
-                uri = "vmess://" + payload
-            else:  # Shadowsocks
-                method = field("cipher") or field("method")
-                password = field("password")
-                if not method or not password: continue
-                token = base64.urlsafe_b64encode(f"{method}:{password}".encode()).decode().rstrip("=")
-                uri = f"ss://{token}@{host}:{port}#{urllib.parse.quote(name)}"
-            key = hashlib.sha256(uri.encode("utf-8", "ignore")).hexdigest()
-            if key not in items:
-                items[key] = {"scheme": protocol.upper(), "host": host, "port": port,
-                              "uri": uri, "label": name[:100], "source": source[:180],
-                              "status": "UNCHECKED", "latency_ms": None, "fingerprint": key}
-
-        # Xray/sing-box style JSON documents: inspect outbound/proxy objects recursively.
-        try:
-            json_obj = json.loads(text)
-            stack = [json_obj]
-            while stack:
-                node = stack.pop()
-                if isinstance(node, dict):
-                    stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
-                    protocol = str(node.get("protocol") or node.get("type") or "").lower()
-                    settings = node.get("settings") if isinstance(node.get("settings"), dict) else {}
-                    endpoints = settings.get("vnext") or settings.get("servers") or []
-                    endpoint = endpoints[0] if endpoints and isinstance(endpoints[0], dict) else {}
-                    server = node.get("address") or node.get("server") or node.get("add") or endpoint.get("address") or endpoint.get("server")
-                    port_value = node.get("server_port") or node.get("port") or endpoint.get("port")
-                    if protocol in ("vless", "vmess", "trojan", "shadowsocks", "ss") and server and port_value:
-                        try: json_port = int(port_value)
-                        except Exception: continue
-                        if not 1 <= json_port <= 65535: continue
-                        users = endpoints
-                        user = (users[0].get("users", [{}])[0] if users and isinstance(users[0], dict) else {})
-                        uuid_value = node.get("uuid") or user.get("id") or user.get("uuid")
-                        password = node.get("password") or user.get("password")
-                        name = str(node.get("tag") or node.get("name") or f"{protocol}-{server}")
-                        if protocol == "vless" and uuid_value:
-                            uri = f"vless://{urllib.parse.quote(str(uuid_value))}@{server}:{json_port}?encryption=none#{urllib.parse.quote(name)}"
-                        elif protocol == "vmess" and uuid_value:
-                            vm = {"v":"2", "ps":name, "add":server, "port":str(json_port), "id":str(uuid_value), "aid":"0", "net":"tcp", "tls":""}
-                            uri = "vmess://" + base64.b64encode(json.dumps(vm,separators=(",",":")).encode()).decode()
-                        elif protocol == "trojan" and password:
-                            uri = f"trojan://{urllib.parse.quote(str(password))}@{server}:{json_port}#{urllib.parse.quote(name)}"
-                        elif protocol in ("shadowsocks", "ss") and password:
-                            method = str(node.get("method") or node.get("cipher") or "")
-                            token = base64.urlsafe_b64encode(f"{method}:{password}".encode()).decode().rstrip("=")
-                            uri = f"ss://{token}@{server}:{json_port}#{urllib.parse.quote(name)}"
-                        else:
-                            continue
-                        json_key = hashlib.sha256(uri.encode("utf-8", "ignore")).hexdigest()
-                        items.setdefault(json_key, {"scheme":protocol.upper(), "host":str(server), "port":json_port,
-                            "uri":uri, "label":name[:100], "source":source[:180], "status":"UNCHECKED",
-                            "latency_ms":None, "fingerprint":json_key})
-                elif isinstance(node, list):
-                    stack.extend(v for v in node if isinstance(v, (dict, list)))
-        except Exception:
-            pass
-        return list(items.values())
-
-    async def _search_web_pages(self, session, query, limit=12):
-        """Find public pages that may contain share links or subscription text."""
-        search_url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
-        try:
-            async with session.get(search_url, allow_redirects=True) as response:
-                if response.status != 200:
-                    return []
-                body = await response.text(errors="ignore")
-        except Exception as exc:
-            print("[V2RAY FINDER SEARCH WEB]", type(exc).__name__)
-            return []
-
-        links = re.findall(
-            r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"',
-            body, flags=re.I | re.S,
-        )
-        pages = []
-        seen = set()
-        for raw_link in links:
-            link = html.unescape(raw_link.strip())
-            parsed = urllib.parse.urlparse(link)
-            if "duckduckgo.com/l/" in link:
-                link = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
-            link = urllib.parse.urldefrag(link)[0]
-            if not link or link in seen or not await _public_source_url(link):
-                continue
-            seen.add(link)
-            pages.append(link)
-            if len(pages) >= limit:
-                break
-        return pages
-
-    async def _collect_web(self):
-        found = {}
-        timeout = aiohttp.ClientTimeout(total=22, connect=7)
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; PublicConfigResearch/2.0)"}
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            # Search every query, including Persian and English, while bounding
-            # total pages so one scan does not overwhelm public sites.
-            page_budget = 100
-            for query in V2RAY_FINDER_QUERIES:
-                if page_budget <= 0:
-                    break
-                pages = await self._search_web_pages(session, query, limit=min(10, page_budget))
-                for page in pages:
-                    page_budget -= 1
-                    try:
-                        async with session.get(page, allow_redirects=True) as response:
-                            if response.status != 200:
-                                continue
-                            content_type = response.headers.get("Content-Type", "").lower()
-                            if not any(t in content_type for t in ("text", "json", "octet-stream")):
-                                continue
-                            body = await response.text(errors="ignore")
-                            for item in self._extract(body, page):
-                                found[item["fingerprint"]] = item
-                    except Exception as exc:
-                        print("[V2RAY FINDER PAGE]", type(exc).__name__)
-                        continue
-        return list(found.values())
-
-    async def _collect_telegram(self):
-        # Telegram source discovery and group/channel scanning are centralized in
-        # scan_owner_source_batch(); global search is performed at most once per 24h.
-        return []
-
-    async def _test_one(self, item):
-        try:
-            infos = await asyncio.get_running_loop().getaddrinfo(item["host"], int(item["port"]), type=socket.SOCK_STREAM)
-            if not infos or any(not ipaddress.ip_address(x[4][0]).is_global for x in infos):
-                return None
-            started = time.perf_counter()
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(item["host"], int(item["port"])), timeout=3.5)
-            latency = round((time.perf_counter() - started) * 1000, 1)
-            writer.close()
-            try: await writer.wait_closed()
-            except Exception: pass
-            return {**item, "status": "TCP_OK", "latency_ms": latency, "tested_at": int(time.time())}
-        except Exception:
-            return None
-
-    async def scan(self):
-        if self.lock.locked(): return {"busy": True, "found": 0, "tested": 0}
-        async with self.lock:
-            cfg = self.cfg(); cfg["last_error"] = ""
-            telegram = web_items = []
-            try: telegram = await self._collect_telegram()
-            except Exception as exc: cfg["last_error"] = str(exc)[:220]
-            try: web_items = await self._collect_web()
-            except Exception as exc: print("[V2RAY FINDER WEB]", type(exc).__name__)
-            merged = {x.get("fingerprint") or hashlib.sha256(str(x.get("uri", "")).encode()).hexdigest(): x for x in cfg["results"]}
-            for item in telegram + web_items:
-                merged[item["fingerprint"]] = item
-            fresh_keys = [x["fingerprint"] for x in telegram + web_items if x.get("fingerprint")]
-            fresh_candidates = [merged[k] for k in dict.fromkeys(fresh_keys) if k in merged]
-            old_candidates = [x for k, x in merged.items() if k not in set(fresh_keys)]
-            candidates = (fresh_candidates + old_candidates)[:1000]
-            sem = asyncio.Semaphore(15)
-            async def test(item):
-                async with sem: return await self._test_one(item)
-            checked = await asyncio.gather(*(test(x) for x in candidates), return_exceptions=True)
-            valid = [x for x in checked if isinstance(x, dict)]
-            valid_keys = {x["fingerprint"] for x in valid}
-            for item in candidates:
-                if item["fingerprint"] not in valid_keys:
-                    item["status"] = "TCP_FAILED"
-                    item["latency_ms"] = None
-            merged.update({x["fingerprint"]: x for x in valid})
-            cfg["results"] = sorted(merged.values(), key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:1000]
-            cfg["last_scan"] = cfg["last_auto_scan"] = int(time.time())
-            return {"busy": False, "found": len(telegram) + len(web_items), "tested": len(valid),
-                    "telegram": len(telegram), "web": len(web_items), "sources": len(cfg["sources"])}
-
-
-    async def add_owned_config(self, raw):
-        """Validate and TCP-check a single owner-provided share link."""
-        items = self._extract(raw, source="owner-managed")
-        if len(items) != 1:
-            raise ValueError("یک لینک معتبر VLESS/VMess/Trojan/Shadowsocks بفرست.")
-        item = items[0]
-        result = await self._test_one(item)
-        if result is None:
-            result = {**item, "status": "TCP_FAILED", "latency_ms": None, "tested_at": int(time.time())}
-        cfg = self.cfg()
-        rows = cfg.setdefault("owned_configs", [])
-        rows = [x for x in rows if x.get("fingerprint") != item.get("fingerprint")]
-        rows.insert(0, result)
-        cfg["owned_configs"] = rows[:100]
-        return result
-
-    def best_unpublished(self, limit=5):
-        cfg = self.cfg()
-        recent = set(cfg.get("published_keys", []))
-        rows = [x for x in cfg["results"] if x.get("status") == "TCP_OK"]
-        rows.sort(key=lambda x: float(x.get("latency_ms") or 999999))
-        fresh = [x for x in rows if x.get("fingerprint") not in recent]
-        return fresh[:max(1, min(10, int(limit)))]
-
-    def mark_published(self, items):
-        cfg = self.cfg()
-        keys = list(cfg.get("published_keys", []))
-        for item in items:
-            key = item.get("fingerprint")
-            if key:
-                keys = [old for old in keys if old != key]
-                keys.append(key)
-        cfg["published_keys"] = keys[-1000:]
-
-
-
-
-
-# -------------------- Owner source inventory, multi-format extraction, and backup --------------------
-TELEGRAM_SOURCE_SEARCH_QUERIES = tuple(dict.fromkeys(
-    list(PROXY_FINDER_QUERIES) + list(V2RAY_FINDER_QUERIES) + [
-        "vless config", "vmess config", "trojan config", "shadowsocks config",
-        "کانفیگ رایگان", "کانفیگ v2ray", "پروکسی mtproto", "پروکسی socks5",
-        "proxy mtproto", "socks5 proxy", "v2ray subscription", "vless subscription",
+def proxy_group_detail_panel(engine, peer_id):
+    cfg = engine.cfg()
+    row = _group_record(cfg, peer_id)
+    if not row:
+        return "این گروه در فهرست منابع پیدا نشد.", [[Button.inline("⬅️ گروه‌ها", data=b"proxy_groups")]]
+    state = "🟢 روشن" if row.get("enabled") else "🔴 خاموش"
+    membership = "🟢 بات عضو است" if row.get("membership_status", "member") == "member" else "🔴 بات دیگر عضو نیست"
+    schedule = "همیشه" if row.get("schedule_mode", "always") == "always" else f"روزانه {row.get('start_time','12:00')} تا {row.get('end_time','22:00')}"
+    stored_interval = int(row.get("interval_seconds", 0) or 0)
+    legacy_custom = stored_interval not in (0, 3600) and "interval_custom" not in row
+    interval = max(60, stored_interval if (row.get("interval_custom") or legacy_custom) and stored_interval else int(engine.cfg().get("publish_interval", 600)))
+    owner = row.get("owner_id") or "ثبت نشده"
+    members = row.get("member_count") if row.get("member_count") is not None else "نامشخص"
+    text = (f"⚙️ <b>{html.escape(str(row.get('title') or peer_id))}</b>\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"شناسه: <code>{peer_id}</code>\nنوع: {'کانال' if row.get('kind') == 'channel' else 'گروه'}\n"
+            f"اعضا: <b>{members}</b>\nوضعیت عضویت: {membership}\nوضعیت انتشار: {state}\nمالک ثبت‌شده: <code>{owner}</code>\n"
+            f"زمان فعالیت: <b>{schedule}</b>\nفاصله انتشار: <b>{interval//60} دقیقه</b>\n"
+            f"فعالیت روزانه: {'معاف از محدودیت پیام' if row.get('activity_limit_exempt') else ('متوقف تا رسیدن به ۵۰ پیام' if row.get('activity_paused') else 'عادی')}\n\n"
+            "قانون پیش‌فرض: کمتر از ۲۰ پیام در روز = توقف؛ رسیدن به ۵۰ پیام = فعال‌سازی مجدد. برای گروه مالک می‌توان این محدودیت را خاموش کرد.")
+    rows = [
+        [Button.inline("🟢 روشن" if not row.get("enabled") else "🔴 خاموش", data=f"proxy_group_toggle:{peer_id}".encode())],
+        [Button.inline("♾ همیشه فعال", data=f"proxy_group_schedule:{peer_id}:always".encode()),
+         Button.inline("🕒 بازه روزانه", data=f"proxy_group_schedule:{peer_id}:window".encode())],
+        [Button.inline("🕛 شروع بازه", data=f"proxy_group_start:{peer_id}".encode()),
+         Button.inline("🕙 پایان بازه", data=f"proxy_group_end:{peer_id}".encode())],
+        [Button.inline("⏱ فاصله انتشار", data=f"proxy_group_interval:{peer_id}".encode())],
+        [Button.inline("👤 ثبت آیدی مالک گروه", data=f"proxy_group_owner:{peer_id}".encode())],
+        [Button.inline("🏠 گروه مالک: بدون محدودیت پیام" if not row.get("activity_limit_exempt") else "🔔 بازگرداندن محدودیت پیام", data=f"proxy_group_activity_exempt:{peer_id}".encode())],
+        [Button.inline("🔄 به‌روزرسانی تعداد اعضا", data=f"proxy_group_refresh:{peer_id}".encode())],
+        [Button.inline("⬅️ فهرست گروه‌ها", data=b"proxy_groups")],
     ]
-))
+    return text, rows
 
 
-def telegram_source_registry():
-    root = STATE.setdefault("telegram_sources", {})
-    root.setdefault("items", {})
-    root.setdefault("last_global_search", 0)
-    root.setdefault("last_global_search_attempt", 0)
-    root.setdefault("last_owner_dialog_sync", 0)
-    root.setdefault("last_owner_dialog_sync_attempt", 0)
-    root.setdefault("last_source_scan", 0)
-    root.setdefault("last_source_scan_attempt", 0)
-    root.setdefault("source_scan_cursor", 0)
-    root.setdefault("scan_interval_seconds", 900)
-    root.setdefault("batch_size", 100)
-    root.setdefault("auto_scan_enabled", True)
-    root.setdefault("last_scan_stats", {})
-    root["scan_interval_seconds"] = max(900, min(86400, int(root.get("scan_interval_seconds", 900) or 900)))
-    root["batch_size"] = max(5, min(100, int(root.get("batch_size", 100) or 100)))
-    if not isinstance(root["items"], dict):
-        root["items"] = {}
-    return root
+def proxy_footer_panel(engine):
+    cfg = engine.cfg()
+    footer = cfg.setdefault("publish_footer", {})
+    footer.setdefault("bot_enabled", True)
+    footer.setdefault("owner_enabled", True)
+    footer.setdefault("extra_ids", [])
+    lines = ["🪪 <b>شناسه‌های زیر پیام انتشار</b>", "━━━━━━━━━━━━━━━━━━━━━━",
+             f"🤖 شناسه بات: {'🟢 روشن' if footer.get('bot_enabled', True) else '⚪ خاموش'}",
+             f"👑 شناسه مالک: {'🟢 روشن' if footer.get('owner_enabled', True) else '⚪ خاموش'}", ""]
+    rows = [
+        [Button.inline("🤖 روشن/خاموش شناسه بات", data=b"proxy_footer_toggle:bot")],
+        [Button.inline("👑 روشن/خاموش شناسه مالک", data=b"proxy_footer_toggle:owner")],
+    ]
+    for index, entry in enumerate(footer.get("extra_ids", [])[:15]):
+        value = str(entry.get("value", ""))
+        enabled = bool(entry.get("enabled", True))
+        lines.append(f"{index+1}. {'🟢' if enabled else '⚪'} {html.escape(value)}")
+        rows.append([Button.inline(f"{'🟢' if enabled else '⚪'} {value[:28]}", data=f"proxy_footer_toggle:{index}".encode()),
+                     Button.inline("🗑", data=f"proxy_footer_remove:{index}".encode())])
+    if not footer.get("extra_ids"):
+        lines.append("شناسه اضافی ثبت نشده است.")
+    rows.extend([[Button.inline("➕ افزودن شناسه", data=b"proxy_footer_add")],
+                 [Button.inline("⬅️ بازگشت به انتشار", data=b"proxy_publish")]])
+    return "\n".join(lines), rows
 
 
-def register_telegram_source(entity, discovered_by="owner_dialog", force_enabled=None):
-    """Store group/channel inventory without sending any message to that chat."""
+def _publish_target_schedule_status(cfg, target, now=None):
     try:
-        peer_id = int(utils.get_peer_id(entity))
-    except Exception:
-        peer_id = int(getattr(entity, "id", 0) or 0)
-    if not peer_id:
-        return None
-    megagroup = bool(getattr(entity, "megagroup", False))
-    broadcast = bool(getattr(entity, "broadcast", False))
-    if not (megagroup or broadcast or entity.__class__.__name__.lower() == "chat"):
-        return None
-    kind = "channel" if broadcast and not megagroup else "group"
-    username = str(getattr(entity, "username", "") or "")
-    title = str(getattr(entity, "title", None) or username or peer_id)[:120]
-    root = telegram_source_registry()
-    items = root["items"]
-    key = str(peer_id)
-    row = items.setdefault(key, {
-        "peer_id": peer_id, "title": title, "kind": kind, "username": username,
-        "enabled": True, "origins": [], "added_at": int(time.time()),
-        "last_scan": 0, "last_message_id": 0, "history_cursor_id": 0,
-        "history_complete": False, "last_error": "",
-        "owner_member": False, "manual": False,
-    })
-    row["peer_id"] = peer_id
-    row["title"] = title
-    row["kind"] = kind
-    row["username"] = username
-    origins = row.setdefault("origins", [])
-    if discovered_by not in origins:
-        origins.append(discovered_by)
-    if discovered_by == "owner_dialog":
-        row["owner_member"] = True
-    if discovered_by == "manual":
-        row["manual"] = True
-    if force_enabled is not None:
-        row["enabled"] = bool(force_enabled)
-    row["last_seen"] = int(time.time())
-    return row
-
-
-async def _sync_owner_dialog_sources_impl(force=False):
-    """Index all groups/channels visible to the owner's user session for READ-ONLY scanning."""
-    owner = get_owner_user_client()
-    if owner is None:
-        return {"groups": 0, "channels": 0, "error": "owner_session_not_connected"}
-    root = telegram_source_registry()
-    now = time.time()
-    if not force and now - float(root.get("last_owner_dialog_sync_attempt", 0) or 0) < 86400:
-        return {"groups": 0, "channels": 0, "error": None, "reason": "attempt_recent"}
-    if owner_api_pause_remaining() > 0:
-        return {"groups": 0, "channels": 0, "error": "owner_flood_wait"}
-    root["last_owner_dialog_sync_attempt"] = int(now)
-    save_state()
-    groups = channels = 0
-    try:
-        async for dialog in owner.iter_dialogs(limit=10000):
-            entity = getattr(dialog, "entity", None)
-            if entity is None:
-                continue
-            row = register_telegram_source(entity, "owner_dialog")
-            if row:
-                if row["kind"] == "channel":
-                    channels += 1
-                else:
-                    groups += 1
-        root = telegram_source_registry()
-        root["last_owner_dialog_sync"] = int(time.time())
-        save_state()
-        return {"groups": groups, "channels": channels, "error": None}
-    except Exception as exc:
-        if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
-            record_owner_floodwait(exc, "owner_dialog_source_sync")
-        return {"groups": groups, "channels": channels,
-                "error": f"{type(exc).__name__}: {str(exc)[:140]}"}
-
-
-async def _discover_public_telegram_sources_impl(force=False):
-    """One bounded global public search per 24 hours; discovered chats become read-only sources."""
-    owner = get_owner_user_client()
-    if owner is None:
-        return {"found": 0, "added": 0, "error": "owner_session_not_connected"}
-    root = telegram_source_registry()
-    now = time.time()
-    if not force and now - float(root.get("last_global_search", 0) or 0) < 86400:
-        return {"found": 0, "added": 0, "error": None, "reason": "not_due"}
-    if not force and now - float(root.get("last_global_search_attempt", 0) or 0) < 86400:
-        return {"found": 0, "added": 0, "error": None, "reason": "attempt_recent"}
-    if owner_api_pause_remaining() > 0:
-        return {"found": 0, "added": 0, "error": "owner_flood_wait"}
-    root["last_global_search_attempt"] = int(now)
-    save_state()
-    found = added = 0
-    errors = []
-    # Search query batch is performed once; there is no per-group posting or joining.
-    for query in TELEGRAM_SOURCE_SEARCH_QUERIES[:12]:
-        try:
-            result = await asyncio.wait_for(
-                owner(functions.contacts.SearchRequest(q=query, limit=40)), timeout=25
-            )
-            for entity in getattr(result, "chats", []) or []:
-                username = getattr(entity, "username", None)
-                if not username:
-                    continue  # global search only adds publicly addressable sources
-                try:
-                    row_key = str(utils.get_peer_id(entity))
-                except Exception:
-                    row_key = str(getattr(entity, "id", ""))
-                existed_before = row_key in root["items"]
-                row = register_telegram_source(entity, "public_search")
-                if row:
-                    found += 1
-                    if not existed_before:
-                        added += 1
-            await asyncio.sleep(1.7)
-        except Exception as exc:
-            if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
-                record_owner_floodwait(exc, "public_source_search")
-                errors.append("FloodWait")
-                break
-            errors.append(type(exc).__name__)
-    if not errors or "FloodWait" not in errors:
-        root["last_global_search"] = int(time.time())
-    save_state()
-    return {"found": found, "added": added, "error": ", ".join(errors)[:160] or None}
-
-
-async def _message_payload_text(owner, message):
-    """Read text, hidden URLs, small text attachments, archives, QR codes and OCR where available."""
-    pieces = []
-    raw_text = getattr(message, "message", None) or getattr(message, "raw_text", None) or ""
-    if raw_text:
-        pieces.append(str(raw_text))
-    for entity in getattr(message, "entities", []) or []:
-        hidden_url = getattr(entity, "url", None)
-        if hidden_url:
-            pieces.append(str(hidden_url))
-    file_info = getattr(message, "file", None)
-    mime = str(getattr(file_info, "mime_type", "") or "").lower()
-    filename = str(getattr(file_info, "name", "") or "").lower()
-    size = int(getattr(file_info, "size", 0) or 0)
-    has_photo = bool(getattr(message, "photo", None)) or mime.startswith("image/")
-    text_exts = {".txt", ".conf", ".config", ".json", ".jsonc", ".json5", ".yaml", ".yml", ".ini", ".sub", ".list", ".log", ".csv", ".md", ".out", ".cfg", ".toml", ".xml", ".html", ".htm", ".dat", ".uri", ".url", ".js"}
-    archive_exts = {".zip"}
-    pdf_exts = {".pdf"}
-    suffix = Path(filename).suffix
-    should_download = has_photo or suffix in text_exts | archive_exts | pdf_exts or mime.startswith("text/") or "json" in mime
-    if should_download and 0 < size <= 6 * 1024 * 1024:
-        buffer = io.BytesIO()
-        try:
-            await owner.download_media(message, file=buffer)
-            data = buffer.getvalue()
-            if not data and isinstance(buffer, bytes):
-                data = buffer
-            if data:
-                if has_photo:
-                    if Image is not None:
-                        try:
-                            image = Image.open(io.BytesIO(data)).convert("RGB")
-                            image.thumbnail((2200, 2200))
-                            if decode_qr is not None:
-                                try:
-                                    for qr in decode_qr(image):
-                                        try:
-                                            pieces.append(qr.data.decode("utf-8", "ignore"))
-                                        except Exception:
-                                            pass
-                                except Exception:
-                                    pass
-                            if pytesseract is not None:
-                                try:
-                                    lang = "eng+fas"
-                                    ocr_text = await asyncio.to_thread(pytesseract.image_to_string, image, lang=lang)
-                                except Exception:
-                                    try:
-                                        ocr_text = await asyncio.to_thread(pytesseract.image_to_string, image, lang="eng")
-                                    except Exception:
-                                        ocr_text = ""
-                                if ocr_text.strip():
-                                    pieces.append(ocr_text)
-                        except Exception as exc:
-                            print("[SOURCE IMAGE PARSE]", type(exc).__name__)
-                elif suffix in archive_exts or (data[:4] == b"PK\\x03\\x04"):
-                    try:
-                        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                            members = [x for x in archive.infolist() if not x.is_dir() and Path(x.filename).suffix.lower() in text_exts]
-                            for member in members[:30]:
-                                if member.file_size > 2 * 1024 * 1024:
-                                    continue
-                                payload = archive.read(member)
-                                pieces.append(payload.decode("utf-8-sig", "ignore"))
-                    except Exception:
-                        pass
-                elif suffix in pdf_exts or mime == "application/pdf":
-                    try:
-                        from pypdf import PdfReader
-                        reader = PdfReader(io.BytesIO(data))
-                        pieces.extend((page.extract_text() or "") for page in reader.pages[:30])
-                    except Exception:
-                        pass
-                else:
-                    decoded = None
-                    for encoding in ("utf-8-sig", "utf-16", "cp1256", "latin-1"):
-                        try:
-                            decoded = data.decode(encoding)
-                            break
-                        except Exception:
-                            continue
-                    if decoded:
-                        pieces.append(decoded[:2_000_000])
-        except Exception as exc:
-            print("[SOURCE MEDIA DOWNLOAD]", type(exc).__name__)
-    return "\n".join(x for x in pieces if x)
-
-
-async def add_owner_source_manually(identifier, forwarded_message=None):
-    owner = get_owner_user_client()
-    if owner is None:
-        raise RuntimeError("ابتدا سشن مالک را متصل کن.")
-    entity = None
-    if forwarded_message is not None:
-        fwd = getattr(forwarded_message, "fwd_from", None)
-        from_id = getattr(fwd, "from_id", None) if fwd else None
-        if from_id is not None:
-            try:
-                entity = await owner.get_entity(from_id)
-            except Exception:
-                entity = None
-    if entity is None:
-        value = str(identifier or "").strip()
-        value = re.sub(r"^https?://t\.me/", "", value, flags=re.I).strip("/")
-        if value.startswith("t.me/"):
-            value = value[5:]
-        if value.startswith("@"):
-            value = value[1:]
-        if not value:
-            raise ValueError("لینک، نام کاربری یا شناسه گروه را وارد کن.")
-        if value.lstrip("-").isdigit():
-            entity = await owner.get_entity(int(value))
-        elif re.fullmatch(r"[A-Za-z0-9_]{5,64}", value):
-            entity = await owner.get_entity("@" + value)
-        else:
-            raise ValueError("این لینک پشتیبانی نمی‌شود. نام کاربری عمومی یا شناسه عددی بفرست؛ برای گروه خصوصی یک پیام را فوروارد کن.")
-    row = register_telegram_source(entity, "manual", force_enabled=True)
-    if row is None:
-        raise ValueError("این مقصد گروه یا کانال قابل خواندن نیست.")
-    save_state()
-    return row
-
-
-async def _scan_owner_source_batch_impl(force=False):
-    """Extract BOTH proxy and V2Ray configs from enabled owner/public groups without posting there."""
-    owner = get_owner_user_client()
-    if owner is None:
-        return {"sources": 0, "proxies_found": 0, "configs_found": 0, "error": "owner_session_not_connected"}
-    if owner_api_pause_remaining() > 0:
-        return {"sources": 0, "proxies_found": 0, "configs_found": 0, "error": "owner_flood_wait"}
-    root = telegram_source_registry()
-    now = time.time()
-    interval = int(root.get("scan_interval_seconds", 1800))
-    if not force and now - float(root.get("last_source_scan", 0) or 0) < interval:
-        return {"sources": 0, "proxies_found": 0, "configs_found": 0, "reason": "not_due"}
-    if not force and now - float(root.get("last_source_scan_attempt", 0) or 0) < interval:
-        return {"sources": 0, "proxies_found": 0, "configs_found": 0, "reason": "attempt_recent"}
-    root["last_source_scan_attempt"] = int(now)
-    save_state()
-    sources = [x for x in root["items"].values() if isinstance(x, dict) and x.get("enabled", True)]
-    # Oldest-scanned sources are always served first. Owner-membership is only a tie-breaker,
-    # so a large set of owner chats cannot starve public/manual sources.
-    sources.sort(key=lambda x: (x.get("last_scan", 0), not x.get("owner_member"), x.get("title", "").casefold()))
-    if not sources:
-        root["last_source_scan"] = int(time.time())
-        save_state()
-        return {"sources": 0, "proxies_found": 0, "configs_found": 0, "reason": "no_sources"}
-    batch_size = min(len(sources), int(root.get("batch_size", 30)))
-    batch = sources[:batch_size]
-    proxy_candidates = {}
-    config_candidates = {}
-    scanned = 0
-    errors = []
-    for source in batch:
-        peer_id = int(source.get("peer_id", 0) or 0)
-        try:
-            username = str(source.get("username") or "").strip().lstrip("@")
-            peer = "@" + username if username else await owner.get_entity(peer_id)
-            latest_message_id = int(source.get("last_message_id", 0) or 0)
-            history_complete = bool(source.get("history_complete", False))
-            history_cursor = int(source.get("history_cursor_id", 0) or 0)
-            if not history_complete:
-                message_iter = owner.iter_messages(peer, limit=35, offset_id=history_cursor)
-            else:
-                # reverse=True reads newly posted messages in ascending order, so a busy
-                # channel cannot skip older unseen messages merely because the limit is hit.
-                message_iter = owner.iter_messages(peer, limit=35, min_id=latest_message_id, reverse=True)
-            message_ids = []
-            newest_seen_id = latest_message_id
-            async for message in message_iter:
-                message_id = int(getattr(message, "id", 0) or 0)
-                if message_id:
-                    message_ids.append(message_id)
-                    newest_seen_id = max(newest_seen_id, message_id)
-                payload = await _message_payload_text(owner, message)
-                if not payload:
-                    continue
-                source_label = f"{source.get('title','source')} [{peer_id}]"
-                for item in ProxyFinder._extract(payload):
-                    key = PROXYFINDER.fingerprint(item)
-                    item.update({"source": source_label, "source_peer_id": peer_id,
-                                 "source_message_id": message_id})
-                    proxy_candidates[key] = item
-                for item in V2RayFinder._extract(payload, source_label):
-                    item.update({"source_peer_id": peer_id,
-                                 "source_message_id": message_id})
-                    config_candidates[item["fingerprint"]] = item
-            if not history_complete:
-                if message_ids:
-                    source["history_cursor_id"] = min(message_ids)
-                    if len(message_ids) < 35:
-                        source["history_complete"] = True
-                else:
-                    source["history_complete"] = True
-                source["last_message_id"] = newest_seen_id
-            else:
-                source["last_message_id"] = newest_seen_id
-            source["last_scan"] = int(time.time())
-            source["last_error"] = ""
-            scanned += 1
-            await asyncio.sleep(1.0)
-        except Exception as exc:
-            source["last_error"] = type(exc).__name__
-            source["last_scan"] = int(time.time())
-            errors.append(f"{source.get('title','?')}: {type(exc).__name__}")
-            if isinstance(exc, FloodWaitError) or "FloodWait" in type(exc).__name__:
-                record_owner_floodwait(exc, "owner_source_batch_scan")
-                break
-            continue
-
-    proxy_cfg = PROXYFINDER.cfg()
-    config_cfg = V2RAYFINDER.cfg()
-    proxy_map = {PROXYFINDER.fingerprint(x): x for x in proxy_cfg.get("results", [])}
-    config_map = {x.get("fingerprint"): x for x in config_cfg.get("results", []) if x.get("fingerprint")}
-    fresh_proxy = [x for k, x in proxy_candidates.items() if k not in proxy_map]
-    fresh_configs = [x for k, x in config_candidates.items() if k not in config_map]
-    for key, item in proxy_candidates.items():
-        if key not in proxy_map:
-            proxy_map[key] = {**item, "status": "UNCHECKED", "latency_ms": None}
-    for key, item in config_candidates.items():
-        if key not in config_map:
-            config_map[key] = item
-
-    # Bound active checks per batch; remaining unique results remain queued as UNCHECKED.
-    async def run_checks(rows, checker, limit=100):
-        semaphore = asyncio.Semaphore(12)
-        async def one(row):
-            async with semaphore:
-                return await checker(row)
-        selected = rows[:limit]
-        return await asyncio.gather(*(one(x) for x in selected), return_exceptions=True)
-
-    checked_proxy = await run_checks(fresh_proxy, PROXYFINDER._test_one, 100)
-    for original, result in zip(fresh_proxy[:100], checked_proxy):
-        key = PROXYFINDER.fingerprint(original)
-        proxy_map[key] = result if isinstance(result, dict) else {**original, "status": "TCP_FAILED", "latency_ms": None}
-    checked_configs = await run_checks(fresh_configs, V2RAYFINDER._test_one, 100)
-    for original, result in zip(fresh_configs[:100], checked_configs):
-        key = original["fingerprint"]
-        config_map[key] = result if isinstance(result, dict) else {**original, "status": "TCP_FAILED", "latency_ms": None}
-
-    proxy_cfg["results"] = sorted(proxy_map.values(), key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:2000]
-    config_cfg["results"] = sorted(config_map.values(), key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:3000]
-    root["last_source_scan"] = int(time.time())
-    root["last_scan_stats"] = {
-        "scanned_sources": scanned, "batch_sources": len(batch),
-        "proxies_found": len(proxy_candidates), "configs_found": len(config_candidates),
-        "proxies_tested": min(100, len(fresh_proxy)), "configs_tested": min(100, len(fresh_configs)),
-        "errors": errors[:15], "ocr_available": bool(pytesseract is not None or decode_qr is not None),
-    }
-    save_state()
-    return {"sources": scanned, "proxies_found": len(proxy_candidates),
-            "configs_found": len(config_candidates), "proxies_tested": min(100, len(fresh_proxy)),
-            "configs_tested": min(100, len(fresh_configs)), "errors": errors[:15]}
-
-
-# A single lock serializes owner-session inventory and history scans. Restore waits
-# for any in-flight scan and prevents another one from starting until it completes.
-async def sync_owner_dialog_sources(force=False):
-    async with OWNER_SOURCE_LOCK:
-        return await _sync_owner_dialog_sources_impl(force=force)
-
-
-async def discover_public_telegram_sources(force=False):
-    async with OWNER_SOURCE_LOCK:
-        return await _discover_public_telegram_sources_impl(force=force)
-
-
-async def scan_owner_source_batch(force=False):
-    async with OWNER_SOURCE_LOCK:
-        return await _scan_owner_source_batch_impl(force=force)
-
-
-# -------------------- Runtime configuration --------------------
-if not isinstance(API_ID, int) or API_ID <= 0:
-    raise RuntimeError('مقدار API_ID را در بخش تنظیمات ابتدای main.py وارد کن.')
-if not str(API_HASH).strip():
-    raise RuntimeError('مقدار API_HASH را در بخش تنظیمات ابتدای main.py وارد کن.')
-if not str(BOT_TOKEN).strip():
-    raise RuntimeError('مقدار BOT_TOKEN را در بخش تنظیمات ابتدای main.py وارد کن.')
-if not isinstance(OWNER_ID, int) or OWNER_ID <= 0:
-    raise RuntimeError('مقدار OWNER_ID را در بخش تنظیمات ابتدای main.py وارد کن.')
-if not str(SESSION_KEY).strip():
-    raise RuntimeError('مقدار SESSION_KEY را در بخش تنظیمات ابتدای main.py وارد کن. دستور ساخت کلید در راهنمای تنظیمات آمده است.')
-
-API_HASH = str(API_HASH).strip()
-BOT_TOKEN = str(BOT_TOKEN).strip()
-SESSION_KEY = str(SESSION_KEY).strip().strip('"').strip("'")
-DATA_DIR = Path(DATA_DIR).expanduser()
-INSTANCE_LOCK_HANDLE = None
-
-
-def acquire_single_instance_lock():
-    """Allow only one running bot process per persistent DATA_DIR."""
-    global INSTANCE_LOCK_HANDLE
-    lock_path = DATA_DIR / '.bot_instance.lock'
-    handle = lock_path.open('a+', encoding='utf-8')
-    if fcntl is not None:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            handle.close()
-            print('[INSTANCE LOCK] Another bot process already owns /data; this replica will exit.')
-            return False
-    INSTANCE_LOCK_HANDLE = handle  # Keep the descriptor open while the process runs.
-    return True
-
-
-try:
-    FERNET = Fernet(SESSION_KEY.encode())
-except Exception as exc:
-    raise RuntimeError('SESSION_KEY معتبر نیست؛ کلید Fernet باید دقیقاً یک کلید معتبر Fernet با طول ۴۴ کاراکتر باشد.') from exc
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-# Persistent idempotency store for Telegram updates. The SQLite primary key and
-# BEGIN IMMEDIATE make the claim atomic across concurrent handlers/processes that
-# share the Railway Volume.
-UPDATE_DEDUPE_DB = DATA_DIR / 'telegram_update_dedupe.sqlite3'
-
-def claim_telegram_update(update_kind, chat_id, update_id, sender_id=None, retention_seconds=14 * 86400):
-    """Return True only for the first processing attempt of a Telegram update."""
-    if update_id is None or str(update_id).strip() == '':
-        # Never suppress an event when Telegram did not expose a stable update ID.
-        return True
-    identity = f"{update_kind}|{chat_id}|{sender_id}|{update_id}"
-    update_key = hashlib.sha256(identity.encode('utf-8')).hexdigest()
-    now = time.time()
-    con = sqlite3.connect(str(UPDATE_DEDUPE_DB), timeout=30)
-    try:
-        con.execute('PRAGMA busy_timeout=30000')
-        con.execute("""CREATE TABLE IF NOT EXISTS processed_telegram_updates (
-            update_key TEXT PRIMARY KEY,
-            update_kind TEXT NOT NULL,
-            created_at REAL NOT NULL
-        )""")
-        con.execute('BEGIN IMMEDIATE')
-        cur = con.execute(
-            'INSERT OR IGNORE INTO processed_telegram_updates(update_key, update_kind, created_at) VALUES(?,?,?)',
-            (update_key, str(update_kind), now)
-        )
-        first_delivery = cur.rowcount == 1
-        # Prune old IDs occasionally, keeping the database bounded.
-        if first_delivery and int(now) % 100 < 2:
-            con.execute('DELETE FROM processed_telegram_updates WHERE created_at < ?', (now - retention_seconds,))
-        con.commit()
-        return first_delivery
-    except Exception as exc:
-        con.rollback()
-        # Fail closed: do not send duplicate replies if the dedupe store is unavailable.
-        print('[UPDATE DEDUPE ERROR]', type(exc).__name__, str(exc)[:120])
+        peer_id = int(target.get("peer_id", 0))
+    except (TypeError, ValueError):
         return False
-    finally:
-        con.close()
-
-STATE_FILE = DATA_DIR / 'bot_state.json'
-OWNER_SESSION_FILE = DATA_DIR / 'owner_session.enc'
-BACKUP_DIR = DATA_DIR / 'backups'
-BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-OWNER_LOGIN_TIMEOUT = 180
-BOT_SESSION_FILE = DATA_DIR / 'service_bot'
-
-DEFAULT_STATE = {
-    'piu_piu': {'enabled': False, 'chat_id': None, 'chat_title': '', 'treasury_interval_minutes': 60,
-                'last_dungeon': 0, 'last_treasury': 0, 'last_error': ''},
-    'servicewatch': {'status_publish_enabled': False, 'status_publish_interval': 900, 'status_last_publish': 0, 'status_last_attempt': 0, 'status_last_fingerprint': '', 'last_scan_attempt': 0, 'last_discovery_attempt': 0, 'last_publish_attempt': 0, 'publish_pause_until': 0, 'send_spacing_seconds': 3}, 'proxy_finder': {}, 'v2ray_finder': {}, 'telegram_sources': {'items': {}, 'last_global_search': 0, 'last_global_search_attempt': 0, 'last_owner_dialog_sync': 0, 'last_source_scan': 0, 'source_scan_cursor': 0, 'scan_interval_seconds': 900, 'batch_size': 100}, 'bot_chat_inventory': {'items': [], 'last_refresh': 0, 'last_error': ''}, 'backup': {'last_created': 0, 'last_file': '', 'auto_enabled': False, 'interval_seconds': 86400}, 'owner_api_pause_until': 0, 'owner_session_disabled': False, 'owner_session_use_file': False
-}
-STATE = {}
-
-def load_state():
-    STATE.clear(); STATE.update(json.loads(json.dumps(DEFAULT_STATE)))
-    try:
-        if STATE_FILE.exists():
-            loaded = json.loads(STATE_FILE.read_text(encoding='utf-8'))
-            if isinstance(loaded, dict):
-                for key, value in loaded.items():
-                    if key not in DEFAULT_STATE:
-                        continue
-                    if isinstance(DEFAULT_STATE[key], dict):
-                        if isinstance(value, dict):
-                            STATE.setdefault(key, {}).update(value)
-                    else:
-                        STATE[key] = value
-    except Exception as exc:
-        print('[STATE LOAD ERROR]', type(exc).__name__, str(exc)[:180])
-
-def save_state():
-    tmp = STATE_FILE.with_suffix('.tmp')
-    tmp.write_text(json.dumps(STATE, ensure_ascii=False, indent=2), encoding='utf-8')
-    tmp.replace(STATE_FILE)
-
-
-# -------------------- Encrypted full-data backups --------------------
-def _sqlite_consistent_copy(source: Path, destination: Path):
-    """Use SQLite backup API so WAL databases are captured consistently."""
-    try:
-        src = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=20)
-        dst = sqlite3.connect(str(destination), timeout=20)
-        try:
-            src.backup(dst)
-            dst.commit()
-        finally:
-            dst.close()
-            src.close()
-        return True
-    except Exception:
-        try:
-            if destination.exists():
-                destination.unlink()
-        except Exception:
-            pass
-        shutil.copy2(source, destination)
+    row = cfg.get("managed_chats", {}).get(str(peer_id), {})
+    # The selected publish_targets list is authoritative. Legacy registry rows
+    # can retain enabled=False after a restore even though the destination is selected.
+    if row.get("activity_paused") and not row.get("activity_limit_exempt", False):
         return False
+    return group_schedule_active(row, now, str(cfg.get("group_timezone", "Asia/Tehran")))
 
 
-def _sha256_file(path: Path):
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-async def create_full_backup_file():
-    """Snapshot state, results, histories, owner source inventory, bot destinations and app data.
-
-    The ZIP is encrypted with SESSION_KEY before it is written or sent to Telegram.
-    Environment variables and raw bot tokens are never included.
-    """
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        await refresh_bot_chat_inventory(force=True)
-    except Exception as exc:
-        print("[BACKUP BOT INVENTORY]", type(exc).__name__)
-    try:
-        await sync_owner_dialog_sources(force=False)
-    except Exception as exc:
-        print("[BACKUP OWNER INVENTORY]", type(exc).__name__)
-    save_state()
-    if PROXYHUNTER is not None:
-        try:
-            PROXYHUNTER.checkpoint()
-        except Exception as exc:
-            print("[BACKUP SQLITE CHECKPOINT]", type(exc).__name__)
-
-    created = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    with tempfile.TemporaryDirectory(prefix="ppbackup_", dir=str(BACKUP_DIR)) as temp_dir:
-        stage = Path(temp_dir) / "payload"
-        stage.mkdir(parents=True, exist_ok=True)
-        included = []
-        for source in DATA_DIR.rglob("*"):
-            if not source.is_file():
-                continue
-            try:
-                relative = source.relative_to(DATA_DIR)
-            except ValueError:
-                continue
-            if not relative.parts or relative.parts[0] == "backups":
-                continue
-            if (source.name in (".env", "env", "credentials.json")
-                    or source.name.endswith((".tmp", ".wal", ".shm", "-wal", "-shm", "-journal"))):
-                continue
-            target = stage / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if source.suffix.lower() in (".sqlite", ".sqlite3", ".session"):
-                _sqlite_consistent_copy(source, target)
-            else:
-                shutil.copy2(source, target)
-            included.append(str(relative).replace("\\", "/"))
-
-        # Explicit inventory helps the owner identify chats missed by an earlier backup.
-        inventory = {
-            "created_utc": datetime.now(timezone.utc).isoformat(),
-            "bot_member_chats": [x for x in STATE.get("bot_chat_inventory", {}).get("items", [])
-                                 if isinstance(x, dict) and x.get("membership_verified") is True
-                                 and x.get("membership_status") == "active"],
-            "owner_sources": list(telegram_source_registry().get("items", {}).values()),
-            "selected_publish_targets": PROXYHUNTER.cfg().get("publish_targets", []) if PROXYHUNTER else [],
-            "note": "Backup saves inventory/settings only; Telegram membership itself is controlled by Telegram and is not recreated by restore.",
-        }
-        (stage / "backup_inventory.json").write_text(json.dumps(inventory, ensure_ascii=False, indent=2), encoding="utf-8")
-        included.append("backup_inventory.json")
-        file_hashes = {}
-        for name in included:
-            path = stage / name
-            if path.exists():
-                file_hashes[name] = {"size": path.stat().st_size, "sha256": _sha256_file(path)}
-        manifest = {
-            "format": "PIUPIU_FULL_BACKUP", "version": 1,
-            "created_utc": datetime.now(timezone.utc).isoformat(),
-            "file_count": len(file_hashes), "files": file_hashes,
-        }
-        (stage / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        zip_buffer = io.BytesIO()
-        with zipfile.ZipFile(zip_buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-            for path in stage.rglob("*"):
-                if path.is_file():
-                    archive.write(path, path.relative_to(stage).as_posix())
-        encrypted = FERNET.encrypt(zip_buffer.getvalue())
-        backup_path = BACKUP_DIR / f"PiuPiu_Full_Backup_{created}.ppbackup"
-        temp_output = backup_path.with_suffix(".tmp")
-        temp_output.write_bytes(encrypted)
-        try:
-            temp_output.chmod(0o600)
-        except OSError:
-            pass
-        temp_output.replace(backup_path)
-
-    backup_cfg = STATE.setdefault("backup", {})
-    backup_cfg["last_created"] = int(time.time())
-    backup_cfg["last_file"] = backup_path.name
-    save_state()
-    # Keep a rolling history of the latest 10 encrypted backup files.
-    backups = sorted(BACKUP_DIR.glob("*.ppbackup"), key=lambda x: x.stat().st_mtime, reverse=True)
-    for old in backups[10:]:
-        try:
-            old.unlink()
-        except OSError:
-            pass
-    return backup_path, len(included)
-
-
-async def add_bot_publish_destination_manually(identifier, forwarded_message=None):
-    """Add a publish destination only after confirming the BOT account is a member."""
-    if bot is None:
-        raise RuntimeError("اتصال بات در دسترس نیست.")
-    entity = None
-    if forwarded_message is not None:
-        fwd = getattr(forwarded_message, "fwd_from", None)
-        from_id = getattr(fwd, "from_id", None) if fwd else None
-        if from_id is not None:
-            try:
-                entity = await bot.get_entity(from_id)
-            except Exception:
-                entity = None
-    if entity is None:
-        value = str(identifier or "").strip()
-        value = re.sub(r"^https?://t\.me/", "", value, flags=re.I).strip("/")
-        if value.startswith("t.me/"):
-            value = value[5:]
-        if value.startswith("@"):
-            value = value[1:]
-        if not value:
-            raise ValueError("لینک عمومی، @username یا شناسه عددی را بفرست.")
-        if value.lstrip("-").isdigit():
-            entity = await bot.get_entity(int(value))
-        elif re.fullmatch(r"[A-Za-z0-9_]{5,64}", value):
-            entity = await bot.get_entity("@" + value)
-        else:
-            raise ValueError("قالب ورودی معتبر نیست. برای مقصد خصوصی یک پیام از همان گروه را فوروارد کن.")
-    peer_id = int(utils.get_peer_id(entity))
-    items = await refresh_bot_chat_inventory(force=True)
-    inventory_row = next((x for x in items if int(x.get("peer_id", 0)) == peer_id), None)
-    if inventory_row is None:
-        raise ValueError("عضویت بات هنوز با دریافت رویداد تلگرام تأیید نشده است. بات را به مقصد اضافه کن؛ سپس در گروه یک پیام/دستور بفرست یا در کانال یک پست جدید منتشر کن و دوباره همگام‌سازی کن.")
-    if not inventory_row.get("can_post", False):
-        raise ValueError("عضویت دیده شده، اما مجوز ارسال پیام برای بات تأیید نشده است. در کانال، مجوز Post Messages لازم است.")
-    if peer_id in {int(pid) for pid in telegram_source_registry().get("items", {}) if str(pid).lstrip("-").isdigit()}:
-        raise ValueError("این چت در فهرست منابع استخراج است و فقط‌خواندنی محسوب می‌شود؛ برای جلوگیری از ارسال در منابع، مقصد انتشار نمی‌شود.")
-    cfg = PROXYHUNTER.cfg()
-    kind = inventory_row.get("kind", "group")
-    target = {"peer_id": peer_id, "title": inventory_row.get("title") or str(peer_id),
-              "kind": kind, "owner_managed": False}
-    targets = cfg.setdefault("publish_targets", [])
-    targets = [x for x in targets if int(x.get("peer_id", 0) or 0) != peer_id]
-    targets.append(target)
-    cfg["publish_targets"] = targets[-1000:]
-    row = ensure_destination_row(cfg, peer_id, target["title"], kind, False, False)
-    row["selected_for_publish"] = True
-    save_state()
-    return target
-
-
-async def send_full_backup_to_owner():
-    path, file_count = await create_full_backup_file()
-    await bot.send_file(OWNER_ID, str(path), caption=(
-        "📦 <b>پشتیبان کامل ساخته شد</b>\n"
-        f"فایل‌ها و پایگاه‌های داده: {file_count}\n"
-        "محتوا شامل نتایج Proxy/Config، تنظیمات، سوابق ServiceWatch، فهرست منابع مالک، "
-        "مقصدهای فعلی بات و سشن‌های رمزنگاری‌شده است.\n"
-        "فایل با SESSION_KEY رمزنگاری شده؛ کلید آن را گم نکن."
-    ), parse_mode="html")
-    return path
-
-
-async def restore_full_backup_bytes(encrypted_data: bytes):
-    """Restore a backup and hot-apply it to the running bot without a Railway restart."""
-    global RESTORE_IN_PROGRESS
-    async with RESTORE_LOCK:
-        RESTORE_IN_PROGRESS = True
-        held_locks = []
-        try:
-            # Let the current scheduled cycle finish before replacing its state/DB files.
-            await asyncio.wait_for(BACKGROUND_CYCLE_DONE.wait(), timeout=180)
-            # Match the order used by Piu tasks: task lock first, then owner API lock.
-            # This avoids a lock-order deadlock during a live restore.
-            locks = [OWNER_SOURCE_LOCK]
-            locks.extend(list(PIU_LOCKS.values()))
-            locks.append(OWNER_API_LOCK)
-            for obj, attr in ((PROXYHUNTER, "lock"), (PROXYHUNTER, "publish_lock"),
-                              (PROXYFINDER, "lock"), (V2RAYFINDER, "lock")):
-                lock = getattr(obj, attr, None) if obj is not None else None
-                if lock is not None:
-                    locks.append(lock)
-            seen = set()
-            for lock in locks:
-                if lock is None or id(lock) in seen:
-                    continue
-                seen.add(id(lock))
-                await lock.acquire()
-                held_locks.append(lock)
-            return await _restore_full_backup_bytes_locked(encrypted_data)
-        finally:
-            for lock in reversed(held_locks):
-                try:
-                    lock.release()
-                except RuntimeError:
-                    pass
-            RESTORE_IN_PROGRESS = False
-
-
-async def _restore_full_backup_bytes_locked(encrypted_data: bytes):
-    """Validate, restore files, and refresh the live in-memory state/services."""
-    global owner_client, BOT_MEMBER_CHAT_IDS, BOT_MEMBER_LAST_REFRESH
-    # Keep membership evidence from the currently running bot. Old backup records
-    # are hints only and must never override the live bot's present membership proof.
-    live_bot_inventory = [dict(x) for x in STATE.get("bot_chat_inventory", {}).get("items", [])
-                          if isinstance(x, dict) and x.get("membership_verified") is True
-                          and x.get("membership_status") == "active"]
-    live_bot_by_id = {int(x.get("peer_id")): x for x in live_bot_inventory
-                      if str(x.get("peer_id", "")).lstrip("-").isdigit()}
-    if not encrypted_data or len(encrypted_data) > 100 * 1024 * 1024:
-        raise ValueError("حجم فایل بکاپ نامعتبر یا بیش از ۱۰۰ مگابایت است.")
-    try:
-        plain = FERNET.decrypt(encrypted_data)
-    except Exception as exc:
-        raise ValueError("رمزگشایی ناموفق؛ SESSION_KEY باید همان کلید زمان ساخت بکاپ باشد.") from exc
-    with zipfile.ZipFile(io.BytesIO(plain), "r") as archive:
-        names = archive.namelist()
-        if "manifest.json" not in names:
-            raise ValueError("فایل بکاپ معتبر نیست؛ manifest پیدا نشد.")
-        manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
-        if manifest.get("format") != "PIUPIU_FULL_BACKUP" or int(manifest.get("version", 0)) != 1:
-            raise ValueError("نسخه یا قالب بکاپ پشتیبانی نمی‌شود.")
-        declared = manifest.get("files", {})
-        total_size = sum(int(v.get("size", 0)) for v in declared.values() if isinstance(v, dict))
-        if total_size > 250 * 1024 * 1024 or len(declared) > 10000:
-            raise ValueError("محتوای بکاپ از محدودهٔ مجاز بیشتر است.")
-        with tempfile.TemporaryDirectory(prefix="pprestore_", dir=str(BACKUP_DIR)) as tmpdir:
-            stage = Path(tmpdir)
-            verified = []
-            for name, metadata in declared.items():
-                relative = Path(name)
-                if relative.is_absolute() or ".." in relative.parts or name.startswith(("/", "\\")):
-                    raise ValueError("مسیر نامعتبر داخل بکاپ شناسایی شد.")
-                if name not in names or name in ("manifest.json",):
-                    continue
-                data = archive.read(name)
-                if len(data) != int(metadata.get("size", -1)):
-                    raise ValueError(f"اندازه فایل داخل بکاپ درست نیست: {name}")
-                if hashlib.sha256(data).hexdigest() != str(metadata.get("sha256", "")):
-                    raise ValueError(f"بررسی صحت فایل ناموفق بود: {name}")
-                dest = stage / relative
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(data)
-                verified.append((name, dest))
-            if not verified:
-                raise ValueError("بکاپ هیچ فایل قابل‌بازیابی ندارد.")
-            # Preserve the old state and DB in a rollback folder before replacing anything.
-            rollback = BACKUP_DIR / ("pre_restore_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"))
-            rollback.mkdir(parents=True, exist_ok=True)
-            restored = []
-            skipped_live_sessions = []
-            for name, staged in verified:
-                rel = Path(name)
-                if (not rel.parts or rel.parts[0] in ("backups",) or name == "backup_inventory.json"
-                        or rel.suffix.lower() in (".wal", ".shm")
-                        or rel.name.endswith(("-wal", "-shm", "-journal"))):
-                    continue
-                target = DATA_DIR / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if target.exists():
-                    old = rollback / rel
-                    old.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(target, old)
-                # Never replace the live Telethon bot session database while the
-                # client is connected. Keep its current authenticated session active;
-                # the rest of the backup is applied immediately in this process.
-                if target.name.startswith("service_bot.session"):
-                    skipped_live_sessions.append(name)
-                    continue
-                temp_target = target.with_name(target.name + ".restore_tmp")
-                shutil.copy2(staged, temp_target)
-                temp_target.replace(target)
-                restored.append(name)
-            inventory_path = stage / "backup_inventory.json"
-            inventory = {}
-            if inventory_path.exists():
-                inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
-            load_state()
-            if not inventory:
-                inventory = {"bot_member_chats": STATE.get("bot_chat_inventory", {}).get("items", [])}
-            if inventory:
-                old_bot_inventory = inventory.get("bot_member_chats", [])
-                STATE.setdefault("backup", {})["last_restored_bot_inventory"] = old_bot_inventory
-                STATE.setdefault("backup", {})["last_restored_owner_sources"] = inventory.get("owner_sources", [])
-                STATE.setdefault("backup", {})["last_restored_publish_targets"] = inventory.get("selected_publish_targets", [])
-                # Historical membership in a backup is a recovery hint, not proof of present membership.
-                restored_inv = STATE.setdefault("bot_chat_inventory", {})
-                merged_inventory = []
-                seen_inventory_ids = set()
-                for old_item in old_bot_inventory:
-                    if not isinstance(old_item, dict):
-                        continue
-                    try:
-                        peer_id = int(old_item.get("peer_id", 0) or 0)
-                    except (TypeError, ValueError):
-                        continue
-                    if not peer_id or peer_id in seen_inventory_ids:
-                        continue
-                    seen_inventory_ids.add(peer_id)
-                    live_item = live_bot_by_id.get(peer_id)
-                    if live_item:
-                        merged_inventory.append({**dict(old_item), **dict(live_item),
-                                                 "membership_verified": True,
-                                                 "membership_status": "active"})
-                    else:
-                        merged_inventory.append(dict(old_item, membership_verified=False,
-                                                     membership_status="needs_reconfirm", can_post=False))
-                # Preserve current verified memberships even if they were absent from the backup.
-                for peer_id, live_item in live_bot_by_id.items():
-                    if peer_id not in seen_inventory_ids:
-                        merged_inventory.append(dict(live_item))
-                restored_inv["items"] = merged_inventory
-                restored_servicewatch = STATE.setdefault("servicewatch", {})
-                verified_ids = set(live_bot_by_id)
-                for target in restored_servicewatch.get("publish_targets", []):
-                    if not isinstance(target, dict):
-                        continue
-                    try:
-                        target_id = int(target.get("peer_id", 0) or 0)
-                    except (TypeError, ValueError):
-                        target_id = 0
-                    if target_id in verified_ids and bool(live_bot_by_id[target_id].get("can_post", False)):
-                        target.pop("requires_manual_reenable", None)
-                    else:
-                        target["requires_manual_reenable"] = True
-            STATE.setdefault("backup", {})["last_restore_at"] = int(time.time())
-            STATE.setdefault("backup", {})["last_restore_files"] = restored[:500]
-            save_state()
-    # Hot-apply the restored state. STATE is updated in-place, so ProxyFinder,
-    # ConfigFinder and ServiceWatch keep their references and immediately see it.
-    # Do not disconnect a currently live owner session; it is already authorized.
-    owner_live = get_owner_user_client() is not None
-    owner_loaded = False
-    if STATE.get("owner_session_disabled", False):
-        if owner_client is not None:
-            try:
-                await owner_client.disconnect()
-            except Exception:
-                pass
-            owner_client = None
-        owner_live = False
-    elif not owner_live and OWNER_SESSION_FILE.exists():
-        owner_loaded = await load_owner_session()
-        owner_live = bool(owner_loaded)
-
-    # Remove any stale pending session from an older restore implementation.
-    stale_pending = DATA_DIR / "service_bot.session.pending_restore"
-    if stale_pending.exists():
-        try:
-            stale_pending.unlink()
-        except OSError:
-            pass
-
-    BOT_MEMBER_CHAT_IDS = _rebuild_bot_member_ids()
-    BOT_MEMBER_LAST_REFRESH = time.time()
-    try:
-        await refresh_bot_chat_inventory(force=True)
-    except Exception as exc:
-        print("[RESTORE BOT INVENTORY REFRESH]", type(exc).__name__)
-
-    # The existing background worker reads STATE every cycle. Piu tasks must be
-    # reconciled now because an enabled/disabled setting may have changed in backup.
-    if piu_config().get("enabled") and piu_config().get("chat_id") and owner_live:
-        piu_start_tasks()
+def proxy_publish_panel(engine):
+    cfg = engine.cfg()
+    mode_labels = {"owner": "فقط پیوی مالک", "targets": "فقط کانال‌ها و گروه‌ها", "both": "پیوی مالک + کانال‌ها و گروه‌ها"}
+    targets = cfg.get("publish_targets", [])
+    lines = ["📣 <b>انتشار خودکار گزارش سلامت</b>", "━━━━━━━━━━━━━━━━━━━━",
+             f"وضعیت انتشار: {'🟢 فعال' if cfg['publish_enabled'] else '🔴 غیرفعال'}",
+             f"فاصله انتشار: هر {cfg['publish_interval'] // 60} دقیقه",
+             f"محل انتشار: {mode_labels.get(cfg['publish_mode'], cfg['publish_mode'])}",
+             f"تعداد مقصدها: {len(targets)} | فعال در این لحظه: {sum(1 for x in targets if _publish_target_schedule_status(cfg, x))}",
+             "پروکسی‌های گزارش: حداکثر ۱۰ مورد برتر با آزمایش مجدد قبل از هر انتشار",
+             "", "<b>مقصدهای ثبت‌شده:</b>"]
+    if targets:
+        for i, item in enumerate(targets, 1):
+            lines.append(f"{i}. {html.escape(str(item.get('title') or item['peer_id']))} — <code>{item['peer_id']}</code>")
     else:
-        piu_stop_tasks()
-
-    save_state()
-    active_memberships = len(BOT_MEMBER_CHAT_IDS)
-    return {
-        "restored": len(restored),
-        "files": restored[:30],
-        "rollback": str(rollback),
-        "live_applied": True,
-        "bot_session_preserved": True,
-        "skipped_live_sessions": skipped_live_sessions,
-        "active_bot_memberships": active_memberships,
-        "owner_session_connected": bool(owner_live),
-        "owner_session_loaded_now": bool(owner_loaded),
-    }
-
-
-def apply_pending_bot_session_restore():
-    """Install the backed-up Telethon bot session before a process reconnects."""
-    pending = DATA_DIR / "service_bot.session.pending_restore"
-    current = Path(str(BOT_SESSION_FILE) + ".session")
-    if not pending.exists():
-        return False
-    try:
-        if current.exists():
-            current.replace(current.with_suffix(current.suffix + ".pre_restore"))
-        pending.replace(current)
-        return True
-    except Exception as exc:
-        print("[BOT SESSION RESTORE ERROR]", type(exc).__name__)
-        return False
+        lines.append("هنوز مقصدی اضافه نشده است.")
+    rows = [
+        [Button.inline("🟢 فعال‌کردن انتشار" if not cfg["publish_enabled"] else "🔴 خاموش‌کردن انتشار", data=b"proxy_publish_toggle")],
+        [Button.inline("👤 فقط پیوی مالک", data=b"proxy_publish_mode:owner"), Button.inline("👥 فقط کانال/گروه", data=b"proxy_publish_mode:targets")],
+        [Button.inline("🔁 پیوی + کانال/گروه", data=b"proxy_publish_mode:both")],
+        [Button.inline("🗂 مدیریت گروه‌ها و کانال‌ها", data=b"proxy_groups")],
+        [Button.inline("🪪 تنظیم شناسه‌های زیر پیام", data=b"proxy_footer")],
+        [Button.inline("➕ افزودن مقصد انتشار دستی", data=b"proxy_publish_add")],
+    ]
+    for i, item in enumerate(targets[:30]):
+        rows.append([Button.inline(f"🗑 حذف {str(item.get('title') or item['peer_id'])[:24]}", data=f"proxy_publish_remove:{i}".encode())])
+    rows.extend([
+        [Button.inline("⏱ هر ۵ دقیقه", data=b"proxy_publish_interval:300"), Button.inline("⏱ هر ۱۰ دقیقه", data=b"proxy_publish_interval:600")],
+        [Button.inline("⏱ هر ۱۵ دقیقه", data=b"proxy_publish_interval:900"), Button.inline("⏱ هر ۳۰ دقیقه", data=b"proxy_publish_interval:1800")],
+        [Button.inline("🚀 انتشار گزارش همین الان", data=b"proxy_publish_now")],
+        [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")],
+    ])
+    return "\n".join(lines), rows
 
 
-# Compatibility name used by the extracted Piu Piu task functions.
-save_bot_state = save_state
+async def proxy_owner_callback(event, user_id, action, argument, engine, state, owner_id, flows, clear_flow, show, save_state):
+    if action == "proxy_copy_report":
+        copy_text = str(engine.cfg().get("last_copy_report") or "گزارش قابل کپی هنوز تولید نشده است.")
+        try:
+            for offset in range(0, len(copy_text), 3800):
+                await engine.bot.send_message(user_id, copy_text[offset:offset+3800])
+        except Exception:
+            await event.answer("برای دریافت متن در پیوی، ابتدا ربات را Start کن.", alert=True)
+        return None
+    if action == "v2ray_copy_one":
+        try:
+            index = int(argument)
+            items = V2RAYFINDER.cfg().get("last_copy_config_items", []) if V2RAYFINDER else []
+            uri = str(items[index]) if 0 <= index < len(items) else ""
+        except (TypeError, ValueError, IndexError):
+            uri = ""
+        if not uri:
+            await event.answer("این کانفیگ دیگر در فهرست کپی نیست؛ گزارش تازه‌ای منتشر کن.", alert=True)
+            return None
+        try:
+            for offset in range(0, len(uri), 3500):
+                chunk = uri[offset:offset+3500]
+                prefix = "📋 کانفیگ انتخاب‌شده:\n" if offset == 0 else "ادامه کانفیگ:\n"
+                await engine.bot.send_message(user_id, prefix + "<code>" + html.escape(chunk) + "</code>", parse_mode="html", link_preview=False)
+        except Exception:
+            await event.answer("برای دریافت کانفیگ در پیوی، ابتدا ربات را Start کن.", alert=True)
+        return None
+    if action == "v2ray_copy_configs":
+        copy_text = str(V2RAYFINDER.cfg().get("last_copy_configs") or "") if V2RAYFINDER else ""
+        if not copy_text:
+            await event.answer("در این نوبت کانفیگی برای کپی وجود ندارد.", alert=True)
+            return None
+        try:
+            for offset in range(0, len(copy_text), 3800):
+                await engine.bot.send_message(user_id, copy_text[offset:offset+3800])
+        except Exception:
+            await event.answer("برای دریافت کانفیگ‌ها در پیوی، ابتدا ربات را Start کن.", alert=True)
+        return None
+    if int(user_id) != int(owner_id):
+        return "⛔ این قابلیت فقط در اختیار مالک اصلی ربات است."
+    cfg = engine.cfg()
+    if action == "proxy_auto_global":
+        if PROXYFINDER is None:
+            return "Proxy Finder آماده نیست."
+        pfcfg = PROXYFINDER.cfg()
+        pfcfg["auto_connect_enabled"] = not pfcfg.get("auto_connect_enabled", False)
+        save_state()
+        result = await apply_auto_proxy_settings_to_accounts()
+        state_label = "روشن" if pfcfg["auto_connect_enabled"] else "خاموش"
+        await show(event,
+            f"🔌 اتصال خودکار سراسری {state_label} شد.\nاکانت‌های به‌روزرسانی‌شده: {result['applied']}\nخطاها: {result['failed']}\n\nهر کاربر باید اتصال خودکار را جداگانه در پنل سلف خودش روشن کند؛ پیش‌فرض همه خاموش است.",
+            [[Button.inline("⬅️ بازگشت به Proxy Finder", data=b"proxy_finder")]])
+        return None
+    if action == "proxy_footer":
+        text, rows = proxy_footer_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_footer_toggle":
+        footer = cfg.setdefault("publish_footer", {"bot_enabled": True, "owner_enabled": True, "extra_ids": []})
+        if argument == "bot":
+            footer["bot_enabled"] = not footer.get("bot_enabled", True)
+        elif argument == "owner":
+            footer["owner_enabled"] = not footer.get("owner_enabled", True)
+        else:
+            try: idx = int(argument)
+            except (TypeError, ValueError): return "شناسه نامعتبر است."
+            extras = footer.setdefault("extra_ids", [])
+            if not 0 <= idx < len(extras): return "این شناسه وجود ندارد."
+            extras[idx]["enabled"] = not extras[idx].get("enabled", True)
+        save_state()
+        text, rows = proxy_footer_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_footer_remove":
+        try: idx = int(argument)
+        except (TypeError, ValueError): return "شناسه نامعتبر است."
+        extras = cfg.setdefault("publish_footer", {}).setdefault("extra_ids", [])
+        if not 0 <= idx < len(extras): return "این شناسه وجود ندارد."
+        extras.pop(idx); save_state()
+        text, rows = proxy_footer_panel(engine); await show(event, "✅ شناسه حذف شد.\n\n" + text, rows); return None
+    if action == "proxy_footer_add":
+        await clear_flow(user_id); flows[user_id] = {"step": "proxy_footer_add_id"}
+        await event.respond("شناسه عددی کاربر یا آیدی عمومی مثل @username را بفرست.\nلغو: /cancel")
+        return None
+    if action == "proxy_menu":
+        text, rows = proxy_main_menu(engine); await show(event, text, rows); return None
+    if action == "proxy_groups":
+        try: page = int(argument or 0)
+        except (TypeError, ValueError): page = 0
+        text, rows = proxy_groups_panel(engine, page)
+        await show(event, text, rows); return None
+    if action == "proxy_groups_refresh":
+        result = await refresh_managed_chats_from_bot()
+        save_state()
+        text, rows = proxy_groups_panel(engine)
+        note = (f"🔄 بررسی انجام شد.\nگروه/کانال تازه: {result.get('added', 0)}\n"
+                f"موارد بررسی‌شده: {result.get('checked', 0)}\nمجموع ثبت‌شده: {result.get('total', 0)}\n\n")
+        await show(event, note + text, rows); return None
+    if action == "proxy_group":
+        try: peer_id = int(argument)
+        except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
+        text, rows = proxy_group_detail_panel(engine, peer_id)
+        await show(event, text, rows); return None
+    if action == "proxy_group_toggle":
+        try: peer_id = int(argument)
+        except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
+        row = _group_record(cfg, peer_id)
+        if not row: return "گروه در فهرست نیست."
+        if row.get("membership_status") == "left" and not row.get("enabled"):
+            return "بات دیگر عضو این گروه نیست؛ ابتدا دوباره آن را به گروه اضافه کن و سپس تازه‌سازی را بزن."
+        row["enabled"] = not bool(row.get("enabled"))
+        targets = cfg.setdefault("publish_targets", [])
+        existing = next((x for x in targets if int(x.get("peer_id", 0)) == peer_id), None)
+        if row["enabled"] and existing is None:
+            targets.append({"peer_id": peer_id, "title": row.get("title", str(peer_id))})
+            if cfg.get("publish_mode", "owner") == "owner":
+                cfg["publish_mode"] = "both"
+        elif not row["enabled"] and existing is not None:
+            cfg["publish_targets"] = [x for x in targets if int(x.get("peer_id", 0)) != peer_id]
+        state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_group_detail_panel(engine, peer_id)
+        await show(event, "✅ وضعیت انتشار این مقصد ذخیره شد.\n\n" + text, rows); return None
+    if action == "proxy_group_schedule":
+        try: raw_id, mode = argument.split(":", 1); peer_id = int(raw_id)
+        except Exception: return "تنظیم زمان‌بندی نامعتبر است."
+        row = _group_record(cfg, peer_id)
+        if not row or mode not in ("always", "window"): return "گروه یا حالت زمان‌بندی نامعتبر است."
+        row["schedule_mode"] = mode
+        state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_group_detail_panel(engine, peer_id)
+        await show(event, "✅ زمان‌بندی ذخیره شد.\n\n" + text, rows); return None
+    if action == "proxy_group_activity_exempt":
+        try: peer_id = int(argument)
+        except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
+        row = _group_record(cfg, peer_id)
+        if not row: return "گروه در فهرست نیست."
+        row["activity_limit_exempt"] = not bool(row.get("activity_limit_exempt", False))
+        if row["activity_limit_exempt"]:
+            row["activity_paused"] = False
+        state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_group_detail_panel(engine, peer_id)
+        status = "این گروه به حالت گروه مالک تنظیم شد؛ محدودیت حداقل پیام و توقف کم‌فعالیتی برایش اعمال نمی‌شود." if row["activity_limit_exempt"] else "این گروه از حالت مالک خارج شد و محدودیت فعالیت روزانه دوباره اعمال می‌شود."
+        await show(event, "✅ " + status + "\n\n" + text, rows); return None
+    if action in ("proxy_group_start", "proxy_group_end", "proxy_group_owner", "proxy_group_interval"):
+        try: peer_id = int(argument)
+        except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
+        row = _group_record(cfg, peer_id)
+        if not row: return "گروه در فهرست نیست."
+        await clear_flow(user_id)
+        step_map = {
+            "proxy_group_start": ("proxy_group_start_time", "زمان شروع را با قالب 24 ساعته بفرست؛ نمونه: 12:00"),
+            "proxy_group_end": ("proxy_group_end_time", "زمان پایان را با قالب 24 ساعته بفرست؛ نمونه: 22:00"),
+            "proxy_group_owner": ("proxy_group_owner_id", "آیدی عددی مالک گروه را بفرست؛ نمونه: 123456789"),
+            "proxy_group_interval": ("proxy_group_interval_value", "فاصله انتشار را به دقیقه بفرست (از 1 تا 1440؛ یعنی 24 ساعت)."),
+        }
+        step, prompt = step_map[action]
+        flows[user_id] = {"step": step, "peer_id": peer_id}
+        await event.respond(prompt + "\nلغو: /cancel"); return None
+    if action == "proxy_group_refresh":
+        try: peer_id = int(argument)
+        except (TypeError, ValueError): return "شناسه گروه نامعتبر است."
+        try:
+            await refresh_one_group(peer_id)
+            save_state()
+        except Exception as exc:
+            return "به‌روزرسانی اطلاعات گروه انجام نشد: " + type(exc).__name__
+        text, rows = proxy_group_detail_panel(engine, peer_id)
+        await show(event, "🔄 اطلاعات گروه به‌روزرسانی شد.\n\n" + text, rows); return None
+    if action == "proxy_finder":
+        cfgf = PROXYFINDER.cfg() if PROXYFINDER else {}
+        results = cfgf.get("results", [])
+        last = time.strftime("%Y-%m-%d %H:%M", time.localtime(cfgf.get("last_scan", 0))) if cfgf.get("last_scan") else "هنوز اجرا نشده"
+        owner_ready = get_owner_user_client() is not None
+        text = ("🛰️ <b>کشف و آزمایش پروکسی‌ها</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"اکانت جست‌وجو: {'🟢 اکانت مالک متصل' if owner_ready else '🔴 سشن مالک متصل نیست'}\n"
+                f"پروکسی‌های ذخیره‌شده: {len(results)}\nمنابع تلگرامی ذخیره‌شده: {len(cfgf.get('sources', []))}\n"
+                f"استخراج خودکار: هر {int(cfgf.get('scan_interval', 900)) // 60} دقیقه\nآخرین اجرا: {last}\n"
+                f"اتصال خودکار به سلف‌ها: {'🟢 فعال' if cfgf.get('auto_connect_enabled', False) else '⚪ خاموش'}\n"
+                "\nآزمایش فعلی، دسترسی TCP به میزبان و پورت را می‌سنجد؛ تضمین‌کنندهٔ کارکرد کامل پروتکل یا امنیت ارائه‌دهنده نیست.")
+        if cfgf.get("last_error"):
+            text += "\n\n⚠️ " + html.escape(cfgf["last_error"])
+        text += "\n\n📣 پروکسی‌های برتر در همان <b>گزارش انتشار</b> قرار می‌گیرند؛ حداکثر ۱۰ مورد و با آزمایش مجدد پیش از هر انتشار."
+        rows = [[Button.inline("🔎 جست‌وجو و آزمایش منابع", data=b"proxy_finder_scan")],
+                [Button.inline("📚 نمایش کانال‌های ذخیره‌شده", data=b"proxy_finder_sources:0")],
+                [Button.inline("📋 نمایش ۱۵ نتیجه برتر", data=b"proxy_finder_results")],
+                [Button.inline("🔌 روشن/خاموش اتصال خودکار پروکسی به سلف‌ها", data=b"proxy_auto_global")],
+                [Button.inline("🚀 V2Ray Finder | کانفیگ‌یاب خودکار", data=b"v2ray_finder")],
+                [Button.inline("⚙️ تنظیمات انتشار گزارش", data=b"proxy_publish")],
+                [Button.inline("🧹 پاک‌کردن نتایج", data=b"proxy_finder_clear")],
+                [Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")]]
+        await show(event, text, rows); return None
+    if action == "v2ray_finder":
+        if V2RAYFINDER is None: return "ماژول V2Ray Finder آماده نیست."
+        vcfg = V2RAYFINDER.cfg(); results = vcfg.get("results", [])
+        good = sum(1 for x in results if x.get("status") == "TCP_OK")
+        last = time.strftime("%Y-%m-%d %H:%M", time.localtime(vcfg.get("last_scan", 0))) if vcfg.get("last_scan") else "هنوز اجرا نشده"
+        text = ("🚀 <b>V2Ray Finder | کانفیگ‌یاب خودکار</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"وضعیت: {'🟢 فعال' if vcfg.get('enabled') else '🔴 خاموش'}\n"
+                f"کانفیگ ذخیره‌شده: {len(results)} | TCP پاسخ‌گو: {good}\n"
+                f"کانال‌های تلگرامی کشف‌شده: {len(vcfg.get('sources', []))}\n"
+                f"بررسی خودکار: هر {vcfg.get('scan_interval', 3600)//60} دقیقه\nآخرین بررسی: {last}\n\n"
+                "منابع: جست‌وجوی وب و کانال‌های عمومی تلگرام\n"
+                "پروتکل‌ها: VLESS، VMess، Trojan و Shadowsocks\n"
+                "⚠️ TCP_OK فقط پاسخ‌گویی پورت را نشان می‌دهد؛ اتصال واقعی پروتکل و امنیت ارائه‌دهنده تأیید نشده است.")
+        if vcfg.get("last_error"): text += "\n\n⚠️ " + html.escape(vcfg["last_error"])
+        rows = [[Button.inline("🔎 جست‌وجو و تست مجدد", data=b"v2ray_scan")],
+                [Button.inline("📋 نمایش بهترین کانفیگ‌ها", data=b"v2ray_results")],
+                [Button.inline("⏯ روشن/خاموش", data=b"v2ray_toggle")],
+                [Button.inline("🧹 پاک‌کردن نتایج", data=b"v2ray_clear")],
+                [Button.inline("⬅️ بازگشت به Proxy Finder", data=b"proxy_finder")]]
+        await show(event, text, rows); return None
+    if action == "v2ray_toggle":
+        if V2RAYFINDER:
+            V2RAYFINDER.cfg()["enabled"] = not V2RAYFINDER.cfg().get("enabled", True); save_state()
+        return await proxy_owner_callback(event, user_id, "v2ray_finder", "", engine, state, owner_id, flows, clear_flow, show, save_state)
+    if action == "v2ray_owned_add":
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "v2ray_owned_config"}
+        await event.respond("لینک کانفیگ سروری را که مالک آن هستی یا اجازه مدیریت آن را داری بفرست.\nپشتیبانی: VLESS / VMess / Trojan / Shadowsocks\nلغو: /cancel")
+        return None
+    if action == "v2ray_owned_results":
+        owned = V2RAYFINDER.cfg().get("owned_configs", []) if V2RAYFINDER else []
+        lines = ["🛡️ <b>کانفیگ‌های سرورهای تحت مدیریت مالک</b>", "━━━━━━━━━━━━━━━━━━"]
+        for i, item in enumerate(owned[:20], 1):
+            status = "🟢 TCP_OK" if item.get("status") == "TCP_OK" else "🔴 TCP ناموفق"
+            ping = f"{float(item.get('latency_ms')):.1f} ms" if item.get("latency_ms") is not None else "—"
+            lines.append(f"\n<b>{i}. {html.escape(item.get('scheme', 'V2RAY'))} · {status}</b> · {ping}")
+            lines.append(f"<code>{html.escape(str(item.get('uri', ''))[:850])}</code>")
+        if not owned: lines.append("هنوز کانفیگی توسط مالک ثبت نشده است.")
+        await show(event, "\n".join(lines), [[Button.inline("🔄 بررسی مجدد", data=b"v2ray_scan")], [Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
+        return None
+    if action == "v2ray_owned_clear":
+        if V2RAYFINDER: V2RAYFINDER.cfg()["owned_configs"] = []; save_state()
+        await show(event, "✅ کانفیگ‌های ثبت‌شده مالک پاک شدند.", [[Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
+        return None
+    if action == "v2ray_scan":
+        if V2RAYFINDER is None: return "ماژول V2Ray Finder آماده نیست."
+        await event.answer("در حال جست‌وجوی وب و کانال‌های عمومی و آزمایش کانفیگ‌ها…", alert=False)
+        result = await V2RAYFINDER.scan(); save_state(); vcfg = V2RAYFINDER.cfg()
+        if result.get("busy"): note = "⏳ یک اسکن دیگر در حال اجراست."
+        else: note = (f"✅ اسکن تمام شد\nکانفیگ‌های کشف‌شده: {result.get('found', 0)}\n"
+                      f"پاسخ‌گو از نظر TCP: {result.get('tested', 0)}\n"
+                      f"از تلگرام: {result.get('telegram', 0)} | از وب: {result.get('web', 0)}\n"
+                      f"کانال‌های کشف‌شده: {result.get('sources', 0)}")
+        if vcfg.get("last_error"): note += "\n⚠️ " + html.escape(vcfg["last_error"])
+        await show(event, note, [[Button.inline("📋 نتایج", data=b"v2ray_results")], [Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
+        return None
+    if action == "v2ray_results":
+        items = V2RAYFINDER.cfg().get("results", []) if V2RAYFINDER else []
+        items = sorted(items, key=lambda x: (x.get("status") != "TCP_OK", x.get("latency_ms") or 999999))[:12]
+        lines = ["📋 <b>بهترین کانفیگ‌های کشف‌شده</b>", "━━━━━━━━━━━━━━━━━━"]
+        for i, item in enumerate(items, 1):
+            status = "🟢 TCP_OK" if item.get("status") == "TCP_OK" else "🔴 TCP ناموفق"
+            ping = f"{float(item.get('latency_ms')):.1f} ms" if item.get("latency_ms") is not None else "—"
+            lines.extend([f"\n<b>{i}. {html.escape(item.get('scheme', 'V2RAY'))} · {status}</b> · {ping}",
+                          f"<code>{html.escape(str(item.get('uri', ''))[:900])}</code>",
+                          f"منبع: {html.escape(str(item.get('source', 'عمومی'))[:100])}"])
+        if not items: lines.append("هنوز کانفیگی پیدا نشده؛ اسکن را اجرا کن.")
+        lines.append("\n⚠️ از کانفیگ ناشناس برای اطلاعات حساس استفاده نکن؛ TCP_OK به معنی امن یا کاملاً عملیاتی بودن نیست.")
+        await show(event, "\n".join(lines), [[Button.inline("🔄 اسکن دوباره", data=b"v2ray_scan")], [Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
+        return None
+    if action == "v2ray_clear":
+        if V2RAYFINDER: V2RAYFINDER.cfg()["results"] = []; V2RAYFINDER.cfg()["published_keys"] = []; save_state()
+        await show(event, "✅ نتایج V2Ray پاک شدند.", [[Button.inline("⬅️ بازگشت", data=b"v2ray_finder")]])
+        return None
 
-bot = None
-owner_client = None
-PROXYHUNTER = None
-PROXYFINDER = None
-V2RAYFINDER = None
-BOT_USER_ID = None
-BOT_MEMBER_CHAT_IDS = set()
-BOT_MEMBER_LAST_REFRESH = 0.0
-PIU_DUNGEON_INTERVAL = 3 * 60 * 60
-PIU_TASKS = {}
-PIU_LOCKS = {'dungeon': asyncio.Lock(), 'treasury': asyncio.Lock()}
-FLOWS = {}
-BACKGROUND_TASK = None
-OWNER_LOGIN_CLIENT = None  # temporary Telethon client during in-bot login; memory only
-OWNER_LOGIN_LOCK = asyncio.Lock()
-OWNER_LOGIN_TIMER_TASK = None
-
-# Live restore coordination: no Railway restart is needed after a backup restore.
-RESTORE_LOCK = asyncio.Lock()
-RESTORE_IN_PROGRESS = False
-BACKGROUND_CYCLE_DONE = asyncio.Event()
-BACKGROUND_CYCLE_DONE.set()
-OWNER_SOURCE_LOCK = asyncio.Lock()
-
-
-def get_owner_user_client():
-    global owner_client
-    if owner_client is not None and owner_client.is_connected():
-        return owner_client
+    if action == "proxy_finder_scan":
+        if PROXYFINDER is None:
+            return "ماژول کشف پروکسی آماده نیست."
+        await event.answer("در حال جست‌وجو با اکانت مالک و آزمایش اتصال‌ها…", alert=False)
+        result = await PROXYFINDER.scan()
+        if PROXYFINDER.cfg().get("auto_connect_enabled", False):
+            auto_result = await apply_auto_proxy_settings_to_accounts()
+            result["auto_proxy_applied"] = auto_result.get("applied", 0)
+            result["auto_proxy_failed"] = auto_result.get("failed", 0)
+        save_state()
+        cfgf = PROXYFINDER.cfg()
+        note = ("⏳ یک جست‌وجوی دیگر در حال اجراست." if result.get("busy") else
+                f"✅ بررسی تمام شد\nموارد بررسی‌شده: {result.get('found', 0)}\nپاسخ‌گو از نظر TCP: {result.get('tested', 0)}\n"
+                f"از تلگرام: {result.get('telegram', 0)} | از وب: {result.get('web', 0)}\nکانال‌های ذخیره‌شده: {result.get('sources', len(cfgf.get('sources', [])))}\n"
+                f"اکانت‌های متصل‌شده با پروکسی: {result.get('auto_proxy_applied', 0)} | خطا: {result.get('auto_proxy_failed', 0)}")
+        if cfgf.get("last_error"):
+            note += "\n⚠️ " + html.escape(cfgf["last_error"])
+        await show(event, note, [[Button.inline("📋 نتایج", data=b"proxy_finder_results")], [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        return None
+    if action == "proxy_finder_sources":
+        sources = PROXYFINDER.cfg().get("sources", []) if PROXYFINDER else []
+        try: page = max(0, int(argument or 0))
+        except (TypeError, ValueError): page = 0
+        page_size = 10
+        max_page = max(0, (len(sources) - 1) // page_size)
+        page = min(page, max_page)
+        start = page * page_size
+        visible = sources[start:start + page_size]
+        lines = ["📚 <b>کانال‌های ذخیره‌شده برای استخراج پروکسی</b>", "━━━━━━━━━━━━━━━━━━",
+                 f"مجموع منابع: <b>{len(sources)}</b> · صفحه {page + 1} از {max_page + 1}", ""]
+        for i, source in enumerate(visible, start + 1):
+            username = str(source.get("username", "")).lstrip("@")
+            title = html.escape(str(source.get("title") or username or source.get("id")))
+            link = f"https://t.me/{urllib.parse.quote(username)}" if username else ""
+            lines.append(f"{i}. <b>{title}</b>" + (f' — <a href="{html.escape(link, quote=True)}">بازکردن</a>' if link else ""))
+        if not sources:
+            lines.append("هنوز کانالی کشف نشده است؛ جست‌وجو را اجرا کن.")
+        nav = []
+        if page > 0: nav.append(Button.inline("⬅️ قبلی", data=f"proxy_finder_sources:{page-1}".encode()))
+        if page < max_page: nav.append(Button.inline("بعدی ➡️", data=f"proxy_finder_sources:{page+1}".encode()))
+        buttons = [nav] if nav else []
+        buttons.extend([[Button.inline("🔄 جست‌وجوی دوباره", data=b"proxy_finder_scan")],
+                        [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        await show(event, "\n".join(lines), buttons)
+        return None
+    if action == "proxy_finder_results":
+        items = PROXYFINDER.cfg().get("results", []) if PROXYFINDER else []
+        lines = ["🛰️ <b>پروکسی‌های دارای پاسخ TCP</b>", "━━━━━━━━━━━━━━━━━━"]
+        for i, item in enumerate(items[:15], 1):
+            endpoint = f"{item['host']}:{item['port']}"
+            lines.append(f"{i}. <b>{item['type']}</b> — <code>{html.escape(endpoint)}</code> — {float(item['latency_ms']):.1f} ms")
+            if item.get("type") == "MTProto" and item.get("secret"):
+                lines.append("   رمز: <code>" + html.escape(str(item["secret"])[:120]) + "</code>")
+            elif item.get("type") == "SOCKS5":
+                lines.append("   نام کاربری: <code>" + html.escape(str(item.get("username") or "—")) + "</code> | رمز: <code>" + html.escape(str(item.get("password") or "—")) + "</code>")
+            lines.append(f'   <a href="{html.escape(PROXYFINDER.connection_url(item), quote=True)}">لینک اتصال</a>')
+        if not items:
+            lines.append("هنوز نتیجه‌ای نیست؛ ابتدا جست‌وجو را اجرا کن.")
+        lines.append("\n⚠️ TCP_OK فقط یعنی پورت پاسخ داده؛ کیفیت، پایداری، حریم خصوصی و کارکرد واقعی پروکسی تأیید نشده است.")
+        await show(event, "\n".join(lines), [[Button.inline("🔄 جست‌وجوی دوباره", data=b"proxy_finder_scan")], [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        return None
+    if action in ("proxy_finder_publish_now", "proxy_finder_publish_toggle", "proxy_finder_publish_interval"):
+        await show(event, "📣 انتشار پروکسی‌ها از این پس همراه گزارش اصلی انجام می‌شود. برای تنظیم مقصدها و زمان‌بندی، وارد بخش انتشار گزارش شو.",
+                   [[Button.inline("⚙️ تنظیمات انتشار گزارش", data=b"proxy_publish")],
+                    [Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        return None
+    if action == "proxy_finder_clear":
+        if PROXYFINDER:
+            PROXYFINDER.cfg()["results"] = []
+            save_state()
+        await show(event, "✅ نتایج پاک شد.", [[Button.inline("⬅️ بازگشت", data=b"proxy_finder")]])
+        return None
+    if action == "proxy_scan":
+        await event.answer("در حال بررسی وب‌سایت‌ها و کانال‌های ثبت‌شده…")
+        result = await engine.scan(notify=False)
+        save_state()
+        if result.get("busy"):
+            await show(event, "یک بررسی دیگر در حال اجراست.", [[Button.inline("⬅️ بازگشت", data=b"proxy_menu")]])
+        else:
+            text, rows = proxy_main_menu(engine)
+            await show(event, f"✅ بررسی تمام شد\nکل منابع: {result['total']}\n🟢 سالم: {result['up']}\n🔴 خطادار: {result['down']}\n🔄 تغییر وضعیت: {result['changed']}\n\n" + text, rows)
+        return None
+    if action == "proxy_best":
+        text, rows = proxy_best_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_history":
+        history = engine.history(15)
+        lines = ["📜 <b>تاریخچه بررسی منابع</b>", "━━━━━━━━━━━━━━━━━━"]
+        if not history:
+            lines.append("هنوز بررسی ثبت نشده است.")
+        for row in history:
+            dt = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["checked_at"]))
+            kind = "وب‌سایت" if row["kind"] == "website" else "تلگرام"
+            ms = f"{row['latency_ms']:.1f} ms" if row["latency_ms"] is not None else "—"
+            lines.append(f"\n{html.escape(row['title'])}\n{kind} | {row['status']} | {ms}\n{html.escape(row['detail'])}\n{dt}")
+        await show(event, "\n".join(lines), [[Button.inline("⬅️ ServiceWatch", data=b"proxy_menu")]])
+        return None
+    if action == "proxy_sources":
+        try: page = int(argument or 0)
+        except (TypeError, ValueError): page = 0
+        text, rows = proxy_sources_panel(engine, page); await show(event, text, rows); return None
+    if action in ("proxy_discover_fa", "proxy_discover_auto"):
+        await event.answer("در حال کشف منابع عمومی فارسی و بین‌المللیِ وضعیت سرویس‌ها…", alert=False)
+        result = await engine.discover_public_status_sources()
+        save_state()
+        text, rows = proxy_sources_panel(engine)
+        note = (
+            f"🌍 کشف خودکار تمام شد\nنتایج واجد شرایط: {result['found']}\n"
+            f"منابع تازه اضافه‌شده: {result['added']}\n"
+            f"🌐 وب‌سایت‌ها: {result.get('websites', 0)} | 📣 تلگرام: {result.get('telegram', 0)}\n"
+            "جست‌وجو شامل عبارت‌های فارسی و انگلیسی است؛ فقط منابع اطلاع‌رسانی وضعیت سرویس‌ها ثبت می‌شوند.\n\n"
+        )
+        await show(event, note + text, rows)
+        return None
+    if action == "proxy_discover":
+        result = await engine.scan(notify=False); save_state()
+        text, rows = proxy_sources_panel(engine)
+        await show(event, f"✅ بررسی منابع انجام شد: سالم {result.get('up', 0)} | خطادار {result.get('down', 0)}\n\n" + text, rows)
+        return None
+    if action == "proxy_addsource":
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "proxyhunter_add_source"}
+        await event.respond("🌐 آدرس کامل وب‌سایت تحت مدیریتت را بفرست؛ نمونه: https://status.example.com\nفقط HTTP/HTTPS عمومی پذیرفته می‌شود.\nلغو: /cancel")
+        return None
+    if action == "proxy_addtelegram":
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "proxyhunter_add_telegram"}
+        await event.respond("📣 آیدی کانال یا گروه تلگرامی که ربات به آن دسترسی دارد را بفرست؛ نمونه: @my_channel یا -1001234567890\nبرای کانال خصوصی، ابتدا ربات را به آن اضافه کن.\nلغو: /cancel")
+        return None
+    if action == "proxy_delsource":
+        try: removed = engine.remove_source(int(argument))
+        except Exception: return "شماره منبع نامعتبر است."
+        save_state(); text, rows = proxy_sources_panel(engine)
+        await show(event, f"✅ منبع حذف شد: {html.escape(str(removed.get('title') or removed['value']))}\n\n" + text, rows); return None
+    if action == "proxy_toggle":
+        cfg["enabled"] = not cfg["enabled"]; state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_main_menu(engine); await show(event, text, rows); return None
+    if action == "proxy_notify":
+        cfg["notify"] = not cfg["notify"]; state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_settings_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_interval":
+        try: value = int(argument)
+        except (TypeError, ValueError): return "فاصله بررسی نامعتبر است."
+        if value not in (60, 300, 600, 900, 1800, 3600): return "این فاصله پشتیبانی نمی‌شود."
+        cfg["interval"] = value; state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_settings_panel(engine); await show(event, "✅ فاصله بررسی ذخیره شد.\n\n" + text, rows); return None
+    if action == "proxy_publish":
+        text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_publish_toggle":
+        cfg["publish_enabled"] = not cfg.get("publish_enabled", False); state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_publish_mode":
+        if argument not in ("owner", "targets", "both"): return "حالت انتشار نامعتبر است."
+        cfg["publish_mode"] = argument; state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_publish_interval":
+        try: value = int(argument)
+        except (TypeError, ValueError): return "فاصله انتشار نامعتبر است."
+        if value not in (300, 600, 900, 1800): return "این فاصله پشتیبانی نمی‌شود."
+        cfg["publish_interval"] = value; state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_publish_panel(engine); await show(event, text, rows); return None
+    if action == "proxy_publish_add":
+        await clear_flow(user_id); flows[user_id] = {"step": "proxyhunter_add_target"}
+        await event.respond("📨 آیدی عددی یا آیدی عمومی کانال/گروه مقصد گزارش را بفرست؛ نمونه: @my_channel یا -1001234567890\nبرای مقصد خصوصی، ربات باید عضو باشد. برای سنجاق گزارش، ربات باید اجازه Pin داشته باشد.\nلغو: /cancel")
+        return None
+    if action == "proxy_publish_remove":
+        try: idx = int(argument)
+        except (TypeError, ValueError): return "شماره مقصد نامعتبر است."
+        targets = cfg.get("publish_targets", [])
+        if not 0 <= idx < len(targets): return "این مقصد وجود ندارد."
+        removed = targets.pop(idx); state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_publish_panel(engine)
+        await show(event, f"✅ مقصد حذف شد: {html.escape(str(removed.get('title') or removed['peer_id']))}\n\n" + text, rows); return None
+    if action == "proxy_publish_now":
+        await event.answer("در حال انتشار گزارش سلامت…")
+        result = await engine.publish_best(force=True)
+        if result.get("sent"):
+            cfg["last_publish"] = time.time()
+            cfg["owner_last_publish"] = cfg.get("owner_last_publish") or cfg["last_publish"]
+        state["servicewatch"] = cfg; save_state()
+        text, rows = proxy_publish_panel(engine)
+        if result.get("reason") == "proxy_test_busy": note = "⏳ آزمایش پروکسی‌ها در حال اجراست؛ کمی بعد دوباره انتشار را بزن."
+        elif result.get("reason") == "report_too_long": note = "⚠️ گزارش از محدودیت یک پیام تلگرام بیشتر شد؛ تعداد منابع پایش را کمتر کن."
+        elif result.get("reason") == "no_destinations": note = "⚠️ مقصدی برای انتشار انتخاب نشده است."
+        elif result.get("reason") == "not_due": note = "⏱ در حال حاضر هیچ مقصد فعالی در زمان‌بندی انتشار نیست."
+        elif result.get("reason") == "no_new_items":
+            note = ("⚠️ هیچ پروکسی یا کانفیگ پاسخ‌گوی قابل انتشار پیدا نشد؛ بنابراین پیامی ارسال نشد.\n"
+                    f"مقصدهای واجد شرایط: {result.get('destinations_due', 0)}\n"
+                    f"پروکسی‌های آزمایش‌شده: {result.get('proxy_tested', 0)}\n"
+                    f"کانفیگ‌های آماده: {result.get('configs_included', 0)} | پروکسی‌های آماده: {result.get('proxies_included', 0)}\n"
+                    "ابتدا از بخش Proxy Finder گزینه «جست‌وجو و آزمایش منابع» را اجرا کن.")
+        else:
+            note = (f"✅ مقصدهای ارسال موفق: {result['sent']}\n📨 پیام‌های ارسال‌شده: {result.get('chunks', 0)}\n"
+                    f"📌 سنجاق موفق: {result['pinned']}\n⚠️ ارسال ناموفق: {result['failed']}\n"
+                    f"📍 مقصدهای واجد شرایط: {result.get('destinations_due', 0)}\n"
+                    f"🧩 کانفیگ‌ها: {result.get('configs_included', 0)} | پروکسی‌ها: {result.get('proxies_included', 0)}\n"
+                    f"🧪 پروکسی‌های آزمایش‌شده: {result.get('proxy_tested', 0)}")
+            if result.get("errors"):
+                note += "\n\n<b>جزئیات خطا:</b>\n" + "\n".join(
+                    f"• <code>{html.escape(str(item.get('peer_id')))}</code> — {html.escape(str(item.get('error', 'خطا'))[:220])}"
+                    for item in result["errors"][:5]
+                )
+        await show(event, note + "\n\n" + text, rows); return None
+    if action == "proxy_settings":
+        text, rows = proxy_settings_panel(engine); await show(event, text, rows); return None
     return None
 
-async def owner_session_authorized():
-    c = get_owner_user_client()
-    if c is None:
-        return False
-    try:
-        return bool(await c.is_user_authorized())
-    except Exception:
-        return False
 
-async def load_owner_session():
-    """Load only an encrypted owner session and verify its Telegram user ID."""
-    global owner_client
-    if STATE.get('owner_session_disabled'):
-        print('[OWNER SESSION] disabled by owner')
-        return False
-    current = get_owner_user_client()
-    if current is not None:
-        try:
-            if await current.is_user_authorized():
-                return True
-        except Exception:
-            pass
-    try:
-        # A session created from the in-bot keypad takes precedence over an older
-        # environment value. This choice is persisted in bot_state.json.
-        if OWNER_SESSION_FILE.exists():
-            encrypted = OWNER_SESSION_FILE.read_bytes()
-        else:
-            return False
-        session_string = FERNET.decrypt(encrypted).decode('utf-8')
-        candidate = TelegramClient(StringSession(session_string), API_ID, API_HASH)
-        await candidate.connect()
-        if not await candidate.is_user_authorized():
-            await candidate.disconnect()
-            return False
-        me = await candidate.get_me()
-        if int(me.id) != OWNER_ID:
-            await candidate.disconnect()
-            raise RuntimeError('سشن ذخیره‌شده متعلق به OWNER_ID نیست')
-        old = owner_client
-        owner_client = candidate
-        if old is not None and old is not candidate:
+async def proxy_background_loop(engine, state, save_state):
+    last_scan = 0.0
+    while True:
+        cfg = engine.cfg()
+        now = time.time()
+        if cfg.get("auto_discovery", True) and now - cfg.get("last_discovery", 0) >= 6 * 3600:
             try:
-                await old.disconnect()
-            except Exception:
-                pass
-        print('[OWNER SESSION] authorized')
-        return True
-    except Exception as exc:
-        print('[OWNER SESSION LOAD ERROR]', type(exc).__name__, str(exc)[:180])
-        return False
+                discovery = await engine.discover_public_status_sources()
+                if discovery.get("added"):
+                    print("[SERVICEWATCH MULTILINGUAL DISCOVERY]", discovery)
+            except Exception as exc:
+                print("[SERVICEWATCH DISCOVERY ERROR]", type(exc).__name__)
+        cfg = engine.cfg()
+        now = time.time()
+        if cfg["enabled"] and cfg["sources"] and now - last_scan >= cfg["interval"]:
+            try:
+                result = await engine.scan(notify=True)
+                print("[SERVICEWATCH SCAN]", result)
+            except Exception as exc:
+                print("[SERVICEWATCH ERROR]", type(exc).__name__)
+            last_scan = time.time()
+        if V2RAYFINDER is not None:
+            vcfg = V2RAYFINDER.cfg()
+            if vcfg.get("enabled") and now - float(vcfg.get("last_auto_scan", 0) or 0) >= vcfg["scan_interval"]:
+                try:
+                    vresult = await V2RAYFINDER.scan()
+                    print("[V2RAY FINDER AUTO SCAN]", vresult)
+                except Exception as exc:
+                    print("[V2RAY FINDER AUTO SCAN ERROR]", type(exc).__name__, str(exc)[:180])
+                vcfg["last_auto_scan"] = int(time.time())
 
-async def save_owner_session(client=None):
-    c = client or get_owner_user_client()
-    if c is None:
-        raise RuntimeError('سشن مالک متصل نیست')
-    encrypted = FERNET.encrypt(c.session.save().encode('utf-8'))
-    tmp = OWNER_SESSION_FILE.with_suffix('.tmp')
-    tmp.write_bytes(encrypted)
-    try:
-        tmp.chmod(0o600)
-    except OSError:
-        pass
-    tmp.replace(OWNER_SESSION_FILE)
+        if PROXYFINDER is not None:
+            pfcfg = PROXYFINDER.cfg()
+            now = time.time()
+            if now - float(pfcfg.get("last_auto_scan", 0) or 0) >= pfcfg["scan_interval"]:
+                try:
+                    scan_result = await PROXYFINDER.scan()
+                    print("[PROXY FINDER AUTO SCAN]", scan_result)
+                    if PROXYFINDER.cfg().get("auto_connect_enabled", False):
+                        auto_result = await apply_auto_proxy_settings_to_accounts()
+                        if auto_result.get("applied") or auto_result.get("failed"):
+                            print("[AUTO PROXY APPLY]", auto_result)
+                except Exception as exc:
+                    print("[PROXY FINDER AUTO SCAN ERROR]", type(exc).__name__, str(exc)[:200])
+                pfcfg["last_auto_scan"] = int(time.time())
 
-
-# Piu Piu requests share one conservative self-session throttle. Telegram FloodWait
-# is persisted and respected; no retries, account rotation, or bypass are attempted.
-OWNER_API_LOCK = asyncio.Lock()
-OWNER_API_LAST_CALL = 0.0
-OWNER_API_MIN_SPACING = 1.4
-
-
-def owner_api_pause_remaining():
-    return max(0, int(float(STATE.get("owner_api_pause_until", 0) or 0) - time.time() + 0.999))
-
-
-def record_owner_floodwait(exc, source="owner_session"):
-    seconds = max(60, int(getattr(exc, "seconds", 60) or 60))
-    until = time.time() + seconds + 5
-    STATE["owner_api_pause_until"] = max(float(STATE.get("owner_api_pause_until", 0) or 0), until)
-    print("[OWNER API FLOOD WAIT]", source, seconds)
-    try:
+        cfg = engine.cfg()
+        now = time.time()
+        if cfg.get("publish_enabled"):
+            try:
+                result = await engine.publish_best()
+                if result.get("sent") or result.get("failed") or result.get("reason") not in (None, "not_due"):
+                    print("[SERVICEWATCH PUBLISH]", result)
+            except Exception as exc:
+                print("[SERVICEWATCH PUBLISH ERROR]", type(exc).__name__, str(exc)[:180])
+        try:
+            await evaluate_group_activity()
+        except Exception as exc:
+            print("[GROUP ACTIVITY EVALUATION ERROR]", type(exc).__name__)
+        state["servicewatch"] = cfg
         save_state()
-    except Exception:
-        pass
-    return seconds
+        await asyncio.sleep(15)
 
 
-class OwnerApiPaused(RuntimeError):
-    pass
+# =========================================================
+# 1. تنظیمات اصلی تلگرام — مقادیر مستقیماً در همین فایل تنظیم می‌شوند
+# این فایل را در مخزن عمومی منتشر نکن؛ اطلاعات اتصال محرمانه‌اند.
+# =========================================================
+
+API_ID = 36006348
+API_HASH = "caa664949252baecd0b18ce3bf589b91"
+
+# توکن قبلی در فایل ارسالی قبلی آشکار شده بود؛ از BotFather توکن تازه بگیر
+# و فقط مقدار همین رشته را با توکن جدید جایگزین کن.
+BOT_TOKEN = "PASTE_NEW_BOT_TOKEN_HERE"
+
+OWNER_ID = 6646045908
+OWNER_USERNAME = "@Arshia25a"
+MAX_ACCOUNTS = 20
+
+# کلید قبلی حفظ شده تا سشن‌ها و بکاپ‌های رمزنگاری‌شدهٔ قبلی قابل خواندن بمانند.
+SESSION_KEY = "IBdqwaPSDexzliykGR76Jw0WRqVmaYwm-2aCsKGsL0c="
+
+try:
+    FERNET = Fernet(SESSION_KEY.encode("ascii"))
+except Exception as exc:
+    raise SystemExit("SESSION_KEY داخل main.py معتبر نیست؛ کلید قبلی Fernet را بررسی کن.") from exc
+
+if not API_ID or not API_HASH or not OWNER_ID:
+    raise SystemExit("API_ID، API_HASH و OWNER_ID باید در ابتدای بخش تنظیمات main.py مقدار داشته باشند.")
+if BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE" or ":" not in BOT_TOKEN:
+    raise SystemExit("توکن تازهٔ BotFather را در مقدار BOT_TOKEN داخل main.py قرار بده.")
+
+# مسیر Volume در Railway؛ باید Volume با Mount Path برابر /data متصل باشد.
+DATA_DIR = Path("/data")
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+STATE_FILE = DATA_DIR / "bot_state.json"
+
+# تنظیمات اختیاری وب‌اپ و پشتیبانی نیز در همین فایل قابل تغییرند.
+WEBAPP_URL = ""
+SUPPORT_MAX_UPLOAD = 25 * 1024 * 1024
 
 
-async def owner_api_call(method, *args, source="piu", **kwargs):
-    """Rate-limit a self-session API request and stop immediately on FloodWait."""
-    global OWNER_API_LAST_CALL
-    async with OWNER_API_LOCK:
-        remaining = owner_api_pause_remaining()
-        if remaining > 0:
-            raise OwnerApiPaused(f"سشن مالک به احترام محدودیت تلگرام {remaining} ثانیه در مکث است.")
-        delay = OWNER_API_MIN_SPACING - (time.monotonic() - OWNER_API_LAST_CALL)
-        if delay > 0:
-            await asyncio.sleep(delay)
-        try:
-            result = await method(*args, **kwargs)
-            OWNER_API_LAST_CALL = time.monotonic()
-            return result
-        except FloodWaitError as exc:
-            record_owner_floodwait(exc, source)
-            raise
 
-async def notify_owner(text, buttons=None):
-    try:
-        await bot.send_message(OWNER_ID, text, buttons=buttons, parse_mode='html', link_preview=False)
-    except Exception as exc:
-        print('[OWNER NOTIFY ERROR]', type(exc).__name__, str(exc)[:160])
+# =========================================================
+# 2. CLIENTS
+# =========================================================
 
-async def show(event, text, buttons=None):
-    """Edit the existing panel; never create a second message as an error fallback."""
-    try:
-        await event.edit(text, buttons=buttons, parse_mode='html', link_preview=False)
-    except Exception as exc:
-        # A failed edit must not turn into a fresh private message. In particular,
-        # MessageNotModified and transient RPC failures used to create duplicates.
-        print('[PANEL EDIT ERROR]', type(exc).__name__, str(exc)[:140])
-        try:
-            await event.answer('پنل به‌روزرسانی نشد؛ دوباره /start را بزن.', alert=True)
-        except Exception:
-            pass
+# اکانت فعلی در هر Handler / Task (هر اکانت کاملاً مستقل است)
+ACCOUNTS_DIR = DATA_DIR / "accounts"
+ACCOUNTS_FILE = DATA_DIR / "accounts.json"
+ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
 
-def owner_login_pad_view(flow):
-    """Show a glass-style inline keypad. OTP digits are masked in the message."""
-    step = str(flow.get('step', ''))
-    if step == 'owner_login_phone':
-        title = '📱 شماره را با کد کشور وارد کن؛ نمونه: +491234567890'
-        raw = str(flow.get('buffer', ''))
-        shown = html.escape(raw) if raw else '—'
-        note = 'شماره فقط در حافظهٔ موقت فرایند ورود نگه داشته می‌شود.'
-        rows = [
-            [Button.inline('1', data=b'loginpad:1'), Button.inline('2', data=b'loginpad:2'), Button.inline('3', data=b'loginpad:3')],
-            [Button.inline('4', data=b'loginpad:4'), Button.inline('5', data=b'loginpad:5'), Button.inline('6', data=b'loginpad:6')],
-            [Button.inline('7', data=b'loginpad:7'), Button.inline('8', data=b'loginpad:8'), Button.inline('9', data=b'loginpad:9')],
-            [Button.inline('+', data=b'loginpad:plus'), Button.inline('0', data=b'loginpad:0'), Button.inline('⌫', data=b'loginpad:back')],
-            [Button.inline('🧹 پاک‌کردن', data=b'loginpad:clear'), Button.inline('✅ ارسال شماره', data=b'loginpad:ok')],
-            [Button.inline('❌ لغو اتصال', data=b'loginpad:cancel')],
-        ]
-    else:
-        title = '🔢 کد ورود ارسال‌شده از طرف تلگرام را با دکمه‌ها وارد کن.'
-        raw = str(flow.get('buffer', ''))
-        shown = ('•' * len(raw)) if raw else '—'
-        note = 'کد در پیام یا لاگ چاپ نمی‌شود و پس از پایان ورود از حافظه پاک می‌شود.'
-        rows = [
-            [Button.inline('1', data=b'loginpad:1'), Button.inline('2', data=b'loginpad:2'), Button.inline('3', data=b'loginpad:3')],
-            [Button.inline('4', data=b'loginpad:4'), Button.inline('5', data=b'loginpad:5'), Button.inline('6', data=b'loginpad:6')],
-            [Button.inline('7', data=b'loginpad:7'), Button.inline('8', data=b'loginpad:8'), Button.inline('9', data=b'loginpad:9')],
-            [Button.inline('⌫', data=b'loginpad:back'), Button.inline('0', data=b'loginpad:0'), Button.inline('🧹', data=b'loginpad:clear')],
-            [Button.inline('✅ تأیید کد', data=b'loginpad:ok')],
-            [Button.inline('❌ لغو اتصال', data=b'loginpad:cancel')],
-        ]
-    text = (
-        '🔐 <b>اتصال سشن مالک از داخل ربات</b>\n━━━━━━━━━━━━━━━━━━\n'
-        + title + f'\n\n<b>ورودی:</b> <code>{shown}</code>\n\n'
-        + note
-    )
-    return text, rows
+accounts_meta = {}   # id -> {"name", "user_id", "enabled", "expires_at", "created"}
+accounts = {}        # id -> Account
 
 
-async def owner_login_timeout_watch(user_id, flow_id):
-    """Auto-close abandoned login attempts after the short in-memory TTL."""
-    await asyncio.sleep(OWNER_LOGIN_TIMEOUT + 2)
-    flow = FLOWS.get(int(user_id))
-    if flow and flow.get('owner_login') and flow.get('flow_id') == flow_id:
-        if float(flow.get('expires_at', 0) or 0) <= time.time():
-            await owner_login_cleanup(user_id)
-            await notify_owner('⌛ فرایند اتصال سشن به‌دلیل عدم تکمیل منقضی شد؛ هیچ کد یا سشن ناقصی ذخیره نشد.',
-                               buttons=[[Button.inline('🔐 مدیریت اتصال', data=b'login_info')]])
+class Account:
+    """A connected user session. User sessions are used only for account status and optional proxy routing."""
+    def __init__(self, account_id, client=None):
+        self.id = str(account_id)
+        self.dir = ACCOUNTS_DIR / self.id
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.client = client
+        self.authorized = False
+        self.handlers_attached = False
+        self.tasks = {}
+        self.settings = {}
+
+    @property
+    def meta(self):
+        return accounts_meta.get(self.id, {})
+
+    def is_active(self):
+        meta = self.meta
+        if STATE.get("global_off") or not meta.get("enabled", False):
+            return False
+        expires_at = meta.get("expires_at")
+        return (not expires_at) or time.time() < float(expires_at)
+
+    def stop_tasks(self):
+        for task in list(self.tasks.values()):
+            if task and not task.done():
+                task.cancel()
 
 
-def schedule_owner_login_timeout(user_id, flow):
-    global OWNER_LOGIN_TIMER_TASK
-    current = OWNER_LOGIN_TIMER_TASK
-    if current is not None and not current.done():
-        current.cancel()
-    OWNER_LOGIN_TIMER_TASK = asyncio.create_task(
-        owner_login_timeout_watch(int(user_id), str(flow.get('flow_id', ''))),
-        name='owner-login-timeout'
-    )
 
 
-async def owner_login_cleanup(user_id=OWNER_ID, remove_flow=True):
-    """Disconnect an incomplete login client and erase temporary OTP state."""
-    global OWNER_LOGIN_CLIENT, OWNER_LOGIN_TIMER_TASK
-    timer = OWNER_LOGIN_TIMER_TASK
-    OWNER_LOGIN_TIMER_TASK = None
-    if timer is not None and timer is not asyncio.current_task() and not timer.done():
-        timer.cancel()
-    client = OWNER_LOGIN_CLIENT
-    OWNER_LOGIN_CLIENT = None
-    if remove_flow:
-        flow = FLOWS.get(int(user_id))
-        if flow and flow.get('owner_login'):
-            FLOWS.pop(int(user_id), None)
-    if client is not None:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
 
 
-async def owner_login_begin(event, user_id):
-    """Open phone keypad; never start a second concurrent login attempt."""
-    global OWNER_LOGIN_CLIENT
-    if await owner_session_authorized():
-        await show(event, '✅ سشن مالک از قبل متصل است.', [[Button.inline('🔌 مدیریت اتصال', data=b'login_info')]])
-        return
-    async with OWNER_LOGIN_LOCK:
-        current = FLOWS.get(int(user_id))
-        if current and current.get('owner_login'):
-            text, rows = owner_login_pad_view(current)
-            await show(event, 'یک فرایند اتصال از قبل باز است. همان را ادامه بده.\n\n' + text, rows)
-            return
-        if OWNER_LOGIN_CLIENT is not None:
-            await owner_login_cleanup(user_id, remove_flow=False)
-        FLOWS[int(user_id)] = {
-            'owner_login': True, 'step': 'owner_login_phone', 'buffer': '',
-            'expires_at': time.time() + OWNER_LOGIN_TIMEOUT,
-            'message_id': getattr(event, 'message_id', None),
-            'flow_id': uuid.uuid4().hex,
-        }
-        schedule_owner_login_timeout(user_id, FLOWS[int(user_id)])
-        text, rows = owner_login_pad_view(FLOWS[int(user_id)])
-        await show(event, text, rows)
+
+# ربات لاگین
+bot = TelegramClient(
+    str(DATA_DIR / "login_bot"),
+    API_ID,
+    API_HASH
+)
 
 
-async def owner_login_callback(event, user_id, action_arg):
-    """Handle phone/OTP keypad callbacks; keep secrets in RAM only."""
-    global OWNER_LOGIN_CLIENT, OWNER_LOGIN_TIMER_TASK, owner_client
-    flow = FLOWS.get(int(user_id))
-    if not flow or not flow.get('owner_login'):
-        await event.answer('فرایند اتصال منقضی شده؛ دوباره شروع کن.', alert=True)
-        return
-    expected_message_id = flow.get('message_id')
-    if expected_message_id and getattr(event, 'message_id', None) != expected_message_id:
-        await event.answer('این صفحه‌کلید قدیمی است؛ از آخرین پیام اتصال استفاده کن.', alert=True)
-        return
-    if float(flow.get('expires_at', 0) or 0) < time.time():
-        await owner_login_cleanup(user_id)
-        await show(event, '⌛ زمان ورود تمام شد. برای امنیت، دوباره از پنل شروع کن.', [[Button.inline('🔐 شروع اتصال', data=b'login_start')]])
-        return
-    if flow.get('processing'):
-        await event.answer('درخواست قبلی هنوز در حال انجام است؛ کمی صبر کن.', alert=True)
-        return
-
-    current = str(flow.get('buffer', ''))
-    step = str(flow.get('step', ''))
-    if action_arg.isdigit() and len(action_arg) == 1:
-        max_len = 16 if step == 'owner_login_phone' else 8
-        if len(current) >= max_len:
-            await event.answer(f'حداکثر {max_len} رقم مجاز است.', alert=True)
-            return
-        flow['buffer'] = current + action_arg
-    elif action_arg == 'plus' and step == 'owner_login_phone':
-        if not current:
-            flow['buffer'] = '+'
-        else:
-            await event.answer('علامت + فقط باید در ابتدای شماره باشد.', alert=True)
-            return
-    elif action_arg == 'back':
-        flow['buffer'] = current[:-1]
-    elif action_arg == 'clear':
-        flow['buffer'] = ''
-    elif action_arg == 'cancel':
-        await owner_login_cleanup(user_id)
-        await show(event, 'اتصال لغو شد؛ کد یا شماره‌ای ذخیره نشد.', [[Button.inline('🔐 مدیریت اتصال', data=b'login_info')]])
-        return
-    elif action_arg == 'ok':
-        if step == 'owner_login_phone':
-            phone = str(flow.get('buffer', '')).strip()
-            if not re.fullmatch(r'\+[1-9]\d{7,14}', phone):
-                await event.answer('شماره باید با + و کد کشور باشد؛ نمونه: +491234567890', alert=True)
-                return
-            flow['processing'] = True
-            await event.answer('در حال درخواست کد از تلگرام…')
-            temp = TelegramClient(StringSession(), API_ID, API_HASH)
-            try:
-                await temp.connect()
-                if await temp.is_user_authorized():
-                    await temp.disconnect()
-                    await owner_login_cleanup(user_id)
-                    await show(event, 'این نشست موقت از قبل مجاز بود؛ برای جلوگیری از ساخت نشست دوم، ورود تازه متوقف شد.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
-                    return
-                sent = await temp.send_code_request(phone)
-                OWNER_LOGIN_CLIENT = temp
-                flow['phone'] = phone
-                flow['phone_code_hash'] = sent.phone_code_hash
-                flow['step'] = 'owner_login_code'
-                flow['buffer'] = ''
-                flow['processing'] = False
-                flow['expires_at'] = time.time() + OWNER_LOGIN_TIMEOUT
-                flow['delivery_type'] = type(getattr(sent, 'type', None)).__name__
-                schedule_owner_login_timeout(user_id, flow)
-                text, rows = owner_login_pad_view(flow)
-                await show(event, '📨 درخواست کد فقط یک‌بار ارسال شد. کد تازهٔ تلگرام را وارد کن.\n\n' + text, rows)
-                return
-            except PhoneNumberInvalidError:
-                try: await temp.disconnect()
-                except Exception: pass
-                await owner_login_cleanup(user_id)
-                await show(event, 'شماره پذیرفته نشد. بررسی کن کد کشور و شماره درست باشند و تلاش‌های پیاپی انجام نده.', [[Button.inline('🔄 تلاش دوباره', data=b'login_start')], [Button.inline('لغو', data=b'login_info')]])
-                return
-            except FloodWaitError as exc:
-                try: await temp.disconnect()
-                except Exception: pass
-                await owner_login_cleanup(user_id)
-                seconds = max(1, int(getattr(exc, 'seconds', 0) or 0))
-                await show(event, f'تلگرام درخواست مکث کرده است. تا {seconds} ثانیه تلاش دیگری نکن.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
-                return
-            except Exception as exc:
-                try: await temp.disconnect()
-                except Exception: pass
-                await owner_login_cleanup(user_id)
-                print('[OWNER LOGIN REQUEST ERROR]', type(exc).__name__)
-                await show(event, f'درخواست ورود انجام نشد ({type(exc).__name__}). کمی بعد وضعیت نشست‌ها را بررسی کن.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
-                return
-        elif step == 'owner_login_code':
-            code = str(flow.get('buffer', '')).strip()
-            if not code.isdigit() or not 4 <= len(code) <= 8:
-                await event.answer('کد باید ۴ تا ۸ رقم داشته باشد.', alert=True)
-                return
-            temp = OWNER_LOGIN_CLIENT
-            if temp is None or not temp.is_connected():
-                await owner_login_cleanup(user_id)
-                await show(event, 'اتصال موقت از بین رفته است؛ ورود را دوباره از ابتدا شروع کن.', [[Button.inline('🔐 شروع اتصال', data=b'login_start')]])
-                return
-            flow['processing'] = True
-            await event.answer('کد بررسی می‌شود…')
-            try:
-                await temp.sign_in(phone=flow['phone'], code=code, phone_code_hash=flow['phone_code_hash'])
-                me = await temp.get_me()
-                if int(me.id) != int(OWNER_ID):
-                    await temp.log_out()
-                    await owner_login_cleanup(user_id)
-                    await show(event, 'این شماره با OWNER_ID تنظیم‌شده مطابقت ندارد؛ سشن ذخیره نشد.', [[Button.inline('🔐 شروع دوباره', data=b'login_start')]])
-                    return
-                await save_owner_session(temp)
-                old = owner_client
-                owner_client = temp
-                OWNER_LOGIN_CLIENT = None
-                STATE['owner_session_disabled'] = False
-                STATE['owner_session_use_file'] = True
-                save_state()
-                FLOWS.pop(int(user_id), None)
-                timer = OWNER_LOGIN_TIMER_TASK
-                OWNER_LOGIN_TIMER_TASK = None
-                if timer is not None and not timer.done(): timer.cancel()
-                if old is not None and old is not temp:
-                    try: await old.disconnect()
-                    except Exception: pass
-                if piu_config().get('enabled') and piu_config().get('chat_id'):
-                    piu_start_tasks()
-                await show(event, '✅ <b>سشن مالک با موفقیت متصل شد.</b>\nسشن به‌صورت رمزنگاری‌شده در فضای پایدار برنامه ذخیره شد؛ کد ورود در فایل یا گزارش ذخیره نشد.', [[Button.inline('🔄 بررسی اتصال', data=b'login_info')], [Button.inline('⬅️ منوی اصلی', data=b'menu')]])
-                return
-            except SessionPasswordNeededError:
-                await owner_login_cleanup(user_id)
-                await show(event, 'تلگرام رمز دومرحله‌ای درخواست کرده است. چون این ورود از پنل فعلی فقط کد عددی می‌پذیرد، برای امنیت متوقف شد؛ هیچ رمزی در ربات درخواست یا ذخیره نمی‌شود.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
-                return
-            except PhoneCodeInvalidError:
-                flow['buffer'] = ''
-                flow['processing'] = False
-                flow['invalid_tries'] = int(flow.get('invalid_tries', 0)) + 1
-                if flow['invalid_tries'] >= 2:
-                    await owner_login_cleanup(user_id)
-                    await show(event, 'کد دو بار پذیرفته نشد؛ برای جلوگیری از محدودیت، این تلاش بسته شد. کد قدیمی را دوباره استفاده نکن.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
-                    return
-                text, rows = owner_login_pad_view(flow)
-                await show(event, 'کد پذیرفته نشد. کد را از همان پیام تازهٔ تلگرام بررسی کن؛ یک تلاش دیگر باقی مانده است.\n\n' + text, rows)
-                return
-            except PhoneCodeExpiredError:
-                await owner_login_cleanup(user_id)
-                await show(event, 'کد ورود منقضی شده است. این تلاش بسته شد؛ درخواست کدهای پشت‌سرهم نفرست.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
-                return
-            except FloodWaitError as exc:
-                seconds = max(1, int(getattr(exc, 'seconds', 0) or 0))
-                await owner_login_cleanup(user_id)
-                await show(event, f'تلگرام درخواست مکث کرده است. تا {seconds} ثانیه ورود دیگری انجام نده.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
-                return
-            except Exception as exc:
-                await owner_login_cleanup(user_id)
-                print('[OWNER LOGIN SIGNIN ERROR]', type(exc).__name__)
-                await show(event, f'ورود کامل نشد ({type(exc).__name__}). هیچ کدی در گزارش ثبت نشده است.', [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')]])
-                return
-        else:
-            await event.answer('مرحلهٔ ورود معتبر نیست؛ دوباره شروع کن.', alert=True)
-            return
-    else:
-        await event.answer('دکمه نامعتبر است.', alert=True)
-        return
-
-    text, rows = owner_login_pad_view(flow)
-    await show(event, text, rows)
-
-
-def numeric_pad_view(flow):
-    """Render an inline numeric keypad; digits appear in this bot message."""
-    step = str(flow.get('step', ''))
-    prompts = {
-        'piu_interval': 'فاصله خزانه Piu Piu را انتخاب کن؛ ۵ تا ۱۴۴۰ دقیقه.',
-        'dest_interval': 'فاصله انتشار Proxy/Config برای این مقصد؛ ۵ تا ۱۴۴۰ دقیقه.',
-        'dest_status_interval': 'فاصله گزارش سلامت برای این مقصد؛ ۵ تا ۱۴۴۰ دقیقه.',
+def default_state():
+    return {
+        "admins": [],
+        "global_off": False,
+        "max_accounts": MAX_ACCOUNTS,
+        "users": {},
+        "codes": {},
+        "invite_codes": {},
+        "invites": {},
+        "support_tickets": {},
+        "admin_permissions": {},
+        "invite_settings": {"inviter_days": 2, "invitee_days": 1},
+        "requests": {},
+        "piu_piu": {
+            "enabled": False,
+            "chat_id": None,
+            "chat_title": "",
+            "treasury_interval_minutes": 60,
+            "last_dungeon": 0,
+            "last_treasury": 0,
+            "last_error": "",
+        },
+        "shop": {
+            "enabled": True,
+            "card": "",
+            "holder": "",
+            "plans": {},
+            "orders": {},
+        },
+        "servicewatch": {},
+        "proxyhunter": {},
+        "proxy_finder": {},
+        "v2ray_finder": {},
     }
-    value = str(flow.get('buffer', ''))
-    shown = html.escape(value) if value else '—'
+
+
+
+STATE = default_state()
+PROXYHUNTER = None  # ServiceWatch؛ فقط برای OWNER_ID ثابت راه‌اندازی می‌شود.
+BOT_USER_ID = None
+
+
+def get_max_accounts():
+    try:
+        return max(1, min(500, int(STATE.get("max_accounts", MAX_ACCOUNTS))))
+    except (TypeError, ValueError):
+        return MAX_ACCOUNTS
+
+
+flows = {}  # شناسه‌ی کاربر ربات -> وضعیت مرحله‌ی فعلی او
+
+
+def load_bot_state():
+
+    # Keep the STATE dictionary identity stable. Background workers and the
+    # ServiceWatch/ProxyFinder engines keep references to this object; replacing
+    # it during restore would leave those workers reading stale pre-restore data.
+    STATE.clear()
+    STATE.update(default_state())
+
+    try:
+
+        if STATE_FILE.exists():
+
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+
+            if isinstance(data, dict):
+
+                # Load only keys supported by this standalone build. Unknown legacy sections
+                # are ignored, so removed game modules cannot be revived from an old backup.
+                allowed_keys = set(default_state())
+                STATE.update({key: value for key, value in data.items() if key in allowed_keys})
+                STATE.setdefault("users", {})
+                STATE.setdefault("piu_piu", default_state()["piu_piu"].copy())
+                STATE.setdefault("shop", default_state()["shop"].copy())
+                STATE.setdefault("invite_settings", {"inviter_days": INVITE_INVITER_DAYS, "invitee_days": INVITE_JOINER_DAYS})
+                STATE.setdefault("admin_permissions", {})
+                STATE.setdefault("support_tickets", {})
+                STATE.setdefault("max_accounts", MAX_ACCOUNTS)
+
+    except Exception as error:
+
+        print("[STATE LOAD ERROR]", repr(error))
+
+
+
+
+def save_bot_state():
+
+    temporary = STATE_FILE.with_suffix(".tmp")
+
+    temporary.write_text(
+        json.dumps(STATE, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+
+    temporary.replace(STATE_FILE)
+
+
+# ---------------------------------------------------------
+# SESSION ENCRYPTION
+# ---------------------------------------------------------
+
+def save_session_string(account_id, value):
+
+    folder = ACCOUNTS_DIR / account_id
+    folder.mkdir(parents=True, exist_ok=True)
+
+    path = folder / "session.enc"
+    temporary = path.with_suffix(".tmp")
+
+    temporary.write_bytes(FERNET.encrypt(value.encode("utf-8")))
+    temporary.replace(path)
+
+
+async def load_session_string(account_id):
+
+    folder = ACCOUNTS_DIR / account_id
+    encrypted = folder / "session.enc"
+
+    if encrypted.exists():
+
+        return FERNET.decrypt(encrypted.read_bytes()).decode("utf-8")
+
+    # Session قدیمی (SQLite) -> تبدیل به نسخه‌ی رمزنگاری‌شده
+    legacy = folder / "session.session"
+
+    if not legacy.exists():
+        return ""
+
+    old_client = TelegramClient(str(folder / "session"), API_ID, API_HASH)
+
+    try:
+
+        await old_client.connect()
+
+        if not await old_client.is_user_authorized():
+            return ""
+
+        value = StringSession.save(old_client.session)
+
+    finally:
+
+        await old_client.disconnect()
+
+    save_session_string(account_id, value)
+
+    for suffix in ("session.session", "session.session-journal"):
+
+        try:
+            (folder / suffix).unlink()
+        except FileNotFoundError:
+            pass
+
+    print(f"[SESSION] {account_id}: legacy session encrypted")
+
+    return value
+
+
+# ---------------------------------------------------------
+# ROLES / USERS
+# ---------------------------------------------------------
+
+# حالت تست عمداً فقط در حافظه نگهداری می‌شود؛ با ری‌استارت ربات خاموش می‌شود.
+# این حالت نقش مدیریتی را برای همان کاربر موقتاً به کاربر عادی تبدیل می‌کند.
+TEST_MODE_USERS = set()
+
+
+def role_of(user_id):
+
+    user_id = int(user_id)
+
+    if user_id in TEST_MODE_USERS:
+        return "user"
+
+    if user_id == OWNER_ID:
+        return "owner"
+
+    if user_id in [int(x) for x in STATE.get("admins", [])]:
+        permissions = STATE.setdefault("admin_permissions", {}).get(str(user_id), {})
+        if bool(permissions.get("owner_full", False)):
+            return "owner"
+        return "admin"
+
+    return "user"
+
+
+def get_user(user_id):
+    key = str(int(user_id))
+    if key not in STATE["users"]:
+        STATE["users"][key] = {
+            "name": "", "username": "", "trial_used": False,
+            "entitled_days": 0, "joined": int(time.time()),
+            "invite_used": False, "invite_last_created": 0,
+            "invite_code": None, "invited_by": None,
+            "invite_code_used": None, "invite_record_id": None,
+            "panel_mode": "normal",
+        }
+    user = STATE["users"][key]
+    user.setdefault("invite_used", False)
+    user.setdefault("invite_last_created", 0)
+    user.setdefault("invite_code", None)
+    user.setdefault("invited_by", None)
+    user.setdefault("invite_code_used", None)
+    user.setdefault("invite_record_id", None)
+    if user.get("panel_mode") not in ("normal", "test"):
+        user["panel_mode"] = "normal"
+    return user
+
+
+
+async def touch_user(event):
+
+    try:
+
+        sender = await event.get_sender()
+
+        user = get_user(event.sender_id)
+
+        name = getattr(sender, "first_name", "") or ""
+        username = getattr(sender, "username", "") or ""
+
+        if user.get("name") != name or user.get("username") != username:
+
+            user["name"] = name
+            user["username"] = username
+
+        save_bot_state()
+
+    except Exception as error:
+
+        print("[TOUCH USER ERROR]", repr(error))
+
+
+def user_label(user_id):
+
+    user = STATE["users"].get(str(user_id), {})
+
+    name = user.get("name") or str(user_id)
+    username = user.get("username")
+
+    return f"{name} (@{username})" if username else f"{name} [{user_id}]"
+
+
+def invite_store():
+
+    STATE.setdefault("invite_codes", {})
+    STATE.setdefault("invites", {})
+    return STATE["invite_codes"], STATE["invites"]
+
+
+INVITE_CREATE_INTERVAL = 14 * 86400
+INVITE_MAX_USES = 3
+INVITE_INVITER_DAYS = 2
+INVITE_JOINER_DAYS = 1
+INVITE_ACTIVITY_WINDOW = 7 * 86400
+
+
+def create_user_invite_code(user_id):
+
+    codes, _ = invite_store()
+    user = get_user(user_id)
+    now = int(time.time())
+    last_created = int(user.get("invite_last_created", 0) or 0)
+
+    if last_created and now - last_created < INVITE_CREATE_INTERVAL:
+        current = user.get("invite_code")
+        if current and current in codes:
+            return current, max(0, INVITE_CREATE_INTERVAL - (now - last_created))
+        return None, max(0, INVITE_CREATE_INTERVAL - (now - last_created))
+
+    code = make_code()
+    while code in codes or code in STATE.get("codes", {}):
+        code = make_code()
+
+    codes[code] = {
+        "owner": int(user_id),
+        "created": now,
+        "uses": 0,
+        "used_by": []
+    }
+    user["invite_last_created"] = now
+    user["invite_code"] = code
+    save_bot_state()
+    return code, 0
+
+
+def validate_invite_code(user_id, raw_code):
+
+    codes, _ = invite_store()
+    code = normalize_code(raw_code)
+    found = next((key for key in codes if normalize_code(key) == code), None)
+    if not found:
+        return None, "❌ این کد دعوت معتبر نیست."
+
+    info = codes[found]
+    inviter = int(info.get("owner", 0))
+    used_by = info.setdefault("used_by", [])
+
+    if inviter == int(user_id):
+        return None, "❌ نمی‌توانی کد دعوت خودت را وارد کنی."
+    if get_user(user_id).get("invite_used"):
+        return None, "❌ قبلاً از سیستم دعوت استفاده کرده‌ای."
+    if int(info.get("uses", len(used_by))) >= INVITE_MAX_USES:
+        return None, "❌ ظرفیت استفاده از این کد تکمیل شده است."
+    if int(user_id) in [int(x) for x in used_by]:
+        return None, "❌ این کد را قبلاً وارد کرده‌ای."
+
+    return found, None
+
+
+def add_days_to_user_or_account(user_id, days, preferred_account_id=None):
+
+    """Award days to an authorized account, or keep them as activatable credit."""
+    days = int(days)
+    if days <= 0:
+        return
+
+    account_id = preferred_account_id or find_user_account(user_id)
+    if account_id and account_id in accounts_meta:
+        account = accounts.get(account_id)
+        if account is not None and account.authorized:
+            apply_grant(account_id, days)
+            return
+
+    user = get_user(user_id)
+    user["entitled_days"] = int(user.get("entitled_days", 0)) + days
+    save_bot_state()
+
+
+async def complete_invitation(invitee_id, invite_code, invitee_account_id):
+
+    """Consume a referral once, then award both parties after account connection."""
+    codes, invites = invite_store()
+    code_key, error = validate_invite_code(invitee_id, invite_code)
+    if error:
+        raise ValueError(error)
+
+    info = codes[code_key]
+    inviter_id = int(info["owner"])
+    invitee_id = int(invitee_id)
+    invite_id = new_numeric_id(invites)
+    now = int(time.time())
+
+    info.setdefault("used_by", []).append(invitee_id)
+    info["uses"] = len(info["used_by"])
+    info["last_used"] = now
+
+    invite_settings = STATE.setdefault("invite_settings", {"inviter_days": INVITE_INVITER_DAYS, "invitee_days": INVITE_JOINER_DAYS})
+    inviter_days = int(invite_settings.get("inviter_days", INVITE_INVITER_DAYS))
+    invitee_days = int(invite_settings.get("invitee_days", INVITE_JOINER_DAYS))
+
+    # Award the invitee on the newly connected account.
+    add_days_to_user_or_account(invitee_id, invitee_days, invitee_account_id)
+    # Record whether the inviter's reward became account time or an activatable credit,
+    # so an invalid referral can revoke the correct balance later.
+    inviter_account_id = find_user_account(inviter_id)
+    inviter_account = accounts.get(inviter_account_id) if inviter_account_id else None
+    inviter_reward_account_id = (
+        inviter_account_id if inviter_account_id and inviter_account is not None and inviter_account.authorized else None
+    )
+    add_days_to_user_or_account(inviter_id, inviter_days)
+
+    invites[invite_id] = {
+        "id": invite_id,
+        "code": code_key,
+        "inviter_id": inviter_id,
+        "invitee_id": invitee_id,
+        "invitee_account_id": invitee_account_id,
+        "created": now,
+        "connected_at": now,
+        "inviter_bonus_days": inviter_days,
+        "invitee_bonus_days": invitee_days,
+        "inviter_reward_account_id": inviter_reward_account_id,
+        "inviter_reward_was_credit": inviter_reward_account_id is None,
+        "last_activity_at": 0,
+        "activity_count": 0,
+        "activity_days": [],
+        "active": False,
+        "inactivity_reported": False,
+        "review_status": "watching",
+        "reward_revoked": False
+    }
+
+    invitee_user = get_user(invitee_id)
+    invitee_user["invite_used"] = True
+    invitee_user["invited_by"] = inviter_id
+    invitee_user["invite_code_used"] = code_key
+    invitee_user["invite_record_id"] = invite_id
+    save_bot_state()
+
+    await notify(
+        inviter_id,
+        f"🎉 دعوتت با موفقیت ثبت شد!\nکاربر: {user_label(invitee_id)}\n"
+        f"🎁 {inviter_days} روز اشتراک اضافه شد.\n"
+        f"تعداد استفاده از کدت: {info['uses']}/{INVITE_MAX_USES}"
+    )
+    await notify(
+        invitee_id,
+        f"✅ کد دعوت پذیرفته شد و سلف متصل شد.\n🎁 {invitee_days} روز اشتراک اضافه دریافت کردی."
+    )
+    await notify(
+        OWNER_ID,
+        f"🆕 دعوت جدید ثبت شد (#{invite_id})\n"
+        f"دعوت‌کننده: {user_label(inviter_id)} [{inviter_id}]\n"
+        f"دعوت‌شونده: {user_label(invitee_id)} [{invitee_id}]\n"
+        f"کد: {code_key}\nوضعیت فعالیت: در انتظار استفاده واقعی از سلف"
+    )
+    return invitee_days
+
+
+
+
+ADMIN_PERMISSION_LABELS = {
+    "accounts": "📋 مشاهده و مدیریت اکانت‌ها",
+    "codes": "🎟 ساخت و مدیریت کدهای ویژه",
+    "broadcast": "📢 پیام همگانی",
+    "invites": "👥 بررسی دعوت‌ها و اعتبارسنجی",
+    "support": "📨 پشتیبانی و گفت‌وگو با کاربران"
+}
+
+
+def admin_has_permission(user_id, permission):
+
+    user_id = int(user_id)
+
+    # در حالت تست، حتی مالک و ادمین هم از نظر دسترسی مانند کاربر عادی هستند.
+    if user_id in TEST_MODE_USERS:
+        return False
+    if user_id == OWNER_ID:
+        return True
+    if user_id not in [int(x) for x in STATE.get("admins", [])]:
+        return False
+
+    configured = STATE.setdefault("admin_permissions", {}).get(str(user_id))
+    # ادمین‌های قدیمی تنظیمات قبلی خود را حفظ می‌کنند؛ اما Full Owner به‌صورت پیش‌فرض خاموش است.
+    if configured is None:
+        return permission in ADMIN_PERMISSION_LABELS
+
+    if bool(configured.get("owner_full", False)):
+        return True
+    if permission == "owner_full":
+        return False
+    return bool(configured.get(permission, False))
+
+
+def admin_permissions_panel(admin_id):
+
+    permissions = STATE.setdefault("admin_permissions", {}).get(str(admin_id))
+    if permissions is None:
+        permissions = {key: True for key in ADMIN_PERMISSION_LABELS}
+        permissions["owner_full"] = False
+
+    full_owner = bool(permissions.get("owner_full", False))
+    lines = [
+        "👮 مدیریت دسترسی ادمین",
+        "━━━━━━━━━━━━━━━━━━",
+        f"کاربر: {user_label(admin_id)}",
+        f"دسترسی کامل مالک: {'✅ فعال' if full_owner else '⛔ غیرفعال'}",
+        "",
+        "با فعال‌کردن دسترسی کامل مالک، تمام امکانات پنل مالک در اختیار این ادمین قرار می‌گیرد.",
+        "این گزینه مستقل است و با «فعال‌سازی همه دسترسی‌های معمول» تغییر نمی‌کند.",
+        "",
+        "دسترسی‌های جداگانه:"
+    ]
+    rows = [[Button.inline(
+        f"{'👑 لغو دسترسی کامل مالک' if full_owner else '👑 اعطای دسترسی کامل مالک'}",
+        data=f"admfull:{admin_id}".encode()
+    )]]
+
+    for key, label in ADMIN_PERMISSION_LABELS.items():
+        enabled = bool(permissions.get(key, False))
+        lines.append(f"{'✅' if enabled else '⛔'} {label}")
+        rows.append([Button.inline(
+            f"{'🟢 فعال' if enabled else '⚪ غیرفعال'} | {label}",
+            data=f"admperm:{admin_id}:{key}".encode()
+        )])
+
+    rows.append([Button.inline("⬅️ بازگشت به مدیریت ادمین‌ها", data=b"admins")])
+    return "\n".join(lines), rows
+
+
+def users_panel():
+
+    users = list(STATE.get("users", {}).items())[-25:]
+    lines = ["👥 کاربران ربات", "━━━━━━━━━━━━━━━━━━"]
+    rows = []
+    if not users:
+        lines.append("هنوز کاربری ثبت نشده است.")
+    for uid, user in reversed(users):
+        lines.append(f"• {user.get('name') or uid} | {uid}")
+        rows.append([Button.inline(
+            f"🔎 {user.get('name') or uid} ({uid})",
+            data=f"userdet:{uid}".encode()
+        )])
+    rows.append(back_button())
+    return "\n".join(lines), rows
+
+
+def user_detail_panel(user_id):
+    user = get_user(int(user_id))
+    inviter = user.get("invited_by")
+    invite_text = f"دعوت‌کننده: {user_label(inviter)} [{inviter}]" if inviter else "ثبت‌نام مستقیم / بدون کد دعوت"
+    ticket_count = sum(1 for item in STATE.get("support_tickets", {}).values()
+                       if int(item.get("user_id", 0)) == int(user_id))
+    account_id = find_user_account(int(user_id))
+    username = f"@{user.get('username')}" if user.get("username") else "—"
+    mode = user.get("panel_mode", "normal")
     text = (
-        '🔢 <b>صفحه‌کلید عددی</b>\n━━━━━━━━━━━━━━━━━━\n'
-        + prompts.get(step, 'عدد را وارد کن.')
-        + f'\n\n<b>مقدار انتخاب‌شده:</b> <code>{shown}</code>'
-        + '\n\nبا لمس هر رقم، همان رقم به مقدار بالا اضافه می‌شود.'
+        "👤 اطلاعات کاربر\n━━━━━━━━━━━━━━━━━━\n"
+        f"نام: {user.get('name') or '—'}\n"
+        f"شناسه: {user_id}\n"
+        f"یوزرنیم: {username}\n"
+        f"{invite_text}\n"
+        f"کد دعوت استفاده‌شده: {user.get('invite_code_used') or '—'}\n"
+        f"تعداد تیکت‌ها: {ticket_count}\n"
+        f"اکانت متصل: {accounts_meta.get(account_id, {}).get('name', account_id) if account_id else 'ندارد'}\n"
+        f"اعتبار آماده فعال‌سازی: {int(user.get('entitled_days', 0))} روز\n"
+        f"حالت پنل: {'🧪 تست' if mode == 'test' else '👤 عادی'}"
+    )
+    rows = []
+    if role_of(int(user_id)) == "user":
+        label = "👤 انتقال به پنل عادی" if mode == "test" else "🧪 انتقال به پنل تست"
+        rows.append([Button.inline(label, data=f"user_mode:{int(user_id)}".encode())])
+    if account_id:
+        rows.append([Button.inline("⚙️ مشاهده اکانت", data=f"acc:{account_id}".encode())])
+    rows.append([Button.inline("⬅️ بازگشت به کاربران", data=b"users")])
+    return text, [row for row in rows if row]
+
+
+
+def support_store():
+
+    STATE.setdefault("support_tickets", {})
+    return STATE["support_tickets"]
+
+
+def support_list_panel():
+
+    tickets = list(support_store().values())[-20:]
+    lines = ["📨 صندوق باگ‌ها و پیشنهادها", "━━━━━━━━━━━━━━━━━━"]
+    rows = [[Button.inline("💬 باز کردن پیام‌رسان وب", data=b"supportapp")]]
+    if not tickets:
+        lines.append("تیکتی ثبت نشده است.")
+    for item in reversed(tickets):
+        status = "🟢 باز" if item.get("status", "open") == "open" else "⚫ بسته"
+        lines.append(f"#{item['id']} | {item.get('kind_label', 'پیام')} | {user_label(item['user_id'])} | {status}")
+        rows.append([Button.inline(
+            f"#{item['id']} • {item.get('kind_label', 'پیام')} • {item.get('user_id')}",
+            data=f"ticket:{item['id']}".encode()
+        )])
+    rows.append(back_button())
+    return "\n".join(lines), rows
+
+
+def support_ticket_panel(ticket_id):
+
+    item = support_store().get(str(ticket_id))
+    if not item:
+        return "این گفت‌وگو پیدا نشد.", [back_button(b"supportlist")]
+    history = item.get("messages", [])[-8:]
+    lines = [
+        f"💬 گفت‌وگوی #{ticket_id}",
+        f"{item.get('kind_label', 'پیام')}  •  {user_label(item['user_id'])}",
+        f"وضعیت: {'🟢 باز' if item.get('status', 'open') == 'open' else '⚫ بسته'}",
+        "━━━━━━━━━━━━━━━━━━"
+    ]
+    for msg in history:
+        sender = "👤 کاربر" if msg.get("from") == "user" else "🛟 پشتیبانی"
+        stamp = datetime.fromtimestamp(int(msg.get("time", 0) or 0)).strftime("%H:%M") if msg.get("time") else ""
+        preview = msg.get("text") or ""
+        attachments = msg.get("attachments") or []
+        if attachments:
+            preview += ("\n" if preview else "") + "📎 " + "، ".join(a.get("name", "فایل") for a in attachments)
+        elif msg.get("media") and not attachments:
+            preview += ("\n" if preview else "") + "📎 رسانه"
+        lines.extend([f"{sender}  ·  {stamp}", f"❝ {preview[:350] or 'پیام رسانه‌ای'} ❞", "────────────"])
+    rows = [[Button.inline("✍️ پاسخ / ادامه گفت‌وگو", data=f"ticketreply:{ticket_id}".encode())]]
+    if item.get("status", "open") == "open":
+        rows.append([Button.inline("🔒 بستن گفت‌وگو", data=f"ticketclose:{ticket_id}".encode())])
+    rows.append([Button.inline("⬅️ صندوق پشتیبانی", data=b"supportlist")])
+    return "\n".join(lines), rows
+
+
+
+async def persist_support_telegram_media(message):
+    """ذخیره نسخه قابل نمایش رسانه‌های ارسال‌شده از خود تلگرام برای تاریخچه مینی‌اپ."""
+    if not getattr(message, "media", None):
+        return []
+    try:
+        payload = await message.download_media(file=bytes)
+        if not payload:
+            return []
+        file_obj = getattr(message, "file", None)
+        original = getattr(file_obj, "name", None) or "telegram-media"
+        mime = getattr(file_obj, "mime_type", None) or mimetypes.guess_type(original)[0] or "application/octet-stream"
+        suffix = Path(original).suffix[:12]
+        file_id = uuid.uuid4().hex
+        path = SUPPORT_MEDIA_DIR / f"{file_id}{suffix}"
+        path.write_bytes(payload)
+        return [{"id": file_id, "name": original, "mime": mime, "size": len(payload), "path": str(path)}]
+    except Exception as error:
+        print("[SUPPORT MEDIA SAVE ERROR]", repr(error))
+        return []
+
+
+async def relay_ticket_message(event, target_id, header=""):
+
+    message = event.message
+    body = (message.message or "").strip()
+    caption = (header + ("\n" if header and body else "") + body).strip()
+    if message.media:
+        try:
+            payload = await message.download_media(file=bytes)
+            if payload:
+                document = getattr(message, "document", None)
+                attributes = getattr(document, "attributes", None) if document else None
+                mime_type = getattr(document, "mime_type", None) if document else None
+                await bot.send_file(
+                    int(target_id), payload,
+                    caption=caption or None,
+                    attributes=attributes,
+                    mime_type=mime_type,
+                    force_document=False
+                )
+                return
+        except Exception as error:
+            print("[TICKET MEDIA RELAY ERROR]", repr(error))
+        try:
+            await message.forward_to(int(target_id))
+            return
+        except Exception as error:
+            print("[TICKET FORWARD ERROR]", repr(error))
+            await bot.send_message(int(target_id), caption or "⚠️ دریافت رسانه ناموفق بود.")
+            return
+    await bot.send_message(int(target_id), caption or "[پیام خالی]")
+
+
+
+# =========================================================
+# SUPPORT MINI APP API (Telegram WebApp + aiohttp)
+# =========================================================
+
+def verify_webapp_init_data(init_data):
+    """اعتبارسنجی امن initData تلگرام؛ هرگز به user_id ارسالی کلاینت اعتماد نمی‌کنیم."""
+    if not init_data or len(init_data) > 8192:
+        return None
+    try:
+        pairs = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+        received_hash = pairs.pop("hash", "")
+        auth_date = int(pairs.get("auth_date", "0"))
+        if not received_hash or abs(int(time.time()) - auth_date) > 86400:
+            return None
+        data_check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        expected = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, received_hash):
+            return None
+        user = json.loads(pairs.get("user", "{}"))
+        if not user.get("id"):
+            return None
+        return user
+    except Exception:
+        return None
+
+
+def webapp_user(request):
+    auth = request.headers.get("Authorization", "")
+    raw = auth[4:].strip() if auth.lower().startswith("tma ") else request.headers.get("X-Telegram-Init-Data", "")
+    user = verify_webapp_init_data(raw)
+    if not user:
+        raise web.HTTPUnauthorized(text="Telegram session invalid or expired")
+    return user
+
+
+def webapp_is_staff(user_id):
+    return admin_has_permission(int(user_id), "support")
+
+
+def webapp_message_view(ticket_id, msg):
+    media = msg.get("attachments") or []
+    return {
+        "id": msg.get("id", ""),
+        "from": msg.get("from", "user"),
+        "sender_id": int(msg.get("sender_id", 0) or 0),
+        "text": msg.get("text", ""),
+        "time": int(msg.get("time", 0) or 0),
+        "attachments": [
+            {"id": a.get("id"), "name": a.get("name", "file"), "mime": a.get("mime", "application/octet-stream"),
+             "size": int(a.get("size", 0)), "url": f"/api/media/{ticket_id}/{a.get('id')}"}
+            for a in media if a.get("id")
+        ]
+    }
+
+
+async def support_api_me(request):
+    user = webapp_user(request)
+    uid = int(user["id"])
+    await touch_user_id(uid, user)
+    return web.json_response({"id": uid, "name": user.get("first_name", "کاربر"), "username": user.get("username", ""), "staff": webapp_is_staff(uid)})
+
+
+async def touch_user_id(uid, tg_user):
+    users = STATE.setdefault("users", {})
+    item = users.setdefault(str(uid), {})
+    full_name = " ".join(x for x in [tg_user.get("first_name", ""), tg_user.get("last_name", "")] if x).strip()
+    item["name"] = full_name or item.get("name") or str(uid)
+    if tg_user.get("username"):
+        item["username"] = tg_user["username"]
+    save_bot_state()
+
+
+async def support_api_tickets(request):
+    user = webapp_user(request)
+    uid = int(user["id"])
+    staff = webapp_is_staff(uid)
+    result = []
+    tickets = support_store()
+    for item in tickets.values():
+        if not staff and int(item.get("user_id", 0)) != uid:
+            continue
+        msgs = item.get("messages", [])
+        last = msgs[-1] if msgs else {}
+        result.append({"id": str(item.get("id")), "kind": item.get("kind_label", "گفت‌وگو"),
+                       "status": item.get("status", "open"), "created": int(item.get("created", 0)),
+                       "user": user_label(item.get("user_id", 0)),
+                       "last": (last.get("text") or ("📎 فایل پیوست" if last.get("attachments") or last.get("media") else "گفت‌وگو آغاز شد"))[:120],
+                       "last_time": int(last.get("time", 0) or item.get("created", 0))})
+    result.sort(key=lambda x: x["last_time"], reverse=True)
+    return web.json_response({"tickets": result})
+
+
+async def support_api_create_ticket(request):
+    user = webapp_user(request)
+    uid = int(user["id"])
+    data = await request.json()
+    kind = "suggestion" if data.get("kind") == "suggestion" else "bug"
+    label = "پیشنهاد بروزرسانی" if kind == "suggestion" else "گزارش باگ"
+    tickets = support_store()
+    ticket_id = new_numeric_id(tickets)
+    item = {"id": ticket_id, "user_id": uid, "kind": kind, "kind_label": label,
+            "status": "open", "created": int(time.time()), "messages": []}
+    tickets[ticket_id] = item
+    save_bot_state()
+    return web.json_response({"id": ticket_id, "status": "open"}, status=201)
+
+
+async def support_api_messages(request):
+    user = webapp_user(request)
+    uid = int(user["id"])
+    ticket_id = request.match_info["ticket_id"]
+    item = support_store().get(ticket_id)
+    if not item:
+        raise web.HTTPNotFound(text="Conversation not found")
+    if int(item.get("user_id", 0)) != uid and not webapp_is_staff(uid):
+        raise web.HTTPForbidden(text="Access denied")
+    return web.json_response({"ticket": {"id": ticket_id, "kind": item.get("kind_label", "گفت‌وگو"), "status": item.get("status", "open")},
+                              "messages": [webapp_message_view(ticket_id, m) for m in item.get("messages", [])]})
+
+
+async def support_api_send_message(request):
+    user = webapp_user(request)
+    uid = int(user["id"])
+    ticket_id = request.match_info["ticket_id"]
+    item = support_store().get(ticket_id)
+    if not item:
+        raise web.HTTPNotFound(text="Conversation not found")
+    staff = webapp_is_staff(uid)
+    if int(item.get("user_id", 0)) != uid and not staff:
+        raise web.HTTPForbidden(text="Access denied")
+    if item.get("status", "open") != "open":
+        raise web.HTTPConflict(text="Conversation is closed")
+
+    reader = await request.multipart()
+    body = ""
+    attachments = []
+    total_upload_bytes = 0
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if part.name == "text":
+            body = (await part.text()).strip()[:4000]
+        elif part.name == "file":
+            original = Path(part.filename or "attachment").name[:160]
+            data = await part.read(decode=False)
+            if not data:
+                continue
+            if len(data) > SUPPORT_MAX_UPLOAD:
+                raise web.HTTPRequestEntityTooLarge(max_size=SUPPORT_MAX_UPLOAD, actual_size=len(data))
+            total_upload_bytes += len(data)
+            if total_upload_bytes > SUPPORT_MAX_UPLOAD * 2 or len(attachments) >= 10:
+                raise web.HTTPRequestEntityTooLarge(max_size=SUPPORT_MAX_UPLOAD * 2, actual_size=total_upload_bytes)
+            file_id = uuid.uuid4().hex
+            suffix = Path(original).suffix[:12]
+            path = SUPPORT_MEDIA_DIR / f"{file_id}{suffix}"
+            path.write_bytes(data)
+            attachments.append({"id": file_id, "name": original, "mime": part.headers.get("Content-Type") or mimetypes.guess_type(original)[0] or "application/octet-stream", "size": len(data), "path": str(path)})
+    if not body and not attachments:
+        raise web.HTTPBadRequest(text="Empty message")
+
+    msg = {"id": uuid.uuid4().hex, "from": "staff" if staff else "user", "sender_id": uid,
+           "text": body, "attachments": attachments, "media": bool(attachments), "time": int(time.time())}
+    item.setdefault("messages", []).append(msg)
+    save_bot_state()
+
+    if staff:
+        target = int(item["user_id"])
+        try:
+            await bot.send_message(target, f"💬 پاسخ تازه پشتیبانی — گفت‌وگوی #{ticket_id}\n{body}" if body else f"💬 فایل تازه از پشتیبانی — گفت‌وگوی #{ticket_id}")
+            for a in attachments:
+                await bot.send_file(target, a["path"], caption=a["name"])
+        except Exception as e:
+            print("[WEB SUPPORT USER NOTIFY ERROR]", repr(e))
+    else:
+        staff_targets = set([OWNER_ID] + [int(x) for x in STATE.get("admins", []) if admin_has_permission(int(x), "support")])
+        for target in staff_targets:
+            try:
+                await bot.send_message(target, f"📨 پیام تازه در گفت‌وگوی #{ticket_id} از {user_label(uid)}\n{body or '📎 فایل پیوست'}",
+                    buttons=[[Button.inline("باز کردن گفت‌وگو", data=f"ticket:{ticket_id}".encode())]])
+                for a in attachments:
+                    await bot.send_file(target, a["path"], caption=a["name"])
+            except Exception as e:
+                print("[WEB SUPPORT STAFF NOTIFY ERROR]", repr(e))
+    return web.json_response({"message": webapp_message_view(ticket_id, msg)}, status=201)
+
+
+async def support_api_media(request):
+    user = webapp_user(request)
+    uid = int(user["id"])
+    ticket_id = request.match_info["ticket_id"]
+    file_id = request.match_info["file_id"]
+    item = support_store().get(ticket_id)
+    if not item or (int(item.get("user_id", 0)) != uid and not webapp_is_staff(uid)):
+        raise web.HTTPForbidden(text="Access denied")
+    for msg in item.get("messages", []):
+        for a in msg.get("attachments", []):
+            if a.get("id") == file_id:
+                path = Path(a.get("path", ""))
+                if not path.is_file():
+                    raise web.HTTPNotFound(text="File missing")
+                mime = a.get("mime", "application/octet-stream")
+                inline = mime in ("image/jpeg", "image/png", "image/gif", "image/webp", "image/avif") or mime.startswith(("audio/", "video/"))
+                original_name = next((x.get("name") for m in item.get("messages", []) for x in m.get("attachments", []) if x.get("id") == file_id), path.name)
+                disposition = "inline" if inline else "attachment"
+                safe_name = urllib.parse.quote(str(original_name or path.name))
+                return web.FileResponse(path, headers={"Content-Type": mime,
+                    "Content-Disposition": f"{disposition}; filename*=UTF-8''{safe_name}",
+                    "X-Content-Type-Options": "nosniff"})
+    raise web.HTTPNotFound(text="File not found")
+
+
+async def support_webapp_page(request):
+    return web.FileResponse(Path(__file__).parent / "webapp" / "index.html")
+
+
+async def start_support_web_server():
+    app = web.Application(client_max_size=SUPPORT_MAX_UPLOAD * 2 + 1024 * 1024)
+    app.router.add_get("/", support_webapp_page)
+    app.router.add_get("/api/me", support_api_me)
+    app.router.add_get("/api/tickets", support_api_tickets)
+    app.router.add_post("/api/tickets", support_api_create_ticket)
+    app.router.add_get("/api/tickets/{ticket_id}", support_api_messages)
+    app.router.add_post("/api/tickets/{ticket_id}/messages", support_api_send_message)
+    app.router.add_get("/api/media/{ticket_id}/{file_id}", support_api_media)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    port = int(os.environ.get("PORT", "8080"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"[SUPPORT WEBAPP] listening on 0.0.0.0:{port}; WEBAPP_URL configured={bool(WEBAPP_URL)}")
+    return runner
+
+
+async def send_support_webapp_button(user_id):
+    if not WEBAPP_URL:
+        await bot.send_message(user_id, "برای فعال‌سازی مینی‌اپ، متغیر WEBAPP_URL را در Railway روی دامنه HTTPS سرویس تنظیم کن.")
+        return
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": int(user_id), "text": "📨 مرکز گفت‌وگو با پشتیبانی\nبرای ورود به پیام‌رسان، دکمه زیر را بزن:",
+               "reply_markup": {"inline_keyboard": [[{"text": "💬 باز کردن پیام‌رسان", "web_app": {"url": WEBAPP_URL}}]]}}
+    async with ClientSession() as session:
+        async with session.post(url, json=payload, timeout=20) as response:
+            if response.status >= 300:
+                print("[WEBAPP BUTTON ERROR]", response.status, (await response.text())[:500])
+                await bot.send_message(user_id, "ساخت دکمه مینی‌اپ ناموفق بود؛ تنظیم WEBAPP_URL و دامنه Railway را بررسی کن.")
+
+
+def invite_user_panel(user_id):
+
+    user = get_user(user_id)
+    codes, invites = invite_store()
+    code = user.get("invite_code")
+    info = codes.get(code) if code else None
+    last_created = int(user.get("invite_last_created", 0) or 0)
+    remaining = max(0, INVITE_CREATE_INTERVAL - (int(time.time()) - last_created)) if last_created else 0
+    used = int(info.get("uses", 0)) if info else 0
+    successful = sum(1 for item in invites.values() if int(item.get("inviter_id", 0)) == int(user_id))
+    left = max(0, INVITE_MAX_USES - used)
+
+    lines = [
+        "🎟 کد دعوت",
+        "━━━━━━━━━━━━━━━━━━",
+        f"دعوت‌های ثبت‌شده: {successful}",
+        f"ظرفیت مصرف کد فعلی: {used}/{INVITE_MAX_USES}",
+        f"دفعات باقی‌مانده کد فعلی: {left}",
+        "هر کد حداکثر ۳ بار استفاده می‌شود.",
+        "هر کاربر فقط یک‌بار می‌تواند از سیستم دعوت استفاده کند.",
+        "ساخت کد جدید: هر ۱۴ روز یک‌بار.",
+        f"جایزه فعلی: دعوت‌کننده {int(STATE.get('invite_settings', {}).get('inviter_days', INVITE_INVITER_DAYS))} روز؛ دعوت‌شونده {int(STATE.get('invite_settings', {}).get('invitee_days', INVITE_JOINER_DAYS))} روز.",
+        ""
+    ]
+    rows = []
+    if info:
+        lines.append(f"کد فعلی: `{code}`")
+        if left == 0:
+            lines.append("⚠️ ظرفیت این کد تکمیل شده است.")
+        rows.append([Button.inline("📋 نمایش کد دعوت من", data=b"invshow")])
+    else:
+        lines.append("هنوز کد دعوتی نساخته‌ای.")
+
+    if remaining > 0:
+        days = remaining // 86400
+        hours = (remaining % 86400) // 3600
+        minutes = (remaining % 3600) // 60
+        lines.append(f"⏳ زمان باقی‌مانده تا امکان ساخت کد بعدی: {days} روز و {hours} ساعت و {minutes} دقیقه")
+        rows.append([Button.inline("⏳ زمان ساخت کد بعدی", data=b"invshow")])
+    else:
+        rows.append([Button.inline("➕ ساخت کد دعوت", data=b"invmake")])
+
+    rows.append([Button.inline("✍️ وارد کردن کد دعوت", data=b"inventer")])
+    rows.append(back_button())
+    return "\n".join(lines), rows
+
+
+def owner_invites_panel():
+
+    _, invites = invite_store()
+    items = list(invites.values())[-15:]
+    lines = ["👥 کاربران دعوت‌شده", "━━━━━━━━━━━━━━━━━━"]
+    rows = []
+    if not items:
+        lines.append("هنوز دعوتی ثبت نشده است.")
+    for item in reversed(items):
+        state = {
+            "watching": "🟡 در حال پایش", "active": "🟢 فعال",
+            "pending": "🟠 نیازمند بررسی", "valid": "✅ معتبر",
+            "invalid": "❌ نامعتبر"
+        }.get(item.get("review_status", "active" if item.get("active") else "watching"), "—")
+        lines.append(
+            f"#{item['id']} | {user_label(item['invitee_id'])}\n"
+            f"دعوت‌کننده: {user_label(item['inviter_id'])}\nوضعیت: {state}"
+        )
+        rows.append([Button.inline(
+            f"🔎 جزئیات دعوت #{item['id']}",
+            data=f"invdet:{item['id']}".encode()
+        )])
+    rows.append(back_button())
+    return "\n".join(lines), rows
+
+
+def owner_invite_detail(invite_id):
+
+    _, invites = invite_store()
+    item = invites.get(str(invite_id))
+    if not item:
+        return "این دعوت پیدا نشد.", [back_button(b"invlist")]
+    review = item.get("review_status", "active" if item.get("active") else "watching")
+    review_text = {
+        "watching": "🟡 در حال پایش",
+        "active": "🟢 فعال",
+        "pending": "🟠 نیازمند بررسی ادمین/مالک",
+        "valid": "✅ معتبر تأیید شد",
+        "invalid": "❌ نامعتبر؛ جایزه دعوت‌کننده لغو شد"
+    }.get(review, review)
+    text = (
+        f"👥 جزئیات دعوت #{invite_id}\n━━━━━━━━━━━━━━━━━━\n"
+        f"دعوت‌کننده: {user_label(item['inviter_id'])} [{item['inviter_id']}]\n"
+        f"دعوت‌شونده: {user_label(item['invitee_id'])} [{item['invitee_id']}]\n"
+        f"کد: {item.get('code', '—')}\n"
+        f"وضعیت: {review_text}\n"
+        f"تعداد فعالیت ثبت‌شده: {int(item.get('activity_count', 0))}\n"
+        f"روزهای فعال: {len(item.get('activity_days', []))}\n"
+        f"آخرین فعالیت: {datetime.fromtimestamp(int(item.get('last_activity_at', 0))).strftime('%Y-%m-%d %H:%M') if item.get('last_activity_at') else 'ثبت نشده'}\n"
+        f"جایزه دعوت‌کننده: {item.get('inviter_bonus_days', INVITE_INVITER_DAYS)} روز\n"
+        f"جایزه دعوت‌شونده: {item.get('invitee_bonus_days', INVITE_JOINER_DAYS)} روز\n"
+        f"تاریخ ثبت: {datetime.fromtimestamp(int(item.get('created', 0))).strftime('%Y-%m-%d %H:%M')}"
     )
     rows = [
-        [Button.inline('1', data=b'np:1'), Button.inline('2', data=b'np:2'), Button.inline('3', data=b'np:3')],
-        [Button.inline('4', data=b'np:4'), Button.inline('5', data=b'np:5'), Button.inline('6', data=b'np:6')],
-        [Button.inline('7', data=b'np:7'), Button.inline('8', data=b'np:8'), Button.inline('9', data=b'np:9')],
-        [Button.inline('⌫ حذف آخرین رقم', data=b'np:back'), Button.inline('0', data=b'np:0'), Button.inline('🧹 پاک‌کردن', data=b'np:clear')],
-        [Button.inline('✅ تأیید عدد', data=b'np:ok'), Button.inline('❌ لغو', data=b'np:cancel')],
+        [Button.inline("✏️ تغییر جایزه دعوت‌کننده", data=f"invedit:{invite_id}:inviter".encode())],
+        [Button.inline("✏️ تغییر جایزه دعوت‌شونده", data=f"invedit:{invite_id}:invitee".encode())]
     ]
+    if review == "pending":
+        rows.append([
+            Button.inline("✅ معتبر است", data=f"invvalid:{invite_id}".encode()),
+            Button.inline("❌ نامعتبر؛ لغو جایزه دعوت‌کننده", data=f"invinvalid:{invite_id}".encode())
+        ])
+    rows.append([Button.inline("⬅️ بازگشت به دعوت‌ها", data=b"invlist")])
     return text, rows
 
 
-async def open_numeric_pad(event, user_id, step, peer_id=None):
-    flow = {'step': step, 'numeric_pad': True, 'buffer': ''}
-    if peer_id is not None:
-        flow['peer_id'] = str(peer_id)
-    FLOWS[user_id] = flow
-    text, rows = numeric_pad_view(flow)
-    await show(event, text, rows)
+def find_user_account(user_id):
+
+    for account_id, meta in accounts_meta.items():
+
+        if meta.get("kind") == "user" and meta.get("bot_user") == user_id:
+            return account_id
+
+    return None
 
 
-async def finish_numeric_pad(event, user_id, flow):
-    step = flow.get('step')
-    raw_value = str(flow.get('buffer', '')).strip()
-    if not raw_value.isdigit():
-        await event.answer('ابتدا با دکمه‌های عددی مقدار را وارد کن.', alert=True)
-        return
-    value = int(raw_value)
-    if not 5 <= value <= 1440:
-        await event.answer('عدد باید بین ۵ تا ۱۴۴۰ دقیقه باشد.', alert=True)
-        return
+# ---------------------------------------------------------
+# ACCOUNT HELPERS
+# ---------------------------------------------------------
 
-    if step == 'piu_interval':
-        piu_config()['treasury_interval_minutes'] = value
-        save_state()
-        FLOWS.pop(user_id, None)
-        text, rows = piu_panel()
-        await show(event, f'✅ فاصله خزانه روی {value} دقیقه تنظیم شد.\n\n' + text, rows)
-        return
+def load_accounts_meta():
 
-    if step in ('dest_interval', 'dest_status_interval'):
-        peer_key = str(flow.get('peer_id', ''))
-        try:
-            row = destination_row_for_ui(peer_key)
-        except Exception:
-            FLOWS.pop(user_id, None)
-            await event.answer('مقصد دیگر در دسترس نیست؛ دوباره آن را انتخاب کن.', alert=True)
-            return
-        if step == 'dest_interval':
-            row['interval_seconds'] = value * 60
-            label = 'Proxy/Config'
-        else:
-            row['status_interval_seconds'] = value * 60
-            label = 'گزارش سلامت'
-        save_state()
-        FLOWS.pop(user_id, None)
-        text, rows = destination_settings_panel(peer_key)
-        await show(event, f'✅ فاصله {label} برای این مقصد روی {value} دقیقه تنظیم شد.\n\n' + text, rows)
-        return
+    global accounts_meta
 
-    await event.answer('این نوع ورودی عددی دیگر فعال نیست.', alert=True)
-
-
-async def _game_data_sender_is_bot(message):
     try:
-        sender = await owner_api_call(message.get_sender, source='piu_message_sender')
-        return bool(getattr(sender, 'bot', False)), sender
-    except Exception:
-        return False, None
 
+        if ACCOUNTS_FILE.exists():
+
+            data = json.loads(ACCOUNTS_FILE.read_text(encoding="utf-8"))
+            accounts_meta = data if isinstance(data, dict) else {}
+
+        else:
+
+            accounts_meta = {}
+
+    except Exception as error:
+
+        print("[ACCOUNTS LOAD ERROR]", repr(error))
+        accounts_meta = {}
+
+
+def save_accounts_meta():
+
+    temporary = ACCOUNTS_FILE.with_suffix(".tmp")
+
+    temporary.write_text(
+        json.dumps(accounts_meta, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+
+    temporary.replace(ACCOUNTS_FILE)
+
+
+def migrate_legacy():
+    """No legacy account migration is performed in this standalone build."""
+    return False
+
+
+
+def new_account_id():
+
+    numbers = [
+        int(key[1:])
+        for key in accounts_meta
+        if key[1:].isdigit()
+    ]
+
+    return f"a{max(numbers, default=0) + 1}"
+
+
+def load_account_state(account):
+    """No per-group game state is loaded in this build."""
+    account.settings = {}
+
+
+
+def _auto_proxy_candidate(account_id):
+    """Choose a recently TCP-verified proxy only when both master and account switches are ON."""
+    if PROXYFINDER is None:
+        return None
+    pfcfg = PROXYFINDER.cfg()
+    meta = accounts_meta.get(account_id, {})
+    if not pfcfg.get("auto_connect_enabled", False) or not meta.get("auto_proxy_enabled", False):
+        return None
+    candidates = []
+    for item in pfcfg.get("results", []):
+        if not isinstance(item, dict) or item.get("status") != "TCP_OK" or not item.get("host"):
+            continue
+        try:
+            port = int(item.get("port", 0) or 0)
+            latency = float(item.get("latency_ms") or 10**9)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= port <= 65535:
+            candidates.append((latency, item))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    candidates = [item for _, item in candidates]
+    opted = sorted(k for k, v in accounts_meta.items() if v.get("auto_proxy_enabled", False))
+    try:
+        slot = opted.index(account_id)
+    except ValueError:
+        slot = 0
+    return candidates[slot % len(candidates)]
+
+
+def _new_account_telegram_client(session_string, proxy_item=None):
+    kwargs = {}
+    if proxy_item:
+        host = str(proxy_item.get("host") or "")
+        port = int(proxy_item.get("port") or 0)
+        if not host or not (1 <= port <= 65535):
+            raise ValueError("اطلاعات پروکسی نامعتبر است.")
+        if str(proxy_item.get("type", "")).upper() == "MTPROTO":
+            mtproxy_module = getattr(connection, "tcpmtproxy", None)
+            mtproxy_class = getattr(mtproxy_module, "ConnectionTcpMTProxyRandomizedIntermediate", None)
+            if mtproxy_class is None:
+                raise RuntimeError("نسخه Telethon از MTProto proxy پشتیبانی لازم را ندارد.")
+            secret = str(proxy_item.get("secret") or "")
+            if not secret:
+                raise ValueError("Secret پروکسی MTProto خالی است.")
+            kwargs["connection"] = mtproxy_class
+            kwargs["proxy"] = (host, port, secret)
+        elif str(proxy_item.get("type", "")).upper() == "SOCKS5":
+            try:
+                import socks
+            except Exception as exc:
+                raise RuntimeError("کتابخانه PySocks نصب نیست؛ اتصال SOCKS5 ممکن نیست.") from exc
+            kwargs["proxy"] = (socks.SOCKS5, host, port, True,
+                               proxy_item.get("username") or None,
+                               proxy_item.get("password") or None)
+        else:
+            raise ValueError("نوع پروکسی برای اتصال سلف پشتیبانی نمی‌شود.")
+    return TelegramClient(StringSession(session_string), API_ID, API_HASH, **kwargs)
+
+
+async def configure_account_auto_proxy(account_id, enabled=None):
+    """Apply a user's explicit proxy preference by safely rebuilding only that account client."""
+    meta = accounts_meta.get(account_id)
+    if meta is None:
+        return {"ok": False, "message": "اکانت پیدا نشد."}
+    previous = bool(meta.get("auto_proxy_enabled", False))
+    if enabled is not None:
+        meta["auto_proxy_enabled"] = bool(enabled)
+    desired = bool(meta.get("auto_proxy_enabled", False))
+    global_enabled = bool(PROXYFINDER and PROXYFINDER.cfg().get("auto_connect_enabled", False))
+    proxy_item = _auto_proxy_candidate(account_id) if global_enabled and desired else None
+    if global_enabled and desired and proxy_item is None:
+        meta["auto_proxy_enabled"] = previous
+        return {"ok": False, "message": "پروکسی سالم و آزمایش‌شده‌ای موجود نیست؛ ابتدا جست‌وجو و تست را اجرا کن."}
+
+    account = accounts.get(account_id)
+    if account is None or account.client is None:
+        save_accounts_meta()
+        return {"ok": True, "message": "تنظیم ذخیره شد و هنگام اتصال بعدی اعمال می‌شود."}
+
+    new_fingerprint = PROXYFINDER.fingerprint(proxy_item) if proxy_item and PROXYFINDER else ""
+    current_fingerprint = str(meta.get("auto_proxy_fingerprint") or "")
+    if new_fingerprint == current_fingerprint and account.client.is_connected():
+        save_accounts_meta()
+        return {"ok": True, "message": "این پروکسی از قبل روی اکانت فعال است."}
+    if not proxy_item and not current_fingerprint and account.client.is_connected():
+        save_accounts_meta()
+        return {"ok": True, "message": "اکانت از قبل اتصال مستقیم دارد."}
+
+    old_client = account.client
+    try:
+        session_string = old_client.session.save()
+    except Exception as exc:
+        meta["auto_proxy_enabled"] = previous
+        return {"ok": False, "message": "ذخیره نشست فعلی ممکن نشد: " + type(exc).__name__}
+
+    pending_tasks = [t for t in account.tasks.values() if t and not t.done()]
+    account.stop_tasks()
+    if pending_tasks:
+        await asyncio.gather(*pending_tasks, return_exceptions=True)
+    try:
+        await old_client.disconnect()
+    except Exception:
+        pass
+
+    account.handlers_attached = False
+    try:
+        new_client = _new_account_telegram_client(session_string, proxy_item)
+        await new_client.connect()
+        authorized = await new_client.is_user_authorized()
+        if not authorized:
+            raise RuntimeError("تلگرام نشست را روی اتصال جدید تأیید نکرد.")
+        account.client = new_client
+        account.authorized = True
+        meta["auto_proxy_fingerprint"] = new_fingerprint
+        meta["auto_proxy_last_error"] = ""
+        attach_handlers(account)
+        resume_account(account)
+        save_accounts_meta()
+        return {"ok": True, "message": ("پروکسی به اکانت وصل شد." if proxy_item else "اتصال مستقیم اکانت فعال شد.")}
+    except Exception as exc:
+        try:
+            if "new_client" in locals():
+                await new_client.disconnect()
+        except Exception:
+            pass
+        # Roll back to a direct connection so a bad public proxy cannot strand the session.
+        try:
+            direct_client = _new_account_telegram_client(session_string, None)
+            await direct_client.connect()
+            authorized = await direct_client.is_user_authorized()
+            account.client = direct_client
+            account.authorized = bool(authorized)
+            account.handlers_attached = False
+            if authorized:
+                attach_handlers(account)
+                resume_account(account)
+            meta["auto_proxy_fingerprint"] = ""
+            meta["auto_proxy_last_error"] = type(exc).__name__ + ": " + str(exc)[:180]
+            if proxy_item:
+                meta["auto_proxy_enabled"] = False
+            save_accounts_meta()
+            return {"ok": False, "message": "اتصال با پروکسی شکست خورد؛ اکانت به اتصال مستقیم برگشت. " + type(exc).__name__}
+        except Exception as rollback_exc:
+            account.authorized = False
+            meta["auto_proxy_fingerprint"] = ""
+            meta["auto_proxy_last_error"] = type(rollback_exc).__name__
+            meta["auto_proxy_enabled"] = False
+            save_accounts_meta()
+            return {"ok": False, "message": "پروکسی و بازگشت مستقیم هر دو شکست خوردند: " + type(rollback_exc).__name__}
+
+
+
+async def apply_auto_proxy_settings_to_accounts():
+    """Apply master switch changes and newly discovered proxies to opted-in accounts."""
+    result = {"applied": 0, "failed": 0}
+    if not PROXYFINDER:
+        return result
+    for account_id, meta in list(accounts_meta.items()):
+        account = accounts.get(account_id)
+        if account is None or not account.authorized:
+            continue
+        if not PROXYFINDER.cfg().get("auto_connect_enabled", False) or not meta.get("auto_proxy_enabled", False):
+            if meta.get("auto_proxy_fingerprint"):
+                outcome = await configure_account_auto_proxy(account_id, False)
+                # Preserve the user's preference when only the global switch is OFF.
+                if not PROXYFINDER.cfg().get("auto_connect_enabled", False):
+                    meta["auto_proxy_enabled"] = True
+                    save_accounts_meta()
+                if outcome.get("ok"): result["applied"] += 1
+                else: result["failed"] += 1
+            continue
+        candidate = _auto_proxy_candidate(account_id)
+        fingerprint = PROXYFINDER.fingerprint(candidate) if candidate else ""
+        if candidate and fingerprint != str(meta.get("auto_proxy_fingerprint") or ""):
+            outcome = await configure_account_auto_proxy(account_id, True)
+            if outcome.get("ok"): result["applied"] += 1
+            else: result["failed"] += 1
+    return result
+
+
+async def start_account(account_id, account_client=None):
+
+    proxy_item = None
+    session_string = None
+    if account_client is None:
+        session_string = await load_session_string(account_id)
+        proxy_item = _auto_proxy_candidate(account_id)
+        try:
+            account_client = _new_account_telegram_client(session_string, proxy_item)
+        except Exception as proxy_exc:
+            print("[AUTO PROXY CLIENT BUILD ERROR]", account_id, type(proxy_exc).__name__)
+            account_client = _new_account_telegram_client(session_string, None)
+            proxy_item = None
+            accounts_meta.get(account_id, {})["auto_proxy_enabled"] = False
+            save_accounts_meta()
+
+    account = Account(account_id, account_client)
+    accounts[account_id] = account
+    load_account_state(account)
+
+    try:
+        if not account.client.is_connected():
+            await account.client.connect()
+    except Exception as connect_exc:
+        if proxy_item is None or session_string is None:
+            raise
+        print("[AUTO PROXY CONNECT ERROR]", account_id, type(connect_exc).__name__)
+        try:
+            await account.client.disconnect()
+        except Exception:
+            pass
+        account.client = _new_account_telegram_client(session_string, None)
+        await account.client.connect()
+        accounts_meta.get(account_id, {})["auto_proxy_enabled"] = False
+        accounts_meta.get(account_id, {})["auto_proxy_fingerprint"] = ""
+        save_accounts_meta()
+        proxy_item = None
+
+    account.authorized = await account.client.is_user_authorized()
+    if account.authorized:
+        if proxy_item and PROXYFINDER:
+            accounts_meta.get(account_id, {})["auto_proxy_fingerprint"] = PROXYFINDER.fingerprint(proxy_item)
+            save_accounts_meta()
+        elif accounts_meta.get(account_id, {}).get("auto_proxy_fingerprint"):
+            accounts_meta.get(account_id, {})["auto_proxy_fingerprint"] = ""
+            save_accounts_meta()
+        attach_handlers(account)
+        resume_account(account)
+    return account
+
+
+def resume_account(account):
+    """User sessions have no game automation tasks in this build."""
+    return None
+
+
+
+async def remove_account(account_id):
+
+    meta_before_remove = accounts_meta.get(account_id, {})
+    if meta_before_remove.get("kind") == "owner" and int(meta_before_remove.get("bot_user", -1) or -1) == int(OWNER_ID):
+        piu_stop_tasks()
+
+    account = accounts.pop(account_id, None)
+
+    if account is not None:
+
+        account.stop_tasks()
+
+        try:
+            if await account.client.is_user_authorized():
+                await account.client.log_out()
+        except Exception as error:
+            print("[REMOVE LOGOUT ERROR]", repr(error))
+
+        try:
+            await account.client.disconnect()
+        except Exception:
+            pass
+
+    accounts_meta.pop(account_id, None)
+    save_accounts_meta()
+
+    shutil.rmtree(ACCOUNTS_DIR / account_id, ignore_errors=True)
+
+
+
+
+
+def attach_handlers(account):
+    """Do not install game command handlers on connected user sessions."""
+    account.handlers_attached = True
+    return None
+
+
+
+def remaining_text(meta):
+
+    expires_at = meta.get("expires_at")
+
+    if not expires_at:
+        return "نامحدود"
+
+    remaining = expires_at - time.time()
+
+    if remaining <= 0:
+        return "منقضی"
+
+    days = remaining / 86400
+
+    if days < 1:
+        return f"{math.ceil(remaining / 3600)} ساعت"
+
+    return f"{math.ceil(days)} روز"
+
+
+def status_icon(account_id):
+
+    account = accounts.get(account_id)
+
+    if account is None:
+        return "⚪"
+
+    if not account.authorized:
+        return "⚠️"
+
+    return "🟢" if account.is_active() else "🔴"
+
+
+def status_text(account_id):
+
+    account = accounts.get(account_id)
+    meta = accounts_meta.get(account_id, {})
+
+    if account is not None and not account.authorized:
+        return "⚠️ نیاز به ورود مجدد"
+
+    if STATE.get("global_off"):
+        return "⛔ خاموشی کلی توسط مالک"
+
+    if account is not None and account.is_active():
+        return "🟢 فعال"
+
+    if meta.get("enabled"):
+        return "⏰ منقضی شده"
+
+    return "🔴 خاموش"
+
+
+def disable_account(account_id):
+
+    meta = accounts_meta.get(account_id)
+
+    if meta is None:
+        return
+
+    meta["enabled"] = False
+    save_accounts_meta()
+
+    account = accounts.get(account_id)
+
+    if account is not None:
+        account.stop_tasks()
+
+
+def apply_grant(account_id, days):
+
+    """days روز به سلف اکانت اضافه می‌کند و آن را روشن می‌کند."""
+
+    meta = accounts_meta[account_id]
+    now = time.time()
+    expires_at = meta.get("expires_at")
+
+    if meta.get("enabled") and expires_at and expires_at > now:
+        base = expires_at
+    else:
+        base = now
+
+    meta["expires_at"] = int(base + days * 86400)
+    meta["enabled"] = True
+
+    save_accounts_meta()
+
+    account = accounts.get(account_id)
+
+    if account is not None:
+        resume_account(account)
+
+
+async def notify(user_id, text, buttons=None):
+
+    try:
+
+        await bot.send_message(user_id, text, buttons=buttons)
+
+    except Exception as error:
+
+        print("[NOTIFY ERROR]", user_id, repr(error))
+
+
+async def expiry_watcher():
+
+    while True:
+
+        await asyncio.sleep(60)
+
+        try:
+
+            now = time.time()
+
+            # دعوت‌هایی که تا ۷ روز پس از اتصال هیچ دستور گروهی واقعی اجرا نکرده‌اند، گزارش می‌شوند.
+            _, invite_records = invite_store()
+            for invite in invite_records.values():
+                if invite.get("review_status") in ("active", "valid", "invalid", "pending") or invite.get("inactivity_reported"):
+                    continue
+                connected_at = int(invite.get("connected_at", invite.get("created", now)))
+                if now - connected_at >= INVITE_ACTIVITY_WINDOW:
+                    invite["inactivity_reported"] = True
+                    invite["review_status"] = "pending"
+                    save_bot_state()
+                    report = (
+                        f"⚠️ بررسی اعتبار دعوت (#{invite.get('id')})\n"
+                        f"دعوت‌کننده: {user_label(invite.get('inviter_id'))} [{invite.get('inviter_id')}]\n"
+                        f"دعوت‌شونده: {user_label(invite.get('invitee_id'))} [{invite.get('invitee_id')}]\n"
+                        f"فعالیت ثبت‌شده: {int(invite.get('activity_count', 0))} دستور در {len(invite.get('activity_days', []))} روز\n"
+                        "فعالیت کافی در ۷ روز نخست دیده نشده؛ درباره معتبر بودن دعوت تصمیم بگیرید."
+                    )
+                    buttons = [[
+                        Button.inline("✅ معتبر", data=f"invvalid:{invite.get('id')}".encode()),
+                        Button.inline("❌ نامعتبر؛ لغو جایزه دعوت‌کننده", data=f"invinvalid:{invite.get('id')}".encode())
+                    ]]
+                    await notify(OWNER_ID, report, buttons=buttons)
+                    for admin_id in list(STATE.get("admins", [])):
+                        if admin_has_permission(int(admin_id), "invites"):
+                            await notify(int(admin_id), report, buttons=buttons)
+
+            for account_id, meta in list(accounts_meta.items()):
+
+                expires_at = meta.get("expires_at")
+
+                if meta.get("enabled") and expires_at and now >= expires_at:
+
+                    disable_account(account_id)
+
+                    name = meta.get("name", account_id)
+
+                    await notify(
+                        OWNER_ID,
+                        f"⏰ مدت اکانت «{name}» تمام شد و سلفش خاموش شد."
+                    )
+
+                    holder = meta.get("bot_user")
+
+                    if meta.get("kind") == "user" and holder:
+
+                        await notify(
+                            holder,
+                            "⏰ مدت سلف تو تمام شد.\n"
+                            "برای ادامه از /start «خرید سلف» یا «کد ویژه» را بزن."
+                        )
+
+        except Exception as error:
+
+            print("[EXPIRY WATCHER ERROR]", repr(error))
+
+
+# ---------------------------------------------------------
+# SPECIAL CODES / PURPOSES
+# ---------------------------------------------------------
+
+def normalize_code(text):
+
+    return re.sub(r"[^A-Z0-9]", "", normalize_digits(text or "").upper())
+
+
+def make_code():
+
+    raw = secrets.token_hex(4).upper()
+
+    return f"{raw[:4]}-{raw[4:]}"
+
+
+def find_code(text):
+
+    wanted = normalize_code(text)
+
+    for code, info in STATE["codes"].items():
+
+        if normalize_code(code) == wanted:
+            return code, info
+
+    return None, None
+
+
+def validate_purpose(user_id, purpose):
+
+    """(days, خطا) را برمی‌گرداند. هیچ چیزی را مصرف نمی‌کند."""
+
+    kind = purpose["kind"]
+
+    if kind == "owner":
+        return None, None
+
+    user = get_user(user_id)
+
+    if kind == "trial":
+
+        if user.get("trial_used"):
+            return None, "❌ اشتراک تست یک‌روزه را قبلاً استفاده کرده‌ای."
+
+        return 1, None
+
+    if kind == "code":
+
+        code, info = find_code(purpose.get("code", ""))
+
+        if info is None:
+            return None, "❌ این کد وجود ندارد."
+
+        if info.get("revoked"):
+            return None, "⛔ این کد توسط مالک منقضی شده است."
+
+        if info.get("used_by"):
+            return None, "❌ این کد قبلاً استفاده شده است."
+
+        return int(info["days"]), None
+
+    if kind == "buy":
+
+        days = int(user.get("entitled_days", 0))
+
+        if days <= 0:
+            return None, "❌ خرید تأییدشده‌ای برای تو ثبت نشده است."
+
+        return days, None
+
+    if kind == "invite":
+        _, error = validate_invite_code(user_id, purpose.get("code", ""))
+        if error:
+            return None, error
+        return 0, None
+
+    return None, "❌ درخواست نامعتبر است."
+
+
+def commit_purpose(user_id, purpose):
+
+    kind = purpose["kind"]
+    user = get_user(user_id)
+
+    if kind == "trial":
+
+        user["trial_used"] = True
+
+    elif kind == "code":
+
+        code, info = find_code(purpose.get("code", ""))
+
+        if info is not None:
+
+            info["used_by"] = user_id
+            info["used_at"] = int(time.time())
+
+    elif kind == "buy":
+
+        user["entitled_days"] = 0
+
+    save_bot_state()
+
+
+# ---------------------------------------------------------
+# PURCHASE REQUESTS
+# ---------------------------------------------------------
+
+def new_request_id():
+
+    numbers = [int(key) for key in STATE["requests"] if key.isdigit()]
+
+    return str(max(numbers, default=0) + 1)
+
+
+def pending_requests():
+
+    return {
+        key: value
+        for key, value in STATE["requests"].items()
+        if value.get("status") == "pending"
+    }
+
+
+# =========================================================
+# 14. PANELS (کاربر / ادمین / مالک)
+# =========================================================
+
+def normalize_digits(text):
+    """Normalize Persian and Arabic-Indic numerals to ASCII digits."""
+    table = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    return str(text).translate(table)
+
+
+def clean_number(value):
+    """Parse a positive/zero integer from text containing localized digits and separators."""
+    digits = re.sub(r"\D", "", normalize_digits(str(value)))
+    if not digits:
+        raise ValueError("عدد معتبر نیست.")
+    return int(digits)
+
+
+def only_digits(text):
+
+    return re.sub(r"\D", "", normalize_digits(text or ""))
+
+
+async def safe_delete(event):
+
+    try:
+        await event.delete()
+    except Exception:
+        pass
+
+
+async def show(event, text, buttons):
+    try:
+        await event.edit(text, buttons=buttons)
+    except Exception as edit_error:
+        try:
+            await event.respond(text, buttons=buttons)
+        except Exception as respond_error:
+            print("[PANEL SHOW ERROR]", type(edit_error).__name__, str(edit_error)[:180],
+                  "|", type(respond_error).__name__, str(respond_error)[:180])
+            raise
+
+
+async def clear_flow(user_id):
+
+    flow = flows.pop(user_id, None)
+
+    if flow and flow.get("client") is not None:
+
+        try:
+            await flow["client"].disconnect()
+        except Exception:
+            pass
+
+
+def back_button(data=b"menu"):
+
+    return [Button.inline("⬅️ بازگشت", data=data)]
+
+
+# ---------------------------------------------------------
+# USER MENU
+# ---------------------------------------------------------
+
+def user_menu(user_id):
+    user = get_user(int(user_id))
+    mode = user.get("panel_mode", "normal")
+    account_id = find_user_account(int(user_id))
+
+    if mode == "test":
+        rows = []
+        if account_id:
+            meta = accounts_meta.get(account_id, {})
+            enabled = bool(meta.get("auto_proxy_enabled", False))
+            rows.append([Button.inline(
+                "🔌 خاموش‌کردن اتصال خودکار پروکسی" if enabled else "🔌 روشن‌کردن اتصال خودکار پروکسی",
+                data=f"myproxy_toggle:{account_id}".encode()
+            )])
+            rows.append([Button.inline("📊 وضعیت اتصال", data=b"status")])
+            state_line = f"اکانت: {meta.get('name', account_id)}\nپروکسی خودکار: {'فعال' if enabled else 'خاموش'}"
+        else:
+            state_line = "برای فعال‌کردن قابلیت تست، ابتدا مالک باید یک اکانت برایت متصل کند."
+        rows.append([Button.inline("⬅️ بازگشت", data=b"menu")])
+        return (
+            "🧪 <b>پنل تست اتصال پروکسی</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "این حالت فقط امکان روشن/خاموش‌کردن اتصال خودکار پروکسی را دارد.\n\n"
+            + state_line,
+            rows,
+        )
+
+    rows = [
+        [Button.inline("🎁 اشتراک تست یک‌روزه", data=b"trial")],
+        [Button.inline("🔑 استفاده از کد ویژه", data=b"usecode")],
+        [Button.inline("🛒 خرید اشتراک", data=b"buy")],
+        [Button.inline("🎟 کد دعوت", data=b"invmenu")],
+        [Button.inline("🐞 گزارش باگ", data=b"bug")],
+        [Button.inline("💡 پیشنهاد بروزرسانی", data=b"suggest")],
+        [Button.inline("💬 پیام‌رسان پشتیبانی (مینی‌اپ)", data=b"supportapp")],
+    ]
+    if account_id:
+        rows.append([Button.inline("📊 وضعیت و اتصال پروکسی", data=b"status")])
+    if int(user_id) in TEST_MODE_USERS:
+        rows.insert(0, [Button.inline("🧪 خروج از پیش‌نمایش کاربر", data=b"testmode")])
+    text = (
+        "👋 به ربات خوش آمدی.\n━━━━━━━━━━━━━━━━━━\n"
+        "پنل عادی شامل اشتراک، کد ویژه، خرید، دعوت و پشتیبانی است."
+    )
+    return text, rows
+
+
+
+def user_status_panel(user_id):
+    account_id = find_user_account(int(user_id))
+    if account_id is None:
+        return user_menu(user_id)
+    meta = accounts_meta[account_id]
+    mode = get_user(int(user_id)).get("panel_mode", "normal")
+    proxy_on = bool(meta.get("auto_proxy_enabled", False))
+    text = (
+        "📊 وضعیت اکانت\n━━━━━━━━━━━━━━━━━━\n"
+        f"وضعیت: {status_text(account_id)}\n"
+        f"مدت باقی‌مانده: {remaining_text(meta)}\n"
+        f"حالت پنل: {'تست' if mode == 'test' else 'عادی'}\n"
+        f"اتصال خودکار پروکسی: {'فعال' if proxy_on else 'خاموش'}\n"
+        "⚠️ پروکسی عمومی شخص ثالث قابل اعتماد فرض نمی‌شود."
+    )
+    rows = [[Button.inline(
+        "🔌 خاموش‌کردن اتصال خودکار پروکسی" if proxy_on else "🔌 روشن‌کردن اتصال خودکار پروکسی",
+        data=f"myproxy_toggle:{account_id}".encode()
+    )]]
+    if mode != "test":
+        rows.append([Button.inline("🗑 حذف اکانت من", data=b"udel")])
+    rows.append(back_button(b"menu"))
+    return text, rows
+
+
+
+
+
+# =========================================================
+# PIU PIU — owner-only game automation (owner user session)
+# =========================================================
+
+PIU_DUNGEON_INTERVAL = 3 * 60 * 60
+PIU_TASKS = {}
+PIU_LOCKS = {"dungeon": asyncio.Lock(), "treasury": asyncio.Lock()}
 
 
 def piu_config():
@@ -3347,7 +4436,7 @@ def piu_config():
     for key, value in defaults.items():
         cfg.setdefault(key, value)
     try:
-        cfg["treasury_interval_minutes"] = max(5, min(1440, int(cfg.get("treasury_interval_minutes", 60))))
+        cfg["treasury_interval_minutes"] = max(1, min(1440, int(cfg.get("treasury_interval_minutes", 60))))
     except (TypeError, ValueError):
         cfg["treasury_interval_minutes"] = 60
     cfg["enabled"] = bool(cfg.get("enabled", False))
@@ -3366,7 +4455,7 @@ async def piu_group_choices():
     if client is None:
         return [], "سلف مالک متصل یا مجاز نیست."
     try:
-        dialogs = await owner_api_call(client.get_dialogs, limit=300, source="piu_group_choices")
+        dialogs = await client.get_dialogs(limit=300)
         choices = []
         for dialog in dialogs:
             entity = getattr(dialog, "entity", None)
@@ -3393,7 +4482,6 @@ def piu_panel():
         [Button.inline("🟢 فعال‌سازی" if not cfg["enabled"] else "🔴 غیرفعال‌سازی", data=b"pp_toggle")],
         [Button.inline("🎯 انتخاب گروه بازی", data=b"pp_groups")],
         [Button.inline(f"⏱ فاصله خزانه: {interval} دقیقه", data=b"pp_intervals")],
-        [Button.inline("▶️ اجرای فوری دانجن", data=b"pp_dungeon_now"), Button.inline("▶️ اجرای فوری خزانه", data=b"pp_treasury_now")],
         [Button.inline("🔄 تازه‌سازی وضعیت", data=b"pp_menu")],
         [Button.inline("⬅️ پنل مالک", data=b"menu")]
     ]
@@ -3402,8 +4490,7 @@ def piu_panel():
         f"وضعیت: {status}\n"
         f"گروه بازی: {group}\n"
         "دانجن: هر ۳ ساعت یک‌بار\n"
-        f"خزانه: هر {interval} دقیقه\n"
-        f"مکث حفاظتی سشن: {owner_api_pause_remaining()} ثانیه\n\n"
+        f"خزانه: هر {interval} دقیقه\n\n"
         f"آخرین اجرای دانجن: {dungeon_last}\n"
         f"آخرین اجرای خزانه: {treasury_last}"
     )
@@ -3423,25 +4510,29 @@ def _piu_button_rows(message):
     return [[button for button in row] for row in markup]
 
 
+async def _piu_sender_is_bot(message):
+    try:
+        sender = await message.get_sender()
+        return bool(getattr(sender, "bot", False))
+    except Exception:
+        return False
+
+
 async def _piu_wait_message(client, chat_id, after_id, predicate, timeout=90, interval=2, bot_only=True):
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         try:
-            if owner_api_pause_remaining() > 0:
-                return None
-            messages = await owner_api_call(client.get_messages, chat_id, limit=30, source="piu_wait_message")
+            messages = await client.get_messages(chat_id, limit=30)
             for msg in reversed(list(messages or [])):
                 if int(getattr(msg, "id", 0) or 0) <= int(after_id or 0):
                     continue
                 if not predicate(_piu_message_text(msg)):
                     continue
                 if bot_only:
-                    is_bot, _sender = await _game_data_sender_is_bot(msg)
+                    is_bot = await _piu_sender_is_bot(msg)
                     if not is_bot:
                         continue
                 return msg
-        except (FloodWaitError, OwnerApiPaused):
-            return None
         except Exception as exc:
             print("[PIU WAIT MESSAGE]", type(exc).__name__, str(exc)[:160])
         await asyncio.sleep(interval)
@@ -3452,13 +4543,9 @@ async def _piu_wait_edit(client, chat_id, message_id, predicate, timeout=60, int
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         try:
-            if owner_api_pause_remaining() > 0:
-                return None
-            msg = await owner_api_call(client.get_messages, chat_id, ids=message_id, source="piu_wait_edit")
+            msg = await client.get_messages(chat_id, ids=message_id)
             if msg and predicate(_piu_message_text(msg)):
                 return msg
-        except (FloodWaitError, OwnerApiPaused):
-            return None
         except Exception as exc:
             print("[PIU WAIT EDIT]", type(exc).__name__, str(exc)[:140])
         await asyncio.sleep(interval)
@@ -3469,7 +4556,7 @@ async def _piu_click_first(message):
     rows = _piu_button_rows(message)
     for ri, row in enumerate(rows):
         if row:
-            await owner_api_call(message.click, ri, 0, source="piu_button_click")
+            await message.click(ri, 0)
             return True
     return False
 
@@ -3481,7 +4568,7 @@ async def piu_run_dungeon():
         chat_id = cfg.get("chat_id")
         if client is None or not chat_id:
             raise RuntimeError("سلف مالک یا گروه بازی تنظیم نشده است")
-        command = await owner_api_call(client.send_message, int(chat_id), "پیو دانجن", source="piu_dungeon_command")
+        command = await client.send_message(int(chat_id), "پیو دانجن")
         created = await _piu_wait_message(
             client, int(chat_id), command.id,
             lambda t: "دانجن جدید" in t and "باز کرد" in t,
@@ -3524,24 +4611,24 @@ async def piu_run_dungeon():
 
         # Select the first button in rows 1, 2, 5 and 6 (zero-based: 0,1,4,5).
         for row_index in (0, 1, 4, 5):
-            current = await owner_api_call(client.get_messages, int(chat_id), ids=fanart.id, source="piu_fanart_poll")
+            current = await client.get_messages(int(chat_id), ids=fanart.id)
             rows = _piu_button_rows(current)
             if row_index >= len(rows) or not rows[row_index]:
                 raise RuntimeError(f"ردیف فن‌آرت {row_index + 1} موجود نیست")
-            await owner_api_call(current.click, row_index, 0, source="piu_fanart_choice")
+            await current.click(row_index, 0)
             await asyncio.sleep(1.2)
 
         # The final confirmation button appears only after all four selections.
         deadline = asyncio.get_running_loop().time() + 60
         confirmed = False
         while asyncio.get_running_loop().time() < deadline:
-            current = await owner_api_call(client.get_messages, int(chat_id), ids=fanart.id, source="piu_fanart_confirm_poll")
+            current = await client.get_messages(int(chat_id), ids=fanart.id)
             rows = _piu_button_rows(current)
             button_count = sum(len(row) for row in rows)
             if button_count > initial_button_count and rows and rows[-1]:
                 # The additional button appears only after all four selections.
                 try:
-                    await owner_api_call(current.click, len(rows) - 1, len(rows[-1]) - 1, source="piu_fanart_confirm")
+                    await current.click(len(rows) - 1, len(rows[-1]) - 1)
                     confirmed = True
                     break
                 except Exception:
@@ -3562,7 +4649,7 @@ async def piu_run_treasury():
         chat_id = cfg.get("chat_id")
         if client is None or not chat_id:
             raise RuntimeError("سلف مالک یا گروه بازی تنظیم نشده است")
-        command = await owner_api_call(client.send_message, int(chat_id), "پیو خزانه", source="piu_treasury_command")
+        command = await client.send_message(int(chat_id), "پیو خزانه")
         response = await _piu_wait_message(
             client, int(chat_id), command.id,
             lambda t: bool(t.strip()), timeout=45
@@ -3570,12 +4657,9 @@ async def piu_run_treasury():
         if not response:
             raise RuntimeError("پاسخ دستور پیو خزانه دریافت نشد")
         rows = _piu_button_rows(response)
-        # Only click the RIGHT button when the second row has exactly two buttons.
-        # With any other layout, leave the response untouched.
-        if len(rows) >= 2 and len(rows[1]) == 2:
-            await owner_api_call(response.click, 1, 1, source="piu_treasury_button_right")
-        else:
-            print("[PIU TREASURY] second row does not contain exactly two buttons; no click performed")
+        if len(rows) < 2 or not rows[1]:
+            raise RuntimeError("دکمه سمت چپ ردیف دوم خزانه پیدا نشد")
+        await response.click(1, 0)
         cfg["last_treasury"] = time.time()
         cfg["last_error"] = ""
         save_bot_state()
@@ -3585,16 +4669,9 @@ async def piu_run_treasury():
 async def _piu_loop(kind):
     interval = PIU_DUNGEON_INTERVAL if kind == "dungeon" else None
     while True:
-        if RESTORE_IN_PROGRESS:
-            await asyncio.sleep(2)
-            continue
         cfg = piu_config()
         if not cfg.get("enabled") or not cfg.get("chat_id"):
             await asyncio.sleep(5)
-            continue
-        cooldown = owner_api_pause_remaining()
-        if cooldown > 0:
-            await asyncio.sleep(min(max(5, cooldown), 60))
             continue
         try:
             if kind == "dungeon":
@@ -3628,1266 +4705,3535 @@ def piu_stop_tasks():
     PIU_TASKS.clear()
 
 
-# -------------------- Owner panels and callbacks --------------------
-def main_panel():
-    rows = [
-        [Button.inline('🎮 Piu Piu', data=b'pp_menu')],
-        [Button.inline('🌐 Proxy Finder', data=b'pf_menu'), Button.inline('🔧 Config Finder', data=b'cf_menu')],
-        [Button.inline('📡 ServiceWatch', data=b'sw_menu')],
-        [Button.inline('🔐 اتصال سشن مالک', data=b'login_info')],
-    ]
-    return 'پنل مدیریت ابزارها\n━━━━━━━━━━━━━━━━━━\nPiu Piu · Proxy Finder · Config Finder · ServiceWatch', rows
-
-def servicewatch_panel():
-    cfg = PROXYHUNTER.cfg()
-    stats = PROXYHUNTER.stats()
-    mode = normalize_publish_mode(cfg.get('publish_mode', 'owner_only'))
-    selected_groups = sum(1 for x in cfg.get('publish_targets', []) if x.get('kind', 'group') == 'group')
-    selected_channels = sum(1 for x in cfg.get('publish_targets', []) if x.get('kind') == 'channel')
-    pause = int(max(0, float(cfg.get('publish_pause_until', 0) or 0) - time.time()))
-    text = (
-        f"📡 <b>ServiceWatch</b>\n━━━━━━━━━━━━━━━━━━\n"
-        f"وضعیت پایش: {'🟢 فعال' if cfg['enabled'] else '🔴 خاموش'}\n"
-        f"کشف خودکار منابع: {'🟢 فعال' if cfg.get('auto_discovery') else '🔴 خاموش'} · هر {int(cfg.get('auto_discovery_interval',21600))//3600} ساعت\n"
-        f"منابع: {len(cfg['sources'])} | سالم: {stats['up']} | خطادار: {stats['down']}\n"
-        f"فاصله بررسی: {cfg['interval']//60} دقیقه\n"
-        f"انتشار Proxy/Config: {'🟢 فعال' if cfg.get('publish_enabled') else '🔴 خاموش'}\n"
-        f"گزارش سلامت: {'🟢 فعال' if cfg.get('status_publish_enabled') else '🔴 خاموش'}\n"
-        f"حالت انتشار: <b>{PUBLISH_MODE_LABELS[mode]}</b>\n"
-        f"مقصدهای فعال: {selected_groups} گروه · {selected_channels} کانال\n"
-        f"گروه/کانال بات: {len(STATE.get('bot_chat_inventory',{}).get('items',[]))} · منابع مالک/عمومی: {len(telegram_source_registry().get('items',{}))}\n"
-        f"آخرین جست‌وجوی عمومی: {datetime.fromtimestamp(telegram_source_registry().get('last_global_search',0)).strftime('%Y-%m-%d %H:%M') if telegram_source_registry().get('last_global_search') else 'هنوز انجام نشده'}\n"
-        f"توقف حفاظتی تلگرام: {pause//60} دقیقه باقی‌مانده\n"
-        f"آخرین بررسی: {datetime.fromtimestamp(cfg['last_scan']).strftime('%Y-%m-%d %H:%M:%S') if cfg.get('last_scan') else '—'}"
+def admin_menu(user_id=None):
+    rows = []
+    if admin_has_permission(user_id, "accounts"):
+        rows.append([Button.inline(f"📋 اکانت‌ها · {len(accounts_meta)}/{get_max_accounts()}", data=b"accs")])
+    if admin_has_permission(user_id, "codes"):
+        rows.append([Button.inline("🎟 ساخت کد ویژه", data=b"newcode")])
+    if admin_has_permission(user_id, "broadcast"):
+        rows.append([Button.inline("📢 پیام همگانی", data=b"bc")])
+    if admin_has_permission(user_id, "invites"):
+        rows.append([Button.inline("👥 بررسی دعوت‌ها", data=b"invlist")])
+    if admin_has_permission(user_id, "support"):
+        rows.append([Button.inline("📨 صندوق پشتیبانی", data=b"supportlist")])
+    account_id = find_user_account(int(user_id)) if user_id else None
+    own_line = ""
+    if account_id:
+        meta = accounts_meta.get(account_id, {})
+        on = bool(meta.get("auto_proxy_enabled", False))
+        rows.append([Button.inline(
+            "🔌 خاموش‌کردن اتصال خودکار پروکسی" if on else "🔌 روشن‌کردن اتصال خودکار پروکسی",
+            data=f"myproxy_toggle:{account_id}".encode()
+        )])
+        own_line = f"\nاکانت: {meta.get('name', account_id)} · وضعیت: {status_text(account_id)}"
+    rows.append([Button.inline("🧪 پیش‌نمایش پنل کاربر", data=b"testmode")])
+    rows.append(back_button(b"menu"))
+    return (
+        "🛡 پنل مدیریت\n━━━━━━━━━━━━━━━━━━\n"
+        + own_line + "\nدسترسی‌ها طبق تنظیمات مالک محدود شده‌اند.",
+        rows,
     )
-    rows = [
-        [Button.inline('🔎 بررسی همه', data=b'sw_scan'), Button.inline('📊 نتایج', data=b'sw_results')],
-        [Button.inline('➕ افزودن منبع', data=b'sw_add'), Button.inline('🧭 کشف فوری', data=b'sw_discover')],
-        [Button.inline('▶️/⏸ کشف خودکار', data=b'sw_discover_toggle'), Button.inline('⏱ فاصله کشف', data=b'sw_discover_interval')],
-        [Button.inline('🗂 مدیریت منابع', data=b'sw_sources')],
-        [Button.inline('▶️/⏸ پایش ServiceWatch', data=b'sw_toggle')],
-        [Button.inline('📣 انتشار Proxy/Config', data=b'sw_publish'), Button.inline('🚀 انتشار فوری', data=b'sw_pub_now')],
-        [Button.inline('🩺 گزارش سلامت', data=b'sw_status_publish'), Button.inline('🚀 گزارش فوری', data=b'sw_status_now')],
-        [Button.inline('🧭 حالت انتشار', data=b'sw_pubmode')],
-        [Button.inline('🎯 انتخاب گروه/کانال', data=b'sw_targets')],
-        [Button.inline('⚙️ تنظیم جداگانه هر مقصد', data=b'sw_dest_settings_list')],
-        [Button.inline('🧭 منابع مالک و کشف‌شده', data=b'os_menu'), Button.inline('📦 پشتیبان‌گیری', data=b'bk_menu')],
-        [Button.inline('⏱ فاصله پیش‌فرض انتشار', data=b'sw_pubinterval'), Button.inline('⏱ فاصله پیش‌فرض سلامت', data=b'sw_status_interval')],
-        [Button.inline('⏱ فاصله بررسی منابع', data=b'sw_interval')],
-        [Button.inline('⬅️ منوی اصلی', data=b'menu')],
-    ]
-    return text, rows
 
-def proxy_finder_panel():
-    cfg = PROXYFINDER.cfg()
-    enabled = bool(cfg.get("auto_scan_enabled", False))
-    interval = int(cfg.get("scan_interval", 3600)) // 60
+
+
+def owner_menu(user_id=None):
+    pending = shop_pending_count()
+    global_label = "🟢 روشن‌کردن همه اکانت‌ها" if STATE.get("global_off") else "🔴 خاموش‌کردن همه اکانت‌ها"
+    rows = [
+        [Button.inline("🎮 مدیریت پیو پیو", data=b"pp_menu")],
+        [Button.inline("🌐 پروکسی، کانفیگ و ServiceWatch", data=b"proxy_menu")],
+        [Button.inline(f"📋 اکانت‌ها · {len(accounts_meta)}/{get_max_accounts()}", data=b"accs"),
+         Button.inline("➕ افزودن اکانت", data=b"addown")],
+        [Button.inline(f"🏪 فروشگاه · {pending} در انتظار", data=b"shop"),
+         Button.inline("🎟 ساخت کد ویژه", data=b"newcode")],
+        [Button.inline("👮 ادمین‌ها", data=b"admins"),
+         Button.inline("📜 کدهای ویژه", data=b"codes")],
+        [Button.inline("👥 کاربران", data=b"users"),
+         Button.inline("👥 کاربران دعوت‌شده", data=b"invlist")],
+        [Button.inline("🎁 تنظیم پاداش دعوت", data=b"invreward"),
+         Button.inline("📨 پشتیبانی", data=b"supportlist")],
+        [Button.inline("📢 پیام همگانی", data=b"bc"),
+         Button.inline("📦 پشتیبان‌گیری", data=b"backup")],
+        [Button.inline("♻️ بازیابی از پشتیبان", data=b"restore")],
+        [Button.inline(f"👥 ظرفیت اکانت‌ها · {len(accounts_meta)}/{get_max_accounts()}", data=b"maxacc")],
+        [Button.inline("🧪 پیش‌نمایش پنل کاربر", data=b"testmode")],
+        [Button.inline(global_label, data=b"gtog")],
+    ]
     text = (
-        f"🌐 <b>Proxy Finder</b>\n━━━━━━━━━━━━━━━━━━\n"
-        f"پروکسی‌های ذخیره‌شده: {len(cfg['results'])}\n"
-        f"منابع تلگرام: {len(cfg['sources'])}\n"
-        f"اسکن خودکار: {'🟢 فعال' if enabled else '🔴 خاموش'} · هر {interval} دقیقه\n"
-        f"آخرین اسکن: {datetime.fromtimestamp(cfg['last_scan']).strftime('%Y-%m-%d %H:%M') if cfg.get('last_scan') else '—'}\n"
-        f"خطا: {html.escape(str(cfg.get('last_error') or '—')[:180])}"
+        "👑 پنل مالک\n━━━━━━━━━━━━━━━━━━\n"
+        f"وضعیت سراسری: {'⛔ خاموش' if STATE.get('global_off') else '🟢 روشن'}\n"
+        f"اکانت‌های ثبت‌شده: {len(accounts_meta)}/{get_max_accounts()}\n"
+        f"رسیدهای در انتظار: {pending}\n\n"
+        "بخش‌های پیو پیو و پروکسی در دسته‌های جداگانه قرار دارند."
     )
-    rows = [
-        [Button.inline('🔎 جست‌وجو و تست دستی', data=b'pf_scan')],
-        [Button.inline('▶️/⏸ اسکن خودکار', data=b'pf_auto_scan_toggle'), Button.inline('⏱ فاصله اسکن', data=b'pf_scan_interval')],
-        [Button.inline('📋 نتایج', data=b'pf_results')],
-        [Button.inline('⬅️ منوی اصلی', data=b'menu')],
-    ]
-    return text, rows
-
-
-def config_finder_panel():
-    cfg = V2RAYFINDER.cfg()
-    enabled = bool(cfg.get("auto_scan_enabled", False))
-    interval = int(cfg.get("scan_interval", 3600)) // 60
-    text = (
-        f"🔧 <b>Config Finder</b>\n━━━━━━━━━━━━━━━━━━\n"
-        f"کانفیگ‌ها: {len(cfg['results'])}\n"
-        f"منابع: {len(cfg['sources'])}\n"
-        f"اسکن خودکار: {'🟢 فعال' if enabled else '🔴 خاموش'} · هر {interval} دقیقه\n"
-        f"آخرین اسکن: {datetime.fromtimestamp(cfg['last_scan']).strftime('%Y-%m-%d %H:%M') if cfg.get('last_scan') else '—'}\n"
-        f"خطا: {html.escape(str(cfg.get('last_error') or '—')[:180])}"
-    )
-    rows = [
-        [Button.inline('🔎 جست‌وجو و تست دستی', data=b'cf_scan')],
-        [Button.inline('▶️/⏸ اسکن خودکار', data=b'cf_auto_scan_toggle'), Button.inline('⏱ فاصله اسکن', data=b'cf_scan_interval')],
-        [Button.inline('📋 نتایج', data=b'cf_results')],
-        [Button.inline('⬅️ منوی اصلی', data=b'menu')],
-    ]
     return text, rows
 
 
 
-
-def _rebuild_bot_member_ids():
-    """Rebuild the verified active membership set from persisted bot update evidence."""
-    global BOT_MEMBER_CHAT_IDS
-    items = STATE.setdefault("bot_chat_inventory", {}).get("items", [])
-    BOT_MEMBER_CHAT_IDS = {
-        int(row["peer_id"]) for row in items
-        if isinstance(row, dict)
-        and str(row.get("peer_id", "")).lstrip("-").isdigit()
-        and row.get("membership_verified") is True
-        and row.get("membership_status") == "active"
-    }
-    return BOT_MEMBER_CHAT_IDS
+def menu_for(user_id):
+    user_id = int(user_id)
+    if user_id in TEST_MODE_USERS:
+        return user_menu(user_id)
+    role = role_of(user_id)
+    if role == "owner":
+        return owner_menu(user_id)
+    if role == "admin":
+        return admin_menu(user_id)
+    return user_menu(user_id)
 
 
-def register_bot_chat_membership(entity, confirmed_by="bot_update"):
-    """Record a chat only after an update delivered to this bot proves it can access the chat."""
-    if entity is None:
-        return None
-    try:
-        peer_id = int(utils.get_peer_id(entity))
-    except Exception:
-        peer_id = int(getattr(entity, "id", 0) or 0)
-    if not peer_id:
-        return None
-    class_name = entity.__class__.__name__.lower()
-    megagroup = bool(getattr(entity, "megagroup", False))
-    broadcast = bool(getattr(entity, "broadcast", False))
-    is_group = megagroup or class_name == "chat" or bool(getattr(entity, "is_group", False))
-    is_channel = broadcast and not megagroup
-    if not (is_group or is_channel):
-        return None
-    kind = "channel" if is_channel else "group"
-    title = str(getattr(entity, "title", None) or getattr(entity, "username", None) or peer_id)[:100]
-    username = str(getattr(entity, "username", "") or "")[:64]
-    rights = getattr(entity, "admin_rights", None)
-    is_admin = bool(getattr(entity, "creator", False) or rights is not None)
-    if kind == "channel":
-        can_post = bool(getattr(entity, "creator", False) or getattr(rights, "post_messages", False))
-    else:
-        banned = getattr(entity, "default_banned_rights", None)
-        # Admins/creators may send even when the group's default member rights are restricted.
-        can_post = bool(getattr(entity, "creator", False) or rights is not None
-                        or not getattr(banned, "send_messages", False))
-    inv = STATE.setdefault("bot_chat_inventory", {})
-    items = inv.setdefault("items", [])
-    now = int(time.time())
-    existing = next((x for x in items if isinstance(x, dict) and int(x.get("peer_id", 0) or 0) == peer_id), None)
-    if existing is None:
-        existing = {"peer_id": peer_id}
-        items.append(existing)
-    existing.update({
-        "peer_id": peer_id, "title": title, "kind": kind, "username": username,
-        "membership_verified": True, "membership_status": "active",
-        "confirmed_by": str(confirmed_by)[:40], "confirmed_at": now,
-        "last_update_at": now, "can_post": bool(can_post), "is_admin": bool(is_admin),
-    })
-    inv["items"] = sorted(items, key=lambda x: (x.get("kind") != "group", str(x.get("title", "")).casefold()))[-2000:]
-    inv["last_refresh"] = now
-    inv["last_error"] = ""
-    inv["inventory_method"] = "bot_updates_only"
-    _rebuild_bot_member_ids()
-    save_state()
-    return existing
 
+def accounts_panel():
 
-def mark_bot_chat_left(peer_id, reason="left_update"):
-    try:
-        peer_id = int(peer_id)
-    except (TypeError, ValueError):
-        return False
-    inv = STATE.setdefault("bot_chat_inventory", {})
-    for row in inv.setdefault("items", []):
-        if isinstance(row, dict) and int(row.get("peer_id", 0) or 0) == peer_id:
-            row["membership_status"] = "left"
-            row["membership_verified"] = False
-            row["can_post"] = False
-            row["last_update_at"] = int(time.time())
-            row["left_reason"] = str(reason)[:40]
-            break
-    _rebuild_bot_member_ids()
-    save_state()
-    return True
-
-
-def mark_bot_chat_unpublishable(peer_id, reason="send_permission_unknown"):
-    """Stop retrying a destination after Telegram explicitly rejects bot posting rights."""
-    try:
-        peer_id = int(peer_id)
-    except (TypeError, ValueError):
-        return False
-    inv = STATE.setdefault("bot_chat_inventory", {})
-    for row in inv.setdefault("items", []):
-        if isinstance(row, dict) and int(row.get("peer_id", 0) or 0) == peer_id:
-            row["can_post"] = False
-            row["last_permission_error"] = str(reason)[:80]
-            row["last_update_at"] = int(time.time())
-            reason_lower = str(reason).lower()
-            if any(marker in reason_lower for marker in ("channelprivate", "userbannedinchannel", "chatidinvalid", "peeridinvalid")):
-                row["membership_verified"] = False
-                row["membership_status"] = "inaccessible"
-            break
-    _rebuild_bot_member_ids()
-    save_state()
-    return True
-
-
-def _is_permission_or_membership_error(exc):
-    name = type(exc).__name__.lower()
-    markers = ("chatwriteforbidden", "chatadminrequired", "channelprivate", "userbannedinchannel",
-               "chatidinvalid", "chatforbidden", "peeridinvalid", "notparticipant", "chatrestricted")
-    return any(marker in name for marker in markers)
-
-
-async def bot_chat_message_handler(event):
-    """A group/channel update received by this bot is evidence of current access, not a publish request."""
-    try:
-        if not (bool(getattr(event, "is_group", False)) or bool(getattr(event, "is_channel", False))):
-            return
-        chat = await event.get_chat()
-        register_bot_chat_membership(chat, "incoming_chat_update")
-    except Exception as exc:
-        print("[BOT CHAT INVENTORY UPDATE]", type(exc).__name__, str(exc)[:120])
-
-
-async def bot_chat_action_handler(event):
-    """Track only service actions where this bot itself was added or removed."""
-    try:
-        if not (bool(getattr(event, "is_group", False)) or bool(getattr(event, "is_channel", False))):
-            return
-        bot_user_id = int(BOT_USER_ID or 0)
-        affected_ids = set()
-        for affected_id in (getattr(event, "user_ids", None) or []):
-            try:
-                affected_ids.add(int(affected_id))
-            except (TypeError, ValueError):
-                pass
-        user_id = getattr(event, "user_id", None)
-        try:
-            if user_id is not None:
-                affected_ids.add(int(user_id))
-        except (TypeError, ValueError):
-            pass
-        if not bot_user_id or bot_user_id not in affected_ids:
-            return
-        chat = await event.get_chat()
-        if bool(getattr(event, "user_left", False)) or bool(getattr(event, "user_kicked", False)):
-            try:
-                peer_id = int(utils.get_peer_id(chat))
-            except Exception:
-                peer_id = int(getattr(chat, "id", 0) or 0)
-            mark_bot_chat_left(peer_id, "bot_removed")
-        elif bool(getattr(event, "user_added", False)) or bool(getattr(event, "user_joined", False)):
-            register_bot_chat_membership(chat, "bot_added_service_update")
-    except Exception as exc:
-        print("[BOT CHAT ACTION INVENTORY]", type(exc).__name__, str(exc)[:120])
-
-
-async def refresh_bot_chat_inventory(force=False):
-    """Return membership proven by updates delivered to the bot; bots cannot enumerate user-style dialogs."""
-    global BOT_MEMBER_LAST_REFRESH
-    now = time.time()
-    inv = STATE.setdefault("bot_chat_inventory", {})
-    inv.setdefault("items", [])
-    inv["inventory_method"] = "bot_updates_only"
-    active = [x for x in inv["items"] if isinstance(x, dict)
-              and x.get("membership_verified") is True
-              and x.get("membership_status") == "active"]
-    # Do not call iter_dialogs/get_dialogs with the bot account: Telegram does not expose
-    # the user's dialog list to bot accounts. Membership is learned from bot updates only.
-    BOT_MEMBER_LAST_REFRESH = now
-    _rebuild_bot_member_ids()
-    inv["last_refresh"] = int(now)
-    inv["last_error"] = ""
-    return active
-
-async def group_choices():
-    """Publishing destinations come only from chats where the bot itself is present."""
-    if bot is None:
-        return [], 'اتصال ربات در دسترس نیست.'
-    items = await refresh_bot_chat_inventory(force=True)
-    if not items:
-        detail = STATE.get("bot_chat_inventory", {}).get("last_error") or "هنوز رویدادی از گروه یا کانال به بات نرسیده است."
-        return [], detail + "\nبات‌ها فهرست گفت‌وگوهای مشابه حساب شخصی ندارند؛ پس از افزودن بات، در گروه یک پیام/دستور بفرست یا در کانال یک پست جدید ایجاد کن تا عضویت از روی رویداد واقعی ثبت شود."
-    out = []
-    read_only_ids = {int(pid) for pid, row in telegram_source_registry().get("items", {}).items()
-                     if isinstance(row, dict) and str(pid).lstrip("-").isdigit()}
-    for item in items:
-        peer_id = int(item["peer_id"])
-        if peer_id in read_only_ids or not item.get("can_post", False):
-            continue
-        target = next((x for x in PROXYHUNTER.cfg().get("publish_targets", [])
-                       if int(x.get("peer_id", 0) or 0) == peer_id), {})
-        stored = PROXYHUNTER.cfg().get("managed_chats", {}).get(str(peer_id), {})
-        enabled = bool(target) or bool(stored.get("selected_for_publish", False))
-        out.append((peer_id, item["title"], item["kind"], bool(stored.get("owner_managed", False)),
-                    bool(item.get("is_admin", False)), enabled, bool(item.get("can_post", False))))
-    out.sort(key=lambda x: (x[2] != 'group', x[1].casefold()))
-    if not out:
-        return [], "چت قابل‌انتشار پیدا نشد. منابع استخراج فقط‌خواندنی‌اند؛ مقصد باید عضویت تأییدشدهٔ خود بات و مجوز ارسال داشته باشد."
-    return out, None
-
-def destination_row_for_ui(peer_id):
-    cfg = PROXYHUNTER.cfg()
-    if str(peer_id) == 'owner':
-        return ensure_destination_row(cfg, OWNER_ID, 'پیوی مالک', 'private', owner_private=True)
-    target = next((x for x in cfg.get('publish_targets', []) if int(x.get('peer_id', 0)) == int(peer_id)), None)
-    stored = cfg.get('managed_chats', {}).get(str(int(peer_id)), {})
-    if not target and not stored:
-        raise KeyError('مقصد انتخاب نشده است و تنظیم ذخیره‌شده‌ای برای آن وجود ندارد.')
-    target = target or stored
-    return ensure_destination_row(cfg, int(peer_id), target.get('title'), target.get('kind', 'group'),
-                                  bool(target.get('owner_managed', False)), False)
-
-
-def destination_settings_panel(peer_id):
-    cfg = PROXYHUNTER.cfg()
-    row = destination_row_for_ui(peer_id)
-    is_owner = str(peer_id) == 'owner'
-    kind_label = 'پیوی خصوصی مالک' if is_owner else ('کانال' if row.get('kind') == 'channel' else 'گروه')
-    schedule = 'تمام ساعات' if row.get('schedule_mode') != 'window' else f"{row.get('start_time')} تا {row.get('end_time')}"
-    text = (
-        f"⚙️ <b>تنظیمات مقصد: {html.escape(str(row.get('title') or peer_id))}</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\nنوع: {kind_label}\n"
-        f"وضعیت مقصد: {'🟢 فعال' if row.get('enabled', True) else '🔴 خاموش'}\n"
-        f"Config: {'روشن' if row.get('publish_configs', True) else 'خاموش'} · Proxy: {'روشن' if row.get('publish_proxies', True) else 'خاموش'}\n"
-        f"فاصله Proxy/Config: هر {int(row.get('interval_seconds', 900))//60} دقیقه\n"
-        f"ServiceWatch: {'روشن' if row.get('publish_status', True) else 'خاموش'} · هر {int(row.get('status_interval_seconds', 900))//60} دقیقه\n"
-        f"زمان انتشار: {schedule}\nمنطقه زمانی: <code>{html.escape(str(row.get('timezone') or 'Europe/Berlin'))}</code>\n"
-        f"سنجاق پیام‌ها: {'روشن' if row.get('pin_messages') else 'خاموش'}\n"
-    )
-    if not is_owner:
-        text += f"برچسب گروه مالک/مدیریت‌شده: {'فعال' if row.get('owner_managed') else 'خاموش'}\n"
-    rows = [
-        [Button.inline('🟢/🔴 فعال یا خاموش', data=f"sw_dest_toggle:{peer_id}".encode())],
-        [Button.inline('🔧 روشن/خاموش Config', data=f"sw_dest_config_toggle:{peer_id}".encode()),
-         Button.inline('🌐 روشن/خاموش Proxy', data=f"sw_dest_proxy_toggle:{peer_id}".encode())],
-        [Button.inline('🩺 روشن/خاموش گزارش سلامت', data=f"sw_dest_status_toggle:{peer_id}".encode())],
-        [Button.inline('⏱ زمان‌بندی Proxy/Config', data=f"sw_dest_interval:{peer_id}".encode()),
-         Button.inline('⏱ زمان‌بندی سلامت', data=f"sw_dest_status_interval:{peer_id}".encode())],
-        [Button.inline('🕒 تنظیم ساعت شروع/پایان', data=f"sw_dest_schedule:{peer_id}".encode()),
-         Button.inline('♾ تمام ساعات', data=f"sw_dest_always:{peer_id}".encode())],
-        [Button.inline('🌍 منطقه زمانی', data=f"sw_dest_timezone:{peer_id}".encode()),
-         Button.inline('📌 سنجاق پیام', data=f"sw_dest_pin:{peer_id}".encode())],
-    ]
-    if not is_owner and row.get('kind') == 'group':
-        rows.append([Button.inline('👑 روشن/خاموش گروه مالک/مدیریت‌شده', data=f"sw_dest_owner_group_toggle:{peer_id}".encode())])
-    if not is_owner:
-        rows.append([Button.inline('🗑 حذف مقصد از فهرست', data=f"sw_dest_remove:{peer_id}".encode())])
-    rows.append([Button.inline('⬅️ فهرست مقصدها', data=b'sw_dest_settings_list')])
-    return text, rows
-
-
-def destination_settings_list_panel():
-    cfg = PROXYHUNTER.cfg()
-    rows = [[Button.inline('👑 تنظیمات پیوی مالک', data=b'sw_dest_settings:owner')]]
-    text_lines = ['⚙️ <b>مدیریت تنظیمات هر مقصد</b>', '━━━━━━━━━━━━━━━━━━']
-    for target in cfg.get('publish_targets', [])[:70]:
-        pid = int(target['peer_id'])
-        row = ensure_destination_row(cfg, pid, target.get('title'), target.get('kind', 'group'),
-                                     bool(target.get('owner_managed', False)))
-        icon = '📣' if row.get('kind') == 'channel' else ('👑' if row.get('owner_managed') else '👥')
-        text_lines.append(f"{icon} {html.escape(str(row.get('title') or pid))} · {'فعال' if row.get('enabled') else 'خاموش'}")
-        rows.append([Button.inline(f"⚙️ {icon} {str(row.get('title') or pid)[:34]}", data=f"sw_dest_settings:{pid}".encode())])
-    if not cfg.get('publish_targets'):
-        text_lines.append('هنوز گروه یا کانالی انتخاب نشده است.')
-    rows.append([Button.inline('🎯 افزودن/حذف گروه و کانال', data=b'sw_targets')])
-    rows.append([Button.inline('⬅️ ServiceWatch', data=b'sw_menu')])
-    return '\n'.join(text_lines), rows
-
-
-def owner_sources_panel(page=0):
-    root = telegram_source_registry()
-    sources = list(root.get("items", {}).values())
-    sources.sort(key=lambda x: (not x.get("owner_member", False), x.get("kind") != "group", x.get("title", "").casefold()))
-    page_size = 10
-    page = max(0, int(page))
-    start = page * page_size
-    page_items = sources[start:start + page_size]
-    enabled = sum(1 for x in sources if x.get("enabled", True))
-    groups = sum(1 for x in sources if x.get("kind") == "group")
-    channels = sum(1 for x in sources if x.get("kind") == "channel")
-    text_lines = [
-        "🧭 <b>منابع استخراج Proxy و Config</b>",
+    lines = [
+        "📋 اکانت‌ها",
         "━━━━━━━━━━━━━━━━━━",
-        f"کل منابع: {len(sources)} · روشن: {enabled}",
-        f"گروه‌ها: {groups} · کانال‌ها: {channels}",
-        f"جست‌وجوی عمومی: هر ۲۴ ساعت · آخرین: {datetime.fromtimestamp(root.get('last_global_search', 0)).strftime('%Y-%m-%d %H:%M') if root.get('last_global_search') else 'هنوز انجام نشده'}",
-        f"آخرین دستهٔ استخراج: {datetime.fromtimestamp(root.get('last_source_scan', 0)).strftime('%Y-%m-%d %H:%M') if root.get('last_source_scan') else '—'}",
-        f"استخراج خودکار: {'🟢 فعال' if root.get('auto_scan_enabled', True) else '🔴 خاموش'} · هر {int(root.get('scan_interval_seconds', 1800))//60} دقیقه",
-        "نکته: این منابع فقط خوانده و بررسی می‌شوند؛ هیچ پیامی داخل آن‌ها ارسال نمی‌شود.",
-        "",
+        f"ظرفیت: {len(accounts_meta)}/{get_max_accounts()}",
+        "🟢 فعال   🔴 خاموش   ⚠️ نیاز به ورود مجدد"
     ]
+
+    if not accounts_meta:
+        lines.append("\nهنوز اکانتی وصل نشده است.")
+
     rows = []
-    for item in page_items:
-        peer_id = int(item.get("peer_id", 0) or 0)
-        status = "🟢" if item.get("enabled", True) else "🔴"
-        icon = "📣" if item.get("kind") == "channel" else "👥"
-        origin = "عضویت مالک" if item.get("owner_member") else ("کشف عمومی" if "public_search" in item.get("origins", []) else "افزوده‌شده دستی")
-        text_lines.append(f"{status} {icon} <b>{html.escape(str(item.get('title') or peer_id))}</b> · {origin}")
-        text_lines.append(f"<code>{html.escape(str(item.get('username') or peer_id))}</code> · آخرین بررسی: {datetime.fromtimestamp(item.get('last_scan', 0)).strftime('%m-%d %H:%M') if item.get('last_scan') else '—'}")
-        rows.append([Button.inline(f"{status} {icon} {str(item.get('title') or peer_id)[:35]}", data=f"os_toggle:{peer_id}:{page}".encode())])
-    if not sources:
-        text_lines.append("هنوز منبعی ثبت نشده است؛ ابتدا فهرست گروه‌ها/کانال‌های مالک را همگام کن.")
-    nav = []
-    if page > 0:
-        nav.append(Button.inline("⬅️ قبلی", data=f"os_page:{page-1}".encode()))
-    if start + page_size < len(sources):
-        nav.append(Button.inline("بعدی ➡️", data=f"os_page:{page+1}".encode()))
-    if nav:
-        rows.append(nav)
-    rows.extend([
-        [Button.inline("🔄 همگام‌سازی گروه‌های مالک", data=b"os_refresh"), Button.inline("🌐 جست‌وجوی عمومی الآن", data=b"os_search")],
-        [Button.inline("🔎 استخراج و تست دسته بعدی", data=b"os_scan"), Button.inline("▶️/⏸ استخراج خودکار", data=b"os_auto_toggle")],
-        [Button.inline("➕ افزودن منبع دستی", data=b"os_add")],
-        [Button.inline("⬅️ ServiceWatch", data=b"sw_menu")],
-    ])
-    return "\n".join(text_lines), rows
 
+    for account_id, meta in accounts_meta.items():
 
-def backup_panel():
-    cfg = STATE.setdefault("backup", {})
-    inv = STATE.get("bot_chat_inventory", {})
-    item_count = sum(1 for x in inv.get("items", []) if isinstance(x, dict)
-                     and x.get("membership_verified") is True and x.get("membership_status") == "active")
-    last = int(cfg.get("last_created", 0) or 0)
-    restored = len(cfg.get("last_restored_bot_inventory", []) or [])
-    text = (
-        "📦 <b>مرکز پشتیبان‌گیری و بازیابی</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"آخرین بکاپ: {datetime.fromtimestamp(last).strftime('%Y-%m-%d %H:%M:%S') if last else 'هنوز ساخته نشده'}\n"
-        f"گروه/کانال تأییدشدهٔ بات: {item_count}\n"
-        f"مقصدهای ذخیره‌شده در بکاپ بازیابی‌شده: {restored}\n"
-        f"بکاپ خودکار روزانه: {'🟢 فعال' if cfg.get('auto_enabled', False) else '🔴 خاموش'}\n\n"
-        "بکاپ شامل تنظیمات، نتایج Proxy/Config، تاریخچه ServiceWatch، منابع مالک، "
-        "فهرست مقصدهای بات و فایل‌های داده در پوشهٔ پایدار است. فایل خروجی با SESSION_KEY رمزنگاری می‌شود.\n"
-        "بکاپ خودکار فقط روی Volume ذخیره می‌شود؛ بکاپ دستی به همین پیوی ارسال می‌شود.\n\n"
-        "منابع مالک و گروه‌های استخراج فقط‌خواندنی هستند و هرگز مقصد انتشار نمی‌شوند. فهرست مقصدهای بات از رویدادهایی پر می‌شود که خود بات دریافت کرده؛ بات فهرست دیالوگ مانند حساب شخصی ندارد. عضویت واقعی در تلگرام با فایل بکاپ قابل ایجاد مجدد نیست."
-    )
-    rows = [
-        [Button.inline("📦 ساخت بکاپ کامل دستی", data=b"bk_create")],
-        [Button.inline("📤 بازیابی از فایل بکاپ", data=b"bk_restore")],
-        [Button.inline("▶️/⏸ بکاپ خودکار روزانه", data=b"bk_auto_toggle")],
-        [Button.inline("🧾 مقصدهای جاافتاده از بکاپ", data=b"bk_missing")],
-        [Button.inline("🔄 تازه‌سازی فهرست رویدادهای بات", data=b"bk_sync_bot")],
-        [Button.inline("➕ افزودن دستی مقصد بات", data=b"bk_add_destination")],
-        [Button.inline("➕ افزودن دستی منبع مالک", data=b"os_add")],
-        [Button.inline("⬅️ ServiceWatch", data=b"sw_menu")],
-    ]
-    return text, rows
+        rows.append([
+            Button.inline(
+                f"{status_icon(account_id)} {meta.get('name', '?')} • {remaining_text(meta)}",
+                data=f"acc:{account_id}".encode()
+            )
+        ])
 
+    rows.append(back_button())
 
-def missing_destinations_panel():
-    backup_cfg = STATE.setdefault("backup", {})
-    old = backup_cfg.get("last_restored_bot_inventory", []) or []
-    current = set(BOT_MEMBER_CHAT_IDS)
-    missing = [x for x in old if int(x.get("peer_id", 0) or 0) not in current]
-    targets = PROXYHUNTER.cfg().get("publish_targets", []) if PROXYHUNTER else []
-    pending = [x for x in targets if isinstance(x, dict) and x.get("requires_manual_reenable")]
-    lines = ["🧾 <b>بازیابی مقصدها از بکاپ</b>", "━━━━━━━━━━━━━━━━━━"]
-    rows = []
-    lines.append(f"عضویت‌هایی که بعد از Restore هنوز تأیید نشده‌اند: {len(missing)}")
-    for item in missing[:30]:
-        title = str(item.get("title") or item.get("peer_id"))
-        link = "@" + str(item.get("username")) if item.get("username") else str(item.get("peer_id"))
-        lines.append(f"• {html.escape(title)} · {html.escape(link)}")
-    lines.append("")
-    lines.append(f"مقصدهای انتخاب‌شدهٔ قبلی که برای جلوگیری از انتشار خودکار متوقف شده‌اند: {len(pending)}")
-    for item in pending[:30]:
-        title = str(item.get("title") or item.get("peer_id"))
-        link = "@" + str(item.get("username")) if item.get("username") else str(item.get("peer_id"))
-        lines.append(f"⏸ {html.escape(title)} · {html.escape(link)}")
-    if not missing and not pending:
-        lines.append("مقصد بازیابی‌نشده یا معلقی از بکاپ باقی نمانده است.")
-    else:
-        lines.append("۱) بات را دوباره به گروه اضافه کن؛ در کانال آن را ادمین کن و مجوز Post Messages بده.\n۲) پس از اضافه‌شدن، در گروه یک پیام/دستور ایجاد کن یا در کانال یک پست جدید منتشر کن تا رویداد واقعی به بات برسد.\n۳) از افزودن دستی مقصد استفاده کن تا مقصد انتخاب‌شده پس از تأیید دوباره فعال شود.\n۴) مقصدهای قدیمی بعد از Restore تا فعال‌سازی دستی منتشر نمی‌شوند.")
-    rows.append([Button.inline("➕ افزودن/فعال‌سازی دستی مقصد", data=b"bk_add_destination")])
-    rows.append([Button.inline("🔄 تازه‌سازی فهرست رویدادهای بات", data=b"bk_sync_bot")])
-    rows.append([Button.inline("⬅️ بازگشت", data=b"bk_menu")])
     return "\n".join(lines), rows
 
 
-async def publish_status_report(force=False):
-    await refresh_bot_chat_inventory(force=False)
-    cfg = PROXYHUNTER.cfg()
-    rows = PROXYHUNTER.status_rows(100)
-    if not rows:
-        return {'sent': 0, 'reason': 'no_status_data'}
-    report, _ = PROXYHUNTER.status_message(50)
-    fingerprint = hashlib.sha256(json.dumps(
-        [(x.get('source_id'), x.get('last_status'), x.get('detail')) for x in rows],
-        ensure_ascii=False, sort_keys=True
-    ).encode('utf-8')).hexdigest()
-    paused_until = float(cfg.get('publish_pause_until', 0) or 0)
-    if paused_until > time.time():
-        return {'sent': 0, 'reason': 'flood_wait_pause', 'retry_after': int(paused_until-time.time())}
-    destinations = eligible_publish_destinations(cfg, OWNER_ID, 'status', force=force, now=time.time())
-    if not destinations:
-        return {'sent': 0, 'reason': 'not_due'}
-    chunks = []
-    current = ''
-    for line in report.splitlines():
-        candidate = (current + '\n' if current else '') + line
-        if len(candidate) > 3700 and current:
-            chunks.append(current)
-            current = line
-        else:
-            current = candidate
-    if current:
-        chunks.append(current)
-    sent = failed = unchanged = 0
-    errors = []
-    async with PROXYHUNTER.publish_lock:
-        for destination in destinations:
-            peer_id = int(destination['peer_id'])
-            row = destination['row']
-            if not force and row.get('last_status_fingerprint') == fingerprint:
-                row['last_status_publish'] = int(time.time())
-                unchanged += 1
-                continue
-            try:
-                for index, chunk in enumerate(chunks):
-                    prefix = '' if index == 0 else f'<i>ادامه گزارش ({index+1}/{len(chunks)})</i>\n'
-                    await PROXYHUNTER.send_publish_message(
-                        peer_id, prefix + chunk, parse_mode='html', link_preview=False
-                    )
-                row['last_status_publish'] = int(time.time())
-                row['last_status_fingerprint'] = fingerprint
-                sent += 1
-            except DuplicatePublishSuppressed:
-                unchanged += 1
-                print('[STATUS PUBLISH DEDUPE]', peer_id)
-                continue
-            except FloodWaitError as exc:
-                seconds = max(60, int(getattr(exc, 'seconds', 60) or 60))
-                cfg['publish_pause_until'] = time.time() + seconds + 5
-                errors.append({'peer_id': peer_id, 'error': f'FloodWait {seconds}s'})
-                failed += 1
-                break
-            except Exception as exc:
-                if _is_permission_or_membership_error(exc):
-                    mark_bot_chat_unpublishable(peer_id, type(exc).__name__)
-                errors.append({'peer_id': peer_id, 'error': f'{type(exc).__name__}: {str(exc)[:120]}'})
-                failed += 1
-        save_state()
-    return {'sent': sent, 'failed': failed, 'unchanged': unchanged,
-            'reason': None if sent else ('unchanged' if unchanged else 'send_failed'), 'errors': errors[:10]}
+def account_panel(account_id, role):
+    meta = accounts_meta.get(account_id)
+    if meta is None:
+        return accounts_panel()
+    account = accounts.get(account_id)
+    running = sum(1 for task in (account.tasks.values() if account else []) if task and not task.done())
+    expires_at = meta.get("expires_at")
+    end_text = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires_at)) if expires_at else "—"
+    holder_id = int(meta.get("bot_user", 0) or 0)
+    holder_user = get_user(holder_id) if meta.get("kind") == "user" and holder_id else None
+    mode = holder_user.get("panel_mode", "normal") if holder_user else None
+    text = (
+        f"👤 {meta.get('name', '?')}\n━━━━━━━━━━━━━━━━━━\n"
+        f"شناسه داخلی: {account_id}\n"
+        f"نوع: {'مالک' if meta.get('kind', 'owner') == 'owner' else 'کاربر'}\n"
+        f"وضعیت اکانت: {status_text(account_id)}\n"
+        f"مدت باقی‌مانده: {remaining_text(meta)}\n"
+        f"اتصال خودکار پروکسی: {'روشن' if meta.get('auto_proxy_enabled', False) else 'خاموش'}\n"
+        f"پایان مدت: {end_text}\n"
+        f"عملیات فعال: {running}"
+        + (f"\nحالت پنل کاربر: {'تست' if mode == 'test' else 'عادی'}" if holder_user else "")
+    )
+    toggle_label = "🔴 خاموش‌کردن اکانت" if meta.get("enabled") else "🟢 روشن‌کردن اکانت"
+    rows = [[Button.inline(toggle_label, data=f"tog:{account_id}".encode())]]
+    if role == "owner":
+        rows.append([Button.inline(
+            "🔌 خاموش‌کردن اتصال خودکار پروکسی" if meta.get("auto_proxy_enabled", False) else "🔌 روشن‌کردن اتصال خودکار پروکسی",
+            data=f"auto_proxy_toggle:{account_id}".encode()
+        )])
+        if holder_user:
+            label = "👤 انتقال به پنل عادی" if mode == "test" else "🧪 انتقال به پنل تست"
+            rows.append([Button.inline(label, data=f"user_mode:{holder_id}".encode())])
+        rows.append([
+            Button.inline("⏳ تنظیم مدت", data=f"days:{account_id}".encode()),
+            Button.inline("➕ تمدید", data=f"ext:{account_id}".encode())
+        ])
+        rows.append([Button.inline("🗑 حذف اکانت", data=f"del:{account_id}".encode())])
+    rows.append(back_button(b"accs"))
+    return text, rows
 
-async def callback_handler(event):
-    user_id=int(event.sender_id)
-    if RESTORE_IN_PROGRESS:
-        try: await event.answer('بازیابی در حال اعمال است؛ چند لحظه بعد دوباره بزن.', alert=True)
-        except Exception: pass
+
+
+def requests_panel():
+
+    pending = pending_requests()
+
+    lines = [
+        "🛒 درخواست‌های خرید",
+        "━━━━━━━━━━━━━━━━━━"
+    ]
+
+    if not pending:
+        lines.append("درخواستی در انتظار نیست.")
+
+    rows = []
+
+    for request_id, info in pending.items():
+
+        rows.append([
+            Button.inline(
+                f"#{request_id} • {user_label(info['uid'])}",
+                data=f"rq:{request_id}".encode()
+            )
+        ])
+
+    rows.append(back_button())
+
+    return "\n".join(lines), rows
+
+
+def request_panel(request_id):
+
+    info = STATE["requests"].get(request_id)
+
+    if info is None:
+        return requests_panel()
+
+    text = (
+        f"🛒 درخواست خرید #{request_id}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"کاربر: {user_label(info['uid'])}\n"
+        f"آیدی عددی: {info['uid']}\n"
+        f"زمان: {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(info['time']))}\n"
+        f"وضعیت: {info['status']}"
+    )
+
+    rows = []
+
+    if info["status"] == "pending":
+
+        rows.append([
+            Button.inline("✅ تایید و تعیین مدت", data=f"rq_ok:{request_id}".encode()),
+            Button.inline("❌ رد", data=f"rq_no:{request_id}".encode())
+        ])
+
+    rows.append(back_button(b"rqlist"))
+
+    return text, rows
+
+
+def admins_panel():
+
+    lines = [
+        "👮 مدیریت ادمین‌ها",
+        "━━━━━━━━━━━━━━━━━━",
+        "برای هر ادمین می‌توانی دسترسی‌ها را جداگانه تنظیم کنی."
+    ]
+    rows = []
+    if not STATE["admins"]:
+        lines.append("\nهنوز ادمینی تعیین نشده است.")
+    for admin_id in STATE["admins"]:
+        full_access = bool(STATE.setdefault("admin_permissions", {}).get(str(admin_id), {}).get("owner_full", False))
+        rows.append([Button.inline(
+            f"{'👑 دسترسی کامل مالک' if full_access else '⚙️ دسترسی‌ها'}: {user_label(admin_id)}",
+            data=f"admmanage:{admin_id}".encode()
+        )])
+        rows.append([Button.inline(
+            f"❌ عزل {user_label(admin_id)}",
+            data=f"adm_rm:{admin_id}".encode()
+        )])
+    rows.append([Button.inline("➕ افزودن ادمین", data=b"adm_add")])
+    if STATE["admins"]:
+        rows.append([Button.inline("🌐 تنظیم دسترسی‌ها برای همه ادمین‌ها", data=b"admglobalmenu")])
+        rows.append([
+            Button.inline("✅ فعال‌سازی همه دسترسی‌ها", data=b"adm_all_on"),
+            Button.inline("⛔ قطع همه دسترسی‌ها", data=b"adm_all_off")
+        ])
+    rows.append(back_button())
+    return "\n".join(lines), rows
+
+
+def admin_global_permissions_panel():
+
+    lines = ["🌐 دسترسی‌های عمومی ادمین‌ها", "━━━━━━━━━━━━━━━━━━", "با هر دکمه، همان دسترسی برای همه ادمین‌ها فعال یا غیرفعال می‌شود."]
+    rows = []
+    admin_ids = [int(x) for x in STATE.get("admins", [])]
+    for key, label in ADMIN_PERMISSION_LABELS.items():
+        enabled = bool(admin_ids) and all(admin_has_permission(admin_id, key) for admin_id in admin_ids)
+        rows.append([Button.inline(
+            f"{'🟢 فعال برای همه' if enabled else '⚪ غیرفعال برای بعضی/همه'} | {label}",
+            data=f"admglobal:{key}".encode()
+        )])
+    rows.append([Button.inline("⬅️ بازگشت", data=b"admins")])
+    return "\n".join(lines), rows
+
+
+def codes_panel():
+
+    codes = list(STATE["codes"].items())[-15:]
+
+    lines = [
+        "📜 مدیریت کدهای ویژه",
+        "━━━━━━━━━━━━━━━━━━",
+        "برای قطع کد و اشتراک فعال‌شده با آن، دکمه انقضای همان کد را بزن."
+    ]
+    rows = []
+
+    if not codes:
+        lines.append("\nهنوز کدی ساخته نشده است.")
+
+    for code, info in reversed(codes):
+
+        if info.get("revoked"):
+            state = "⛔ منقضی‌شده توسط مالک"
+        elif info.get("used_by"):
+            state = f"✅ مصرف شد ({user_label(info['used_by'])})"
+        else:
+            state = "🟡 مصرف‌نشده"
+
+        lines.append(f"\n🎟 {code} • {info['days']} روز\n{state}")
+
+        if not info.get("revoked"):
+            rows.append([Button.inline(
+                f"⛔ منقضی‌کردن {code}",
+                data=f"codeexpire:{code}".encode()
+            )])
+
+    rows.append(back_button())
+    return "\n".join(lines), rows
+
+
+# ---------------------------------------------------------
+# LOGIN FLOW (شماره -> کد ورود -> رمز دومرحله‌ای؛ هیچ‌کدام ذخیره نمی‌شوند)
+# ---------------------------------------------------------
+
+DISCLOSURE = (
+    "🔐 قبل از اتصال بخوان:\n\n"
+    "• سلف با اجازه‌ی تو روی اکانتت اجرا می‌شود و فقط در گروه‌هایی که خودت دستور بدهی فعال است.\n"
+    "• شماره، کد ورود و رمز دومرحله‌ای فقط برای ورود استفاده می‌شوند و ذخیره نمی‌شوند.\n"
+    "• نشست (Session) اکانت رمزنگاری‌شده نگهداری می‌شود.\n"
+    "• هر زمان با «حذف اکانت من» نشست بسته و داده‌ها پاک می‌شود. "
+    "از تلگرام ← Devices هم می‌توانی آن را ببندی.\n\n"
+    "با زدن «موافقم» ادامه می‌دهی."
+)
+
+
+async def start_purpose(event, user_id, purpose):
+
+    days, error = validate_purpose(user_id, purpose)
+
+    if error:
+
+        await event.respond(error, buttons=[back_button()])
         return
-    if user_id != OWNER_ID:
-        await event.answer('این پنل فقط برای مالک است.', alert=True); return
-    callback_query = getattr(event, 'query', None)
-    callback_update_id = getattr(callback_query, 'query_id', None)
-    if callback_update_id is None:
-        callback_update_id = getattr(event, 'query_id', None)
-    if callback_update_id is not None:
-        if not claim_telegram_update('private_callback', getattr(event, 'chat_id', OWNER_ID), callback_update_id, user_id):
+
+    is_owner_account = purpose["kind"] == "owner"
+
+    # اکانتی که قبلاً وصل شده: بدون شماره و کد، فقط فعال/تمدید می‌شود
+    if not is_owner_account:
+
+        existing = find_user_account(user_id)
+
+        if existing is not None:
+
+            if accounts[existing].authorized:
+
+                if purpose.get("kind") == "invite":
+                    try:
+                        shown_days = await complete_invitation(user_id, purpose.get("code", ""), existing)
+                    except ValueError as error:
+                        await event.respond(str(error), buttons=[back_button()])
+                        return
+                else:
+                    commit_purpose(user_id, purpose)
+                    if days:
+                        apply_grant(existing, days)
+                    shown_days = days
+
+                text, rows = user_status_panel(user_id)
+                await event.respond(
+                    f"✅ سلف روی اکانت قبلی‌ات فعال شد ({shown_days} روز).\n\n{text}",
+                    buttons=rows
+                )
+
+                return
+
+            # Session باطل‌شده؛ باید دوباره وارد شود
+            await remove_account(existing)
+
+    if len(accounts_meta) >= get_max_accounts():
+
+        await event.respond(
+            f"⚠️ ظرفیت اکانت‌ها ({get_max_accounts()}) تکمیل است. بعداً دوباره امتحان کن.",
+            buttons=[back_button()]
+        )
+
+        return
+
+    await clear_flow(user_id)
+
+    if is_owner_account:
+
+        flows[user_id] = {"step": "phone", "purpose": purpose}
+
+        await event.respond(
+            "📱 شماره اکانت را با کد کشور بفرست.\n"
+            "مثال: +989121234567\n\nبرای لغو: /cancel"
+        )
+
+        return
+
+    flows[user_id] = {"step": "consent", "purpose": purpose}
+
+    await event.respond(
+        DISCLOSURE,
+        buttons=[
+            [Button.inline("✅ موافقم، ادامه", data=b"consent")],
+            [Button.inline("❌ انصراف", data=b"menu")]
+        ]
+    )
+
+
+async def finish_login(event, user_id):
+
+    flow = flows[user_id]
+    temporary = flow["client"]
+    purpose = flow["purpose"]
+
+    await safe_delete(event)  # پاک کردن پیام حاوی کد/رمز
+
+    async def abort(message):
+
+        try:
+            await temporary.log_out()
+        except Exception:
+            pass
+
+        flow["client"] = None
+        flows.pop(user_id, None)
+
+        await event.respond(message, buttons=[back_button()])
+
+    me = await temporary.get_me()
+
+    if any(
+        meta.get("user_id") and meta.get("user_id") == me.id
+        for meta in accounts_meta.values()
+    ):
+
+        await abort("⚠️ این اکانت قبلاً در ربات ثبت شده است.")
+        return
+
+    if len(accounts_meta) >= get_max_accounts():
+
+        await abort(f"⚠️ ظرفیت اکانت‌ها ({get_max_accounts()}) تکمیل شد.")
+        return
+
+    # برای کاربر عادی، مصرف‌شدنِ تست/کد/خرید دوباره بررسی می‌شود
+    days, error = validate_purpose(user_id, purpose)
+
+    if error:
+
+        await abort(error)
+        return
+
+    is_owner_account = purpose["kind"] == "owner"
+    account_id = new_account_id()
+
+    accounts_meta[account_id] = {
+        "name": me.first_name or me.username or account_id,
+        "user_id": me.id,
+        "kind": "owner" if is_owner_account else "user",
+        "bot_user": user_id,
+        "enabled": True,
+        "expires_at": None,
+        "created": int(time.time()),
+        "auto_proxy_enabled": False,
+        "auto_proxy_fingerprint": ""
+    }
+
+    save_session_string(account_id, temporary.session.save())
+
+    await start_account(account_id, temporary)
+
+    flow["client"] = None  # دیگر نباید قطع شود؛ حالا مالکش Account است
+    flows.pop(user_id, None)
+
+    if is_owner_account:
+
+        save_accounts_meta()
+        if piu_config().get("enabled") and piu_config().get("chat_id"):
+            piu_start_tasks()
+
+        text, rows = account_panel(account_id, "owner")
+
+        await event.respond(
+            f"✅ اکانت وصل شد. مدت: نامحدود (از پنل می‌توانی مدت بگذاری).\n\n{text}",
+            buttons=rows
+        )
+
+        return
+
+    if purpose.get("kind") == "invite":
+        try:
+            shown_days = await complete_invitation(user_id, purpose.get("code", ""), account_id)
+        except ValueError as error:
+            # A code may reach its final use while another person is completing
+            # login. Do not leave a newly connected account without a referral.
+            await remove_account(account_id)
+            await event.respond(
+                f"{error}\nاتصال این اکانت لغو شد؛ از دعوت‌کننده کد دیگری بگیر.",
+                buttons=[back_button()]
+            )
+            return
+    else:
+        commit_purpose(user_id, purpose)
+        if days:
+            apply_grant(account_id, days)
+        shown_days = days
+
+    text, rows = user_status_panel(user_id)
+    await event.respond(
+        f"✅ سلف روی اکانتت وصل و فعال شد ({shown_days} روز).\n\n{text}",
+        buttons=rows
+    )
+
+    await notify(
+        OWNER_ID,
+        f"👤 {user_label(user_id)} سلف را وصل کرد.\n"
+        f"نوع: {purpose['kind']} • مدت: {shown_days} روز"
+    )
+
+
+
+# ---------------------------------------------------------
+# BUY
+# ---------------------------------------------------------
+
+def shop():
+
+    data = STATE.setdefault("shop", {})
+
+    data.setdefault("enabled", True)
+    data.setdefault("card", "")
+    data.setdefault("holder", "")
+    data.setdefault("plans", {})
+    data.setdefault("orders", {})
+
+    return data
+
+
+def new_numeric_id(mapping):
+
+    numbers = [int(key) for key in mapping if str(key).isdigit()]
+
+    return str(max(numbers, default=0) + 1)
+
+
+def shop_pending_count():
+
+    return sum(
+        1
+        for order in shop()["orders"].values()
+        if order.get("status") == "receipt"
+    )
+
+
+def money(value):
+
+    return f"{int(value):,} تومان"
+
+
+def format_card(number):
+
+    digits = re.sub(r"\D", "", number or "")
+
+    return " ".join(digits[i:i + 4] for i in range(0, len(digits), 4))
+
+
+def find_open_order(user_id):
+
+    for order_id, order in shop()["orders"].items():
+
+        if order.get("uid") == user_id and order.get("status") == "awaiting_receipt":
+            return order_id
+
+    return None
+
+
+def shop_menu(user_id):
+
+    data = shop()
+
+    lines = ["🛒 خرید اشتراک", "━━━━━━━━━━━━━━━━━━"]
+    rows = []
+
+    if not data["enabled"]:
+
+        lines.append("فروشگاه فعلاً بسته است.")
+
+    elif not data["plans"]:
+
+        lines.append("هنوز اشتراکی تعریف نشده است.")
+
+    else:
+
+        lines.append("یکی از اشتراک‌ها را انتخاب کن:")
+
+        for plan_id, plan in data["plans"].items():
+
+            rows.append([
+                Button.inline(
+                    f"{plan['name']} • {plan['days']} روز • {money(plan['price'])}",
+                    data=f"plan:{plan_id}".encode()
+                )
+            ])
+
+    entitled = int(get_user(user_id).get("entitled_days", 0))
+
+    if entitled > 0:
+
+        rows.append([
+            Button.inline(
+                f"🔌 فعال‌سازی اشتراک خریداری‌شده ({entitled} روز)",
+                data=b"activate"
+            )
+        ])
+
+    open_order = find_open_order(user_id)
+
+    if open_order:
+
+        rows.append([
+            Button.inline(
+                f"📄 ارسال رسید سفارش #{open_order}",
+                data=f"porder:{open_order}".encode()
+            )
+        ])
+
+    rows.append(back_button())
+
+    return "\n".join(lines), rows
+
+
+async def handle_buy(event, user_id):
+
+    text, rows = shop_menu(user_id)
+
+    await show(event, text, rows)
+
+
+def payment_text(order):
+
+    data = shop()
+
+    return (
+        f"💳 پرداخت سفارش #{order['id']}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"اشتراک: {order['plan_name']} ({order['days']} روز)\n"
+        f"مبلغ: {money(order['price'])}\n\n"
+        f"شماره کارت:\n`{format_card(data['card'])}`\n"
+        + (f"به نام: {data['holder']}\n" if data.get("holder") else "")
+        + "\nبعد از واریز، «عکس رسید» یا «شماره پیگیری» را همین‌جا بفرست."
+    )
+
+
+async def grant_order(order):
+
+    """بعد از تایید مالک، اشتراک را برای خریدار فعال می‌کند."""
+
+    user_id = order["uid"]
+    days = int(order["days"])
+
+    existing = find_user_account(user_id)
+
+    if existing is not None and accounts[existing].authorized:
+
+        apply_grant(existing, days)
+
+        text, rows = user_status_panel(user_id)
+
+        await notify(
+            user_id,
+            f"✅ پرداختت تایید شد؛ اشتراک «{order['plan_name']}» ({days} روز) فعال شد.\n\n{text}",
+            buttons=rows
+        )
+
+        return
+
+    user = get_user(user_id)
+    user["entitled_days"] = int(user.get("entitled_days", 0)) + days
+    save_bot_state()
+
+    await notify(
+        user_id,
+        f"✅ پرداختت تایید شد؛ اشتراک «{order['plan_name']}» ({days} روز) برایت ثبت شد.\n"
+        "برای فعال‌شدن، اکانتت را وصل کن:",
+        buttons=[[Button.inline("🔌 اتصال اکانت و فعال‌سازی", data=b"activate")]]
+    )
+
+
+# ---------------------------------------------------------
+# CALLBACKS
+# ---------------------------------------------------------
+
+def accounts_of(user_id):
+
+    return [
+        account_id
+        for account_id, meta in accounts_meta.items()
+        if meta.get("bot_user", OWNER_ID) == user_id
+    ]
+
+
+def owned_account(user_id, account_id):
+
+    meta = accounts_meta.get(account_id)
+
+    if meta is None or meta.get("bot_user", OWNER_ID) != user_id:
+        return None
+
+    return accounts.get(account_id)
+
+
+def shop_admin_panel():
+
+    data = shop()
+
+    text = (
+        "🏪 مدیریت فروشگاه\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"وضعیت: {'🟢 باز' if data['enabled'] else '🔴 بسته'}\n"
+        f"شماره کارت: {format_card(data['card']) or '—'}"
+        + (f" ({data['holder']})" if data.get("holder") else "")
+        + f"\nتعداد اشتراک‌ها: {len(data['plans'])}\n"
+        f"رسید در انتظار تایید: {shop_pending_count()}"
+    )
+
+    rows = [
+        [Button.inline(
+            "🔴 بستن فروشگاه" if data["enabled"] else "🟢 باز کردن فروشگاه",
+            data=b"shoptog"
+        )],
+        [Button.inline("💳 شماره کارت", data=b"shopcard")],
+        [Button.inline(f"📦 اشتراک‌ها ({len(data['plans'])})", data=b"plans")],
+        [Button.inline(f"🧾 رسیدها و سفارش‌ها ({shop_pending_count()})", data=b"orders")],
+        back_button()
+    ]
+
+    return text, rows
+
+
+def plans_panel():
+
+    data = shop()
+
+    lines = ["📦 اشتراک‌ها", "━━━━━━━━━━━━━━━━━━"]
+
+    if not data["plans"]:
+        lines.append("هنوز اشتراکی نساخته‌ای.")
+
+    rows = []
+
+    for plan_id, plan in data["plans"].items():
+
+        rows.append([
+            Button.inline(
+                f"{plan['name']} • {plan['days']} روز • {money(plan['price'])}",
+                data=f"pl:{plan_id}".encode()
+            )
+        ])
+
+    rows.append([Button.inline("➕ افزودن اشتراک", data=b"pladd")])
+    rows.append(back_button(b"shop"))
+
+    return "\n".join(lines), rows
+
+
+def plan_panel(plan_id):
+
+    plan = shop()["plans"].get(plan_id)
+
+    if plan is None:
+        return plans_panel()
+
+    text = (
+        f"📦 {plan['name']}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"⏳ مدت: {plan['days']} روز\n"
+        f"💰 قیمت: {money(plan['price'])}\n\n"
+        f"📝 توضیحات:\n{plan.get('desc') or '—'}"
+    )
+
+    def key(label, field):
+        return Button.inline(label, data=f"ple:{field}:{plan_id}".encode())
+
+    rows = [
+        [key("✏️ اسم", "name"), key("⏳ مدت", "days")],
+        [key("💰 قیمت", "price"), key("📝 توضیحات", "desc")],
+        [Button.inline("🗑 حذف اشتراک", data=f"pldel:{plan_id}".encode())],
+        back_button(b"plans")
+    ]
+
+    return text, rows
+
+
+def orders_panel():
+
+    orders = shop()["orders"]
+
+    waiting = [
+        (order_id, order)
+        for order_id, order in orders.items()
+        if order.get("status") == "receipt"
+    ]
+
+    lines = ["🧾 رسیدها و سفارش‌ها", "━━━━━━━━━━━━━━━━━━"]
+
+    if not waiting:
+        lines.append("رسیدی در انتظار تایید نیست.")
+
+    rows = []
+
+    for order_id, order in waiting:
+
+        rows.append([
+            Button.inline(
+                f"#{order_id} • {user_label(order['uid'])} • {order['plan_name']}",
+                data=f"so:{order_id}".encode()
+            )
+        ])
+
+    recent = list(orders.items())[-5:]
+
+    if recent:
+
+        lines.append("\nآخرین سفارش‌ها:")
+
+        labels = {
+            "awaiting_receipt": "⏳ منتظر رسید",
+            "receipt": "🧾 رسید رسیده",
+            "approved": "✅ تایید شد",
+            "rejected": "❌ رد شد",
+            "canceled": "🚫 لغو شد"
+        }
+
+        for order_id, order in reversed(recent):
+            lines.append(
+                f"#{order_id} • {user_label(order['uid'])} • {order['plan_name']} • "
+                f"{labels.get(order.get('status'), order.get('status'))}"
+            )
+
+    rows.append(back_button(b"shop"))
+
+    return "\n".join(lines), rows
+
+
+def order_panel(order_id):
+
+    order = shop()["orders"].get(order_id)
+
+    if order is None:
+        return orders_panel()
+
+    text = (
+        f"🧾 سفارش #{order_id}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"کاربر: {user_label(order['uid'])}\n"
+        f"آیدی عددی: {order['uid']}\n"
+        f"اشتراک: {order['plan_name']} ({order['days']} روز)\n"
+        f"مبلغ: {money(order['price'])}\n"
+        f"وضعیت: {order.get('status')}"
+    )
+
+    rows = []
+
+    if order.get("status") in ("receipt", "awaiting_receipt"):
+
+        rows.append([
+            Button.inline("✅ تایید و فعال‌سازی", data=f"so_ok:{order_id}".encode()),
+            Button.inline("❌ رد", data=f"so_no:{order_id}".encode())
+        ])
+
+    rows.append(back_button(b"orders"))
+
+    return text, rows
+
+
+BACKGROUND_TASKS = set()
+
+# هر چند ساعت یک‌بار پشتیبان خودکار برای مالک فرستاده شود (۰ = خاموش)
+AUTO_BACKUP_HOURS = 24
+
+
+async def run_broadcast(sender_id, message, recipients):
+
+    sent = 0
+    failed = 0
+
+    for recipient in recipients:
+
+        try:
+
+            await bot.send_message(recipient, message)
+            sent += 1
+
+        except FloodWaitError as error:
+
+            await asyncio.sleep(error.seconds + 1)
+
             try:
-                await event.answer()
+                await bot.send_message(recipient, message)
+                sent += 1
+            except Exception:
+                failed += 1
+
+        except Exception:
+
+            failed += 1
+
+        await asyncio.sleep(0.06)
+
+    await notify(
+        sender_id,
+        "📢 ارسال همگانی تمام شد.\n"
+        f"✅ موفق: {sent}\n"
+        f"❌ ناموفق: {failed} (مثلاً کاربرانی که ربات را مسدود کرده‌اند)"
+    )
+
+
+def make_backup_zip():
+
+    # Flush every in-memory setting before archiving. All of these sections live
+    # in bot_state.json, but naming them in the manifest makes the backup scope
+    # explicit and allows future versions to validate migrations.
+    if PROXYHUNTER is not None:
+        PROXYHUNTER.checkpoint()
+        PROXYHUNTER.cfg()
+    if PROXYFINDER is not None:
+        PROXYFINDER.cfg()
+    if V2RAYFINDER is not None:
+        V2RAYFINDER.cfg()
+    save_bot_state()
+    save_accounts_meta()
+
+    path = Path(tempfile.gettempdir()) / f"backup_{time.strftime('%Y%m%d_%H%M%S')}.zip"
+    manifest = {
+        "format": "piupiu-proxy-backup",
+        "version": 2,
+        "created_at": int(time.time()),
+        "includes": [
+            "bot_state.json (including piu_piu, servicewatch, proxy_finder, v2ray_finder)",
+            "servicewatch.sqlite3 and SQLite sidecar data after checkpoint",
+            "accounts.json and encrypted account sessions",
+            "managed group/channel registry and publishing destinations",
+            "support media and other files stored under DATA_DIR",
+        ],
+    }
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+
+        # Explicit manifest first; then archive the complete persistent data
+        # directory so newly-added modules are included automatically.
+        archive.writestr("backup_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        for item in DATA_DIR.rglob("*"):
+            if (
+                item.is_file()
+                and not item.name.startswith("login_bot")
+                and item.suffix != ".tmp"
+                and item.resolve() != path.resolve()
+            ):
+                archive.write(item, item.relative_to(DATA_DIR).as_posix())
+
+    return path
+
+
+
+
+async def send_backup(user_id, automatic=False):
+
+    path = make_backup_zip()
+
+    try:
+
+        await bot.send_file(
+            user_id,
+            str(path),
+            caption=(
+                ("🕒 پشتیبان خودکار" if automatic else "📦 پشتیبان")
+                + "\nشامل تنظیمات پیو پیو، ServiceWatch، پروکسی‌یاب، کانفیگ‌یاب، "
+                "گروه‌ها و کانال‌های انتخاب‌شده برای انتشار، اکانت‌ها، Sessionهای رمزنگاری‌شده، "
+                "تاریخچه و فایل‌های ذخیره‌شده است. SESSION_KEY را جدا و امن نگه دار.\n"
+                "برای بازیابی: پنل مالک ← ♻️ بازیابی"
+            )
+        )
+
+    finally:
+
+        try:
+            path.unlink()
+        except Exception:
+            pass
+
+
+def restore_backup_zip(path):
+
+    if not zipfile.is_zipfile(path):
+        return False, "این فایل zip معتبر نیست."
+
+    root = DATA_DIR.resolve()
+
+    with zipfile.ZipFile(path) as archive:
+
+        names = [name for name in archive.namelist() if not name.endswith("/")]
+
+        if "accounts.json" not in names and "bot_state.json" not in names:
+            return False, "این فایل، پشتیبان این ربات به نظر نمی‌رسد."
+
+        for name in names:
+
+            target = (DATA_DIR / name).resolve()
+
+            if root not in target.parents:
+                return False, "مسیر نامعتبر در فایل."
+
+        for name in names:
+
+            if Path(name).name.startswith("login_bot"):
+                continue
+
+            target = DATA_DIR / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+
+            with archive.open(name) as source, open(target, "wb") as output:
+                shutil.copyfileobj(source, output)
+
+    return True, "OK"
+
+
+async def reload_from_disk():
+
+    for account in list(accounts.values()):
+
+        account.stop_tasks()
+
+        try:
+            await account.client.disconnect()
+        except Exception:
+            pass
+
+    accounts.clear()
+
+    load_bot_state()
+    load_accounts_meta()
+
+    broken = []
+
+    for account_id in list(accounts_meta):
+
+        try:
+
+            account = await start_account(account_id)
+
+            if not account.authorized:
+                broken.append(accounts_meta[account_id].get("name", account_id))
+
+        except Exception as error:
+
+            print("[RELOAD ERROR]", account_id, repr(error))
+            broken.append(accounts_meta[account_id].get("name", account_id))
+
+    return broken
+
+
+async def auto_backup_loop():
+
+    if AUTO_BACKUP_HOURS <= 0:
+        return
+
+    while True:
+
+        await asyncio.sleep(AUTO_BACKUP_HOURS * 3600)
+
+        try:
+            await send_backup(OWNER_ID, automatic=True)
+        except Exception as error:
+            print("[AUTO BACKUP ERROR]", repr(error))
+
+
+def keypad_text(flow, header=None):
+
+    length = flow.get("code_len") or 5
+    digits = flow.get("digits", "")
+
+    slots = max(length, len(digits))
+
+    mask = " ".join(
+        ["●"] * len(digits) + ["○"] * (slots - len(digits))
+    )
+
+    return (
+        f"{header or '🔢 کد ورود'}\n\n"
+        "کد را با دکمه‌های زیر وارد کن:\n\n"
+        f"🔢  {mask}\n\n"
+        "برای لغو: /cancel"
+    )
+
+
+def keypad_buttons():
+
+    def key(label, data):
+        return Button.inline(label, data=data.encode())
+
+    return [
+        [key("1", "kp:1"), key("2", "kp:2"), key("3", "kp:3")],
+        [key("4", "kp:4"), key("5", "kp:5"), key("6", "kp:6")],
+        [key("7", "kp:7"), key("8", "kp:8"), key("9", "kp:9")],
+        [key("⌫", "kp:del"), key("0", "kp:0"), key("✅", "kp:ok")],
+        [key("❌ انصراف", "kp:cancel")]
+    ]
+
+
+async def attempt_code(event, user_id, code):
+
+    flow = flows.get(user_id)
+
+    if not flow or flow.get("step") != "code":
+        return
+
+    temporary = flow["client"]
+    flow["digits"] = ""
+
+    try:
+
+        await temporary.sign_in(
+            phone=flow["phone"],
+            code=code,
+            phone_code_hash=flow["hash"]
+        )
+
+    except SessionPasswordNeededError:
+
+        flow["step"] = "password"
+
+        await event.respond("🔐 رمز تأیید دومرحله‌ای را بفرست.")
+        return
+
+    except PhoneCodeInvalidError:
+
+        await event.respond(
+            keypad_text(flow, "❌ کد اشتباه بود. دوباره وارد کن."),
+            buttons=keypad_buttons()
+        )
+        return
+
+    except PhoneCodeExpiredError:
+
+        await clear_flow(user_id)
+        await event.respond("⌛ کد منقضی شد. دوباره از /start شروع کن.")
+        return
+
+    except Exception as error:
+
+        await event.respond(f"❌ خطا: {error}")
+        return
+
+    await finish_login(event, user_id)
+
+
+async def dispatch_callback(event, user_id, action, argument):
+    """Route inline-button actions; game-only modules are not part of this build."""
+    role = role_of(user_id)
+    is_owner = role == "owner"
+    is_staff = role in ("owner", "admin")
+
+    if role == "user" and get_user(int(user_id)).get("panel_mode") == "test":
+        allowed = {"menu", "status", "myproxy_toggle", "auto_proxy_toggle", "testmode"}
+        if action not in allowed:
+            return "🧪 پنل تست فقط قابلیت مشاهده وضعیت و اتصال خودکار پروکسی را دارد."
+
+    if action.startswith("pp_"):
+        if not piu_owner_allowed(user_id):
+            return "⛔ این بخش فقط برای مالک اصلی ربات است."
+        cfg = piu_config()
+        if action == "pp_menu":
+            text, rows = piu_panel()
+            await show(event, text, rows)
+            return None
+        if action == "pp_groups":
+            choices, error = await piu_group_choices()
+            if error:
+                return error
+            if not choices:
+                return "هیچ گروه قابل‌دسترسی برای سشن مالک پیدا نشد."
+            rows = [[Button.inline(title, data=f"pp_group:{peer_id}".encode())] for peer_id, title in choices]
+            rows.append([Button.inline("⬅️ بازگشت", data=b"pp_menu")])
+            await show(event, "🎯 گروه بازی را انتخاب کن:", rows)
+            return None
+        if action == "pp_group":
+            try:
+                peer_id = int(argument)
+            except (TypeError, ValueError):
+                return "شناسه گروه نامعتبر است."
+            choices, error = await piu_group_choices()
+            selected = next(((pid, title) for pid, title in choices if pid == peer_id), None)
+            if selected is None:
+                return error or "گروه در فهرست سشن مالک پیدا نشد."
+            cfg["chat_id"], cfg["chat_title"] = selected
+            save_bot_state()
+            text, rows = piu_panel()
+            await show(event, "✅ گروه پیو ذخیره شد.\n\n" + text, rows)
+            return None
+        if action == "pp_toggle":
+            if not cfg.get("chat_id"):
+                return "ابتدا گروه پیو را انتخاب کن."
+            cfg["enabled"] = not bool(cfg.get("enabled"))
+            cfg["last_error"] = ""
+            save_bot_state()
+            if cfg["enabled"]:
+                piu_start_tasks()
+            else:
+                piu_stop_tasks()
+            text, rows = piu_panel()
+            await show(event, text, rows)
+            return None
+        if action == "pp_intervals":
+            values = (1, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440)
+            rows = [[Button.inline(f"{v} دقیقه", data=f"pp_interval:{v}".encode()) for v in values[i:i+3]]
+                    for i in range(0, len(values), 3)]
+            rows.append([Button.inline("✍️ مقدار دلخواه", data=b"pp_interval_custom")])
+            rows.append([Button.inline("⬅️ بازگشت", data=b"pp_menu")])
+            await show(event, "⏱ فاصله خزانه را برحسب دقیقه انتخاب کن (۱ تا ۱۴۴۰):", rows)
+            return None
+        if action == "pp_interval":
+            try:
+                minutes = int(argument)
+            except (TypeError, ValueError):
+                return "عدد فاصله معتبر نیست."
+            if not 1 <= minutes <= 1440:
+                return "فاصله باید بین ۱ تا ۱۴۴۰ دقیقه باشد."
+            cfg["treasury_interval_minutes"] = minutes
+            save_bot_state()
+            text, rows = piu_panel()
+            await show(event, text, rows)
+            return None
+        if action == "pp_interval_custom":
+            await clear_flow(user_id)
+            flows[user_id] = {"step": "piu_interval"}
+            await event.respond("✍️ فاصله خزانه را به دقیقه بفرست (۱ تا ۱۴۴۰).\nبرای لغو: /cancel")
+            return None
+
+    if action.startswith(("proxy_", "v2ray_")):
+        if PROXYHUNTER is None:
+            return "Proxy/ServiceWatch هنوز راه‌اندازی نشده است."
+        return await proxy_owner_callback(
+            event, user_id, action, argument, PROXYHUNTER, STATE, OWNER_ID,
+            flows, clear_flow, show, save_bot_state
+        )
+
+    if action in ("myproxy_toggle", "auto_proxy_toggle"):
+        account_id = str(argument or "")
+        meta = accounts_meta.get(account_id)
+        if meta is None:
+            return "اکانت پیدا نشد."
+        is_account_owner = int(meta.get("bot_user", -1) or -1) == int(user_id)
+        if not (is_owner or is_account_owner):
+            return "⛔ فقط مالک یا صاحب همین اکانت می‌تواند این تنظیم را تغییر دهد."
+        desired = not bool(meta.get("auto_proxy_enabled", False))
+        if desired and (PROXYFINDER is None or not PROXYFINDER.cfg().get("auto_connect_enabled", False)):
+            return "مالک باید ابتدا اتصال خودکار سراسری را در Proxy Finder فعال کند."
+        outcome = await configure_account_auto_proxy(account_id, desired)
+        save_accounts_meta()
+        if is_owner and not is_account_owner:
+            text, rows = account_panel(account_id, "owner")
+        else:
+            text, rows = user_status_panel(user_id)
+        await show(event, ("✅ " if outcome.get("ok") else "⚠️ ") + outcome.get("message", "") + "\n\n" + text, rows)
+        return None
+
+    if action == "user_mode":
+        if role_of(user_id) != "owner":
+            return "⛔ فقط مالک می‌تواند حالت پنل کاربران را تغییر دهد."
+        try:
+            target_id = int(argument)
+        except (TypeError, ValueError):
+            return "شناسه کاربر نامعتبر است."
+        if role_of(target_id) != "user":
+            return "این تنظیم فقط برای کاربران عادی است؛ نقش مالک و ادمین پنل جداگانه دارد."
+        user = get_user(target_id)
+        user["panel_mode"] = "test" if user.get("panel_mode") != "test" else "normal"
+        save_bot_state()
+        text, rows = user_detail_panel(target_id)
+        await show(event, "✅ حالت پنل کاربر تغییر کرد.\n\n" + text, rows)
+        return None
+
+
+    if action == "maxacc":
+        if role_of(user_id) != "owner":
+            return "⛔ فقط مالک می‌تواند ظرفیت اتصال سلف‌ها را تغییر دهد."
+        current = get_max_accounts()
+        rows = [
+            [Button.inline("➖ ۱", data=f"maxacc_set:{max(1, current-1)}".encode()), Button.inline("➕ ۱", data=f"maxacc_set:{min(500, current+1)}".encode())],
+            [Button.inline("۱۰", data=b"maxacc_set:10"), Button.inline("۲۰", data=b"maxacc_set:20"), Button.inline("۵۰", data=b"maxacc_set:50")],
+            [Button.inline("۱۰۰", data=b"maxacc_set:100"), Button.inline("۲۰۰", data=b"maxacc_set:200"), Button.inline("۵۰۰", data=b"maxacc_set:500")],
+            [Button.inline("⬅️ پنل مالک", data=b"menu")],
+        ]
+        await show(event, f"👥 تنظیم ظرفیت اتصال سلف‌ها\n━━━━━━━━━━━━━━━━━━\nظرفیت فعلی: {current}\nاکانت‌های متصل: {len(accounts_meta)}\n\nحداکثر تعداد اکانت‌های قابل اتصال را انتخاب کن:", rows)
+        return None
+
+    if action == "maxacc_set":
+        if role_of(user_id) != "owner":
+            return "⛔ فقط مالک مجاز است."
+        try:
+            value = max(1, min(500, int(argument)))
+        except (TypeError, ValueError):
+            return "عدد ظرفیت معتبر نیست."
+        if value < len(accounts_meta):
+            return f"ظرفیت نمی‌تواند کمتر از تعداد اکانت‌های متصل فعلی ({len(accounts_meta)}) باشد."
+        STATE["max_accounts"] = value
+        save_bot_state()
+        rows = [[Button.inline("⬅️ بازگشت به تنظیم ظرفیت", data=b"maxacc")], [Button.inline("پنل مالک", data=b"menu")]]
+        await show(event, f"✅ ظرفیت اتصال سلف‌ها روی {value} اکانت تنظیم شد.", rows)
+        return None
+
+    if action == "supportapp":
+        await send_support_webapp_button(user_id)
+        return None
+
+    if action == "testmode":
+        if int(user_id) in TEST_MODE_USERS:
+            TEST_MODE_USERS.discard(int(user_id))
+            await clear_flow(user_id)
+            text, rows = menu_for(user_id)
+            await show(event, "✅ حالت تست خاموش شد؛ دسترسی‌های قبلی تو برگشت.\n\n" + text, rows)
+        else:
+            if role_of(user_id) not in ("owner", "admin"):
+                return "⛔ این گزینه فقط برای مالک و ادمین است."
+            TEST_MODE_USERS.add(int(user_id))
+            await clear_flow(user_id)
+            text, rows = user_menu(user_id)
+            await show(
+                event,
+                "🧪 حالت تست فعال شد.\n\nاکنون ربات با تو مانند یک کاربر عادی رفتار می‌کند و دکمه‌های مدیریتی پنهان و مسدود هستند.\nبرای بازگشت، «خروج از حالت تست» را بزن.\n\n" + text,
+                rows
+            )
+        return None
+
+    if action == "menu":
+
+        await clear_flow(user_id)
+
+        text, rows = menu_for(user_id)
+        await show(event, text, rows)
+        return None
+
+    if action == "trial":
+
+        await start_purpose(event, user_id, {"kind": "trial"})
+        return None
+
+    if action == "usecode":
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "enter_code"}
+
+        await event.respond(
+            "🔑 کد ویژه را بفرست.\nبرای لغو: /cancel"
+        )
+        return None
+
+    if action == "invmenu":
+
+        text, rows = invite_user_panel(user_id)
+        await show(event, text, rows)
+        return None
+
+    if action == "invshow":
+
+        user = get_user(user_id)
+        code = user.get("invite_code")
+        if not code or code not in invite_store()[0]:
+            return "هنوز کد دعوتی نداری."
+        info = invite_store()[0].get(code, {})
+        used = int(info.get("uses", 0))
+        left = max(0, INVITE_MAX_USES - used)
+        await show(
+            event,
+            f"🎟 کد دعوت تو\\n━━━━━━━━━━━━━━━━━━\\n`{code}`\\n\\nاستفاده‌شده: {used}/{INVITE_MAX_USES}\\nدفعات باقی‌مانده: {left}\\nهر کاربر فقط یک‌بار می‌تواند از سیستم دعوت استفاده کند.",
+            [[Button.inline("⬅️ بازگشت", data=b"invmenu")]]
+        )
+        return None
+
+    if action == "invmake":
+
+        code, wait_seconds = create_user_invite_code(user_id)
+        if code is None:
+            days = wait_seconds // 86400
+            hours = (wait_seconds % 86400) // 3600
+            minutes = (wait_seconds % 3600) // 60
+            return f"⏳ کد جدید هنوز قابل ساخت نیست؛ {days} روز و {hours} ساعت و {minutes} دقیقه دیگر دوباره تلاش کن."
+        text, rows = invite_user_panel(user_id)
+        if wait_seconds > 0:
+            await show(
+                event,
+                f"ℹ️ قبلاً در این بازه کد ساخته‌ای؛ کد فعلی تو همچنان قابل استفاده است:\n`{code}`\n\n{text}",
+                rows
+            )
+        else:
+            await show(event, f"✅ کد دعوت جدید ساخته شد:\n`{code}`\n\n{text}", rows)
+        return None
+
+    if action == "inventer":
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "invite_code"}
+        await event.respond("✍️ کد دعوت را بفرست.\\nبرای لغو: /cancel")
+        return None
+
+    if action in ("bug", "suggest"):
+
+        await clear_flow(user_id)
+        kind_label = "گزارش باگ" if action == "bug" else "پیشنهاد بروزرسانی"
+        flows[user_id] = {"step": "support_new", "kind": action, "kind_label": kind_label}
+        await event.respond(
+            f"{ '🐞' if action == 'bug' else '💡' } {kind_label}\n"
+            "پیام، عکس، ویدیو، فایل، ویس، گیف یا استیکر را بفرست.\n"
+            "بعد از ثبت، از همین گفت‌وگو می‌توانی با پشتیبانی ادامه بدهی.\nبرای لغو: /cancel"
+        )
+        return None
+
+    if action == "buy":
+
+        await handle_buy(event, user_id)
+        return None
+
+    if action == "status":
+
+        text, rows = user_status_panel(user_id)
+        await show(event, text, rows)
+        return None
+
+    if action == "consent":
+        flow = flows.get(user_id)
+        if not flow or flow.get("step") != "consent":
+            return "این مرحله منقضی شده؛ دوباره از /start شروع کن."
+        flow["step"] = "phone"
+        await event.respond(
+            "📱 شماره اکانت خودت را با کد کشور بفرست.\n"
+            "مثال: +989121234567\n\nبرای لغو: /cancel"
+        )
+        return None
+
+    if action == "plan":
+
+        data = shop()
+        plan = data["plans"].get(argument)
+
+        if not data["enabled"]:
+            return "فروشگاه فعلاً بسته است."
+
+        if plan is None:
+            return "این اشتراک دیگر وجود ندارد."
+
+        text = (
+            f"📦 {plan['name']}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"⏳ مدت: {plan['days']} روز\n"
+            f"💰 قیمت: {money(plan['price'])}\n\n"
+            f"{plan.get('desc') or '—'}"
+        )
+
+        await show(
+            event,
+            text,
+            [
+                [
+                    Button.inline("✅ تایید خرید", data=f"pbuy:{argument}".encode()),
+                    Button.inline("❌ انصراف", data=b"buy")
+                ]
+            ]
+        )
+        return None
+
+    if action == "pbuy":
+
+        data = shop()
+        plan = data["plans"].get(argument)
+
+        if not data["enabled"]:
+            return "فروشگاه فعلاً بسته است."
+
+        if plan is None:
+            return "این اشتراک دیگر وجود ندارد."
+
+        if not data.get("card"):
+            return "شماره کارت هنوز تنظیم نشده؛ به مالک پیام بده."
+
+        # سفارش باز قبلی همین کاربر لغو می‌شود
+        for old in data["orders"].values():
+
+            if old.get("uid") == user_id and old.get("status") == "awaiting_receipt":
+                old["status"] = "canceled"
+
+        order_id = new_numeric_id(data["orders"])
+
+        order = {
+            "id": order_id,
+            "uid": user_id,
+            "plan_id": argument,
+            "plan_name": plan["name"],
+            "days": int(plan["days"]),
+            "price": int(plan["price"]),
+            "status": "awaiting_receipt",
+            "created": int(time.time())
+        }
+
+        data["orders"][order_id] = order
+        save_bot_state()
+
+        await notify(
+            OWNER_ID,
+            f"🛍 سفارش جدید #{order_id}\n"
+            f"کاربر: {user_label(user_id)}\n"
+            f"اشتراک: {plan['name']} ({plan['days']} روز) • {money(plan['price'])}\n"
+            "منتظر واریز و ارسال رسید است."
+        )
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "receipt", "order_id": order_id}
+
+        await show(
+            event,
+            payment_text(order),
+            [[Button.inline("❌ لغو سفارش", data=f"pcancel:{order_id}".encode())]]
+        )
+        return None
+
+    if action == "pcancel":
+
+        order = shop()["orders"].get(argument)
+
+        if order is not None and order.get("uid") == user_id and order.get("status") == "awaiting_receipt":
+
+            order["status"] = "canceled"
+            save_bot_state()
+
+        await clear_flow(user_id)
+
+        text, rows = shop_menu(user_id)
+        await show(event, text, rows)
+        return None
+
+    if action == "porder":
+
+        order = shop()["orders"].get(argument)
+
+        if order is None or order.get("uid") != user_id or order.get("status") != "awaiting_receipt":
+            return "این سفارش دیگر در انتظار رسید نیست."
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "receipt", "order_id": argument}
+
+        await show(
+            event,
+            payment_text(order),
+            [[Button.inline("❌ لغو سفارش", data=f"pcancel:{argument}".encode())]]
+        )
+        return None
+
+    if action == "activate":
+
+        await start_purpose(event, user_id, {"kind": "buy"})
+        return None
+
+    if action == "kp":
+
+        flow = flows.get(user_id)
+
+        if not flow or flow.get("step") != "code":
+            return "این مرحله منقضی شده؛ دوباره از /start شروع کن."
+
+        digits = flow.get("digits", "")
+
+        if argument == "cancel":
+
+            await clear_flow(user_id)
+
+            text, rows = menu_for(user_id)
+            await show(event, text, rows)
+            return None
+
+        if argument == "ok":
+
+            if not digits:
+                return "اول کد را وارد کن."
+
+            await attempt_code(event, user_id, digits)
+            return None
+
+        if argument == "del":
+
+            if not digits:
+                return None
+
+            digits = digits[:-1]
+
+        elif argument.isdigit() and len(argument) == 1:
+
+            if len(digits) >= 8:
+                return None
+
+            digits += argument
+
+        else:
+
+            return None
+
+        flow["digits"] = digits
+
+        code_len = flow.get("code_len")
+
+        # وقتی تعداد ارقام کد به طول واقعی رسید، خودکار ارسال می‌شود
+        if code_len and len(digits) == code_len:
+
+            await attempt_code(event, user_id, digits)
+            return None
+
+        await show(event, keypad_text(flow), keypad_buttons())
+        return None
+
+    if action == "udel":
+
+        await show(
+            event,
+            "🗑 اکانتت حذف شود؟\n"
+            "سلف خاموش می‌شود، نشست از تلگرام خارج می‌شود و داده‌هایت پاک می‌شود.",
+            [
+                [Button.inline("✅ بله، حذف کن", data=b"udelok")],
+                [Button.inline("⬅️ نه", data=b"status")]
+            ]
+        )
+        return None
+
+    if action == "udelok":
+
+        account_id = find_user_account(user_id)
+
+        if account_id is not None:
+            await remove_account(account_id)
+
+        text, rows = user_menu(user_id)
+        await show(event, "✅ اکانتت حذف شد.\n\n" + text, rows)
+        return None
+
+    if action == "ticketuser":
+        item = support_store().get(argument)
+        if item is None or int(item.get("user_id", 0)) != int(user_id) or item.get("status", "open") != "open":
+            return "این گفت‌وگو در دسترس نیست یا بسته شده است."
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "support_user_reply", "ticket_id": argument}
+        await event.respond("✍️ پیام بعدی‌ات را برای پشتیبانی بفرست؛ رسانه هم قابل ارسال است.\nبرای لغو: /cancel")
+        return None
+
+    if not is_staff:
+        return "⛔ دسترسی نداری."
+
+    if role == "admin":
+        required_permission = {
+            "accs": "accounts", "acc": "accounts", "tog": "accounts",
+            "newcode": "codes", "bc": "broadcast", "bc_ok": "broadcast",
+            "bc_no": "broadcast", "invlist": "invites", "invdet": "invites",
+            "invedit": "invites", "invvalid": "invites", "invinvalid": "invites",
+            "supportlist": "support", "ticket": "support", "ticketreply": "support",
+            "ticketclose": "support"
+        }.get(action)
+        if required_permission and not admin_has_permission(user_id, required_permission):
+            return "⛔ مالک دسترسی این بخش را برای تو فعال نکرده است."
+
+    if action == "supportlist":
+        text, rows = support_list_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "ticket":
+        item = support_store().get(argument)
+        if item is None:
+            return "این گفت‌وگو پیدا نشد."
+        text, rows = support_ticket_panel(argument)
+        await show(event, text, rows)
+        return None
+
+    if action == "ticketreply":
+        item = support_store().get(argument)
+        if item is None or item.get("status", "open") != "open":
+            return "این گفت‌وگو بسته شده یا وجود ندارد."
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "support_reply", "ticket_id": argument}
+        await event.respond("✍️ پاسخ خود را بفرست؛ متن، عکس، ویس، گیف، استیکر و فایل پشتیبانی می‌شود.\nبرای لغو: /cancel")
+        return None
+
+    if action == "ticketclose":
+        item = support_store().get(argument)
+        if item is None:
+            return "این گفت‌وگو پیدا نشد."
+        item["status"] = "closed"
+        item["closed_at"] = int(time.time())
+        save_bot_state()
+        await notify(int(item["user_id"]), f"🔒 گفت‌وگوی پشتیبانی #{argument} بسته شد. اگر موضوع تازه‌ای داری از /start یک گزارش جدید ثبت کن.")
+        text, rows = support_ticket_panel(argument)
+        await show(event, text, rows)
+        return None
+
+    if action == "users" and is_owner:
+        text, rows = users_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "userdet" and is_owner:
+        text, rows = user_detail_panel(argument)
+        await show(event, text, rows)
+        return None
+
+    if action == "accs":
+
+        text, rows = accounts_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "acc":
+
+        if argument not in accounts_meta:
+            return "این اکانت وجود ندارد."
+
+        text, rows = account_panel(argument, role)
+        await show(event, text, rows)
+        return None
+
+    if action == "tog":
+
+        meta = accounts_meta.get(argument)
+
+        if meta is None:
+            return "این اکانت وجود ندارد."
+
+        if meta.get("enabled"):
+
+            disable_account(argument)
+
+        else:
+
+            expires_at = meta.get("expires_at")
+
+            if expires_at and time.time() >= expires_at:
+
+                return (
+                    "مدت این اکانت تمام شده؛ مالک باید مدت را تنظیم یا تمدید کند."
+                )
+
+            meta["enabled"] = True
+            save_accounts_meta()
+
+            if argument in accounts:
+                resume_account(accounts[argument])
+
+        text, rows = account_panel(argument, role)
+        await show(event, text, rows)
+        return None
+
+    if action == "newcode":
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "newcode"}
+
+        await event.respond(
+            "🎟 مدت کد را به روز بفرست.\n"
+            "برای ساخت چند کد با همان مدت، عدد دوم را بده: مثلاً «10 5» = ۵ کد ۱۰ روزه (حداکثر ۲۰).\n"
+            "هر کد یک‌بار مصرف است.\n\nبرای لغو: /cancel"
+        )
+        return None
+
+    if action == "bc":
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "broadcast"}
+
+        await event.respond(
+            "📢 پیام همگانی\n\n"
+            "پیام یا فایل را بفرست (متن، عکس، ویدیو، فایل، ...).\n"
+            f"برای همه‌ی کسانی که ربات را استارت کرده‌اند ({max(len(STATE['users']) - 1, 0)} نفر) ارسال می‌شود.\n"
+            "برای لغو: /cancel"
+        )
+        return None
+
+    if action == "bc_ok":
+
+        flow = flows.get(user_id)
+
+        if not flow or flow.get("step") != "broadcast_confirm":
+            return "این مرحله منقضی شده؛ دوباره از پنل شروع کن."
+
+        message = flow["message"]
+
+        recipients = [
+            int(key)
+            for key in STATE["users"]
+            if int(key) != user_id
+        ]
+
+        flows.pop(user_id, None)
+
+        task = asyncio.create_task(run_broadcast(user_id, message, recipients))
+        BACKGROUND_TASKS.add(task)
+        task.add_done_callback(BACKGROUND_TASKS.discard)
+
+        await show(
+            event,
+            f"📤 ارسال برای {len(recipients)} کاربر شروع شد. بعد از پایان گزارش می‌دهم.",
+            [back_button()]
+        )
+        return None
+
+    if action == "bc_no":
+
+        await clear_flow(user_id)
+
+        text, rows = menu_for(user_id)
+        await show(event, text, rows)
+        return None
+
+    if action == "invlist":
+
+        text, rows = owner_invites_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "invdet":
+
+        text, rows = owner_invite_detail(argument)
+        await show(event, text, rows)
+        return None
+
+    if action in ("invvalid", "invinvalid"):
+        invite_id = argument
+        invite = invite_store()[1].get(str(invite_id))
+        if invite is None:
+            return "این دعوت پیدا نشد."
+        if invite.get("review_status") not in ("pending", "watching", "active"):
+            return "این دعوت قبلاً تعیین تکلیف شده است."
+        if action == "invvalid":
+            invite["review_status"] = "valid"
+            invite["reviewed_by"] = user_id
+            invite["reviewed_at"] = int(time.time())
+            save_bot_state()
+            await notify(int(invite["inviter_id"]), f"✅ دعوت ثبت‌شده توسط تو (#{invite_id}) معتبر تأیید شد.")
+            result = "✅ دعوت معتبر تأیید شد."
+        else:
+            if invite.get("reward_revoked"):
+                return "جایزه این دعوت قبلاً لغو شده است."
+            inviter_id = int(invite["inviter_id"])
+            days = int(invite.get("inviter_bonus_days", INVITE_INVITER_DAYS))
+            if "inviter_reward_account_id" in invite:
+                account_id = invite.get("inviter_reward_account_id")
+            else:
+                legacy_account_id = find_user_account(inviter_id)
+                legacy_account = accounts.get(legacy_account_id) if legacy_account_id else None
+                account_id = legacy_account_id if legacy_account is not None and legacy_account.authorized else None
+            if account_id and account_id in accounts_meta:
+                meta = accounts_meta[account_id]
+                expires = meta.get("expires_at")
+                if expires:
+                    updated = max(int(time.time()), int(expires - days * 86400))
+                    meta["expires_at"] = updated
+                    if updated <= time.time():
+                        meta["enabled"] = False
+                        account_obj = accounts.get(account_id)
+                        if account_obj:
+                            account_obj.stop_tasks()
+                    save_accounts_meta()
+                else:
+                    inviter_user = get_user(inviter_id)
+                    inviter_user["entitled_days"] = max(0, int(inviter_user.get("entitled_days", 0)) - days)
+                    save_bot_state()
+            else:
+                inviter_user = get_user(inviter_id)
+                inviter_user["entitled_days"] = max(0, int(inviter_user.get("entitled_days", 0)) - days)
+                save_bot_state()
+            invite["review_status"] = "invalid"
+            invite["reward_revoked"] = True
+            invite["reviewed_by"] = user_id
+            invite["reviewed_at"] = int(time.time())
+            save_bot_state()
+            await notify(inviter_id, f"⚠️ دعوت #{invite_id} نامعتبر تشخیص داده شد؛ جایزه {days} روزه دعوت‌کننده لغو شد.")
+            result = f"❌ دعوت نامعتبر شد و {days} روز جایزه دعوت‌کننده لغو شد."
+        detail, rows = owner_invite_detail(invite_id)
+        await show(event, result + "\n\n" + detail, rows)
+        return None
+
+    if action == "codeexpire":
+
+        code, info = find_code(argument)
+
+        if info is None:
+            return "این کد پیدا نشد."
+
+        if info.get("revoked"):
+            text, rows = codes_panel()
+            await show(event, "این کد قبلاً منقضی شده است.\n\n" + text, rows)
+            return None
+
+        now = int(time.time())
+        info["revoked"] = True
+        info["revoked_at"] = now
+        info["revoked_by"] = int(user_id)
+
+        affected_user = info.get("used_by")
+        account_id = None
+
+        if affected_user is not None:
+            try:
+                affected_user = int(affected_user)
+                account_id = find_user_account(affected_user)
+            except (TypeError, ValueError):
+                affected_user = None
+
+        if account_id and account_id in accounts_meta:
+            meta = accounts_meta[account_id]
+            meta["expires_at"] = now
+            meta["enabled"] = False
+            save_accounts_meta()
+
+            account_obj = accounts.get(account_id)
+            if account_obj is not None:
+                account_obj.stop_tasks()
+
+            await notify(
+                affected_user,
+                "⛔ کد ویژه‌ای که با آن اشتراک فعال کرده بودی، توسط مالک منقضی شد؛ "
+                "بنابراین اشتراک و اجرای سلفت نیز متوقف شده است."
+            )
+
+        save_bot_state()
+
+        result = "✅ کد ویژه منقضی شد."
+        if account_id:
+            result += "\n⛔ اشتراک کاربر استفاده‌کننده نیز فوراً پایان یافت و سلف او متوقف شد."
+        elif affected_user is not None:
+            result += "\nاین کد استفاده شده بود، اما اکانت فعالی برای آن کاربر پیدا نشد."
+        else:
+            result += "\nاین کد هنوز استفاده نشده بود و دیگر قابل استفاده نیست."
+
+        text, rows = codes_panel()
+        await show(event, result + "\n\n" + text, rows)
+        return None
+
+    if action == "invreward":
+        if not is_owner:
+            return "⛔ فقط مالک می‌تواند جایزه دعوت را تغییر دهد."
+        current = STATE.setdefault("invite_settings", {"inviter_days": INVITE_INVITER_DAYS, "invitee_days": INVITE_JOINER_DAYS})
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "invite_reward_settings"}
+        await event.respond(
+            f"🎁 تنظیم جایزه دعوت\nفعلی: دعوت‌کننده {current.get('inviter_days', 2)} روز، دعوت‌شونده {current.get('invitee_days', 1)} روز.\n"
+            "دو عدد بفرست: روز دعوت‌کننده سپس روز دعوت‌شونده. مثال: 2 1\nبرای لغو: /cancel"
+        )
+        return None
+
+    if action == "invedit":
+
+        if not is_owner:
+            return "⛔ تغییر روزهای جایزه فقط برای مالک است."
+        invite_id, _, target = argument.partition(":")
+        if invite_id not in invite_store()[1] or target not in ("inviter", "invitee"):
+            return "اطلاعات دعوت معتبر نیست."
+        await clear_flow(user_id)
+        flows[user_id] = {
+            "step": "invite_days",
+            "invite_id": invite_id,
+            "target": target
+        }
+        target_label = "دعوت‌کننده" if target == "inviter" else "دعوت‌شونده"
+        await event.respond(
+            f"⏳ مدت جایزه {target_label} را به روز بفرست.\\n"
+            "عدد جدید را وارد کن؛ اختلاف آن با جایزه قبلی روی زمان اشتراک اعمال می‌شود.\\n"
+            "برای لغو: /cancel"
+        )
+        return None
+
+    if action == "addown":
+
+        await start_purpose(event, user_id, {"kind": "owner"})
+        return None
+
+    if action == "shop":
+
+        text, rows = shop_admin_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "shoptog":
+
+        shop()["enabled"] = not shop()["enabled"]
+        save_bot_state()
+
+        text, rows = shop_admin_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "shopcard":
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "shopcard"}
+
+        await event.respond(
+            "💳 شماره کارت را بفرست (۱۶ رقم). اگر خواستی، نام صاحب کارت را بعدش بنویس.\n"
+            "مثال: 6037 9918 1234 5678 علی رضایی\n\nبرای لغو: /cancel"
+        )
+        return None
+
+    if action == "plans":
+
+        text, rows = plans_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "pl":
+
+        text, rows = plan_panel(argument)
+        await show(event, text, rows)
+        return None
+
+    if action == "pladd":
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "pladd", "stage": "name", "draft": {}}
+
+        await event.respond(
+            "➕ اشتراک جدید\n\n1️⃣ اسم اشتراک را بفرست. مثال: اشتراک پلاس\n\nبرای لغو: /cancel"
+        )
+        return None
+
+    if action == "ple":
+
+        field, _, plan_id = argument.partition(":")
+
+        if plan_id not in shop()["plans"]:
+            return "این اشتراک وجود ندارد."
+
+        prompts = {
+            "name": "✏️ اسم جدید اشتراک را بفرست.",
+            "days": "⏳ مدت اشتراک را به روز بفرست (عدد).",
+            "price": "💰 قیمت را به تومان بفرست (عدد).",
+            "desc": "📝 توضیحات اشتراک را بفرست؛ همین متن به خریدار نشان داده می‌شود."
+        }
+
+        if field not in prompts:
+            return None
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "plset", "plan_id": plan_id, "field": field}
+
+        await event.respond(prompts[field] + "\n\nبرای لغو: /cancel")
+        return None
+
+    if action == "pldel":
+
+        plan = shop()["plans"].get(argument)
+
+        if plan is None:
+            return "این اشتراک وجود ندارد."
+
+        await show(
+            event,
+            f"🗑 اشتراک «{plan['name']}» حذف شود؟",
+            [
+                [Button.inline("✅ بله، حذف کن", data=f"pldelok:{argument}".encode())],
+                [Button.inline("⬅️ نه", data=f"pl:{argument}".encode())]
+            ]
+        )
+        return None
+
+    if action == "pldelok":
+
+        shop()["plans"].pop(argument, None)
+        save_bot_state()
+
+        text, rows = plans_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "orders":
+
+        text, rows = orders_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "so":
+
+        text, rows = order_panel(argument)
+        await show(event, text, rows)
+        return None
+
+    if action in ("so_ok", "so_no"):
+
+        order = shop()["orders"].get(argument)
+
+        if order is None or order.get("status") not in ("receipt", "awaiting_receipt"):
+            return "این سفارش دیگر در انتظار تایید نیست."
+
+        if action == "so_ok":
+
+            order["status"] = "approved"
+            order["approved_at"] = int(time.time())
+            save_bot_state()
+
+            await grant_order(order)
+
+            note = f"✅ سفارش #{argument} تایید و برای خریدار فعال/ثبت شد."
+
+        else:
+
+            order["status"] = "rejected"
+            save_bot_state()
+
+            await notify(
+                order["uid"],
+                f"❌ رسید سفارش #{argument} تایید نشد. اگر اشتباه شده، به مالک پیام بده "
+                f"({OWNER_USERNAME or 'پشتیبانی'}) یا دوباره از «خرید اشتراک» اقدام کن."
+            )
+
+            note = f"❌ سفارش #{argument} رد شد."
+
+        text, rows = orders_panel()
+        await show(event, f"{note}\n\n{text}", rows)
+        return None
+
+    if action == "backup":
+
+        await send_backup(user_id)
+        return None
+
+    if action == "restore":
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "restore"}
+
+        await event.respond(
+            "♻️ فایل پشتیبان (zip) را بفرست.\n"
+            "⚠️ اطلاعات فعلی با محتوای فایل جایگزین می‌شود. "
+            "SESSION_KEY باید همان کلید زمان پشتیبان باشد.\n"
+            "برای لغو: /cancel"
+        )
+        return None
+
+    if action == "gtog":
+
+        STATE["global_off"] = not STATE.get("global_off", False)
+        save_bot_state()
+
+        if STATE["global_off"]:
+
+            for account in accounts.values():
+                account.stop_tasks()
+
+        else:
+
+            for account in accounts.values():
+                resume_account(account)
+
+        text, rows = owner_menu(user_id)
+        await show(event, text, rows)
+        return None
+
+    if action in ("days", "ext"):
+
+        if argument not in accounts_meta:
+            return "این اکانت وجود ندارد."
+
+        await clear_flow(user_id)
+
+        flows[user_id] = {
+            "step": "days",
+            "account_id": argument,
+            "mode": "set" if action == "days" else "ext"
+        }
+
+        if action == "days":
+
+            await event.respond(
+                "⏳ از همین الان چند روز فعال باشد؟\n"
+                "یک عدد بفرست (۰ = نامحدود).\nبرای لغو: /cancel"
+            )
+
+        else:
+
+            await event.respond(
+                "➕ چند روز به مدت فعلی اضافه شود؟\n"
+                "یک عدد بزرگ‌تر از صفر بفرست.\nبرای لغو: /cancel"
+            )
+
+        return None
+
+    if action == "del":
+
+        meta = accounts_meta.get(argument)
+
+        if meta is None:
+            return "این اکانت وجود ندارد."
+
+        await show(
+            event,
+            f"🗑 اکانت «{meta.get('name', argument)}» حذف شود؟\n"
+            "سلف خاموش، Session از تلگرام خارج و همه‌ی داده‌هایش پاک می‌شود.",
+            [
+                [Button.inline("✅ بله، حذف کن", data=f"delok:{argument}".encode())],
+                [Button.inline("⬅️ نه", data=f"acc:{argument}".encode())]
+            ]
+        )
+        return None
+
+    if action == "delok":
+
+        if argument in accounts_meta:
+            await remove_account(argument)
+
+        text, rows = accounts_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "rqlist":
+
+        text, rows = requests_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "rq":
+
+        text, rows = request_panel(argument)
+        await show(event, text, rows)
+        return None
+
+    if action == "rq_ok":
+
+        info = STATE["requests"].get(argument)
+
+        if info is None or info["status"] != "pending":
+            return "این درخواست دیگر در انتظار نیست."
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "approve_days", "request_id": argument}
+
+        await event.respond(
+            f"✅ درخواست #{argument} ({user_label(info['uid'])})\n"
+            "سلف چند روز روشن بماند؟ یک عدد بفرست.\nبرای لغو: /cancel"
+        )
+        return None
+
+    if action == "rq_no":
+
+        info = STATE["requests"].get(argument)
+
+        if info is None or info["status"] != "pending":
+            return "این درخواست دیگر در انتظار نیست."
+
+        info["status"] = "rejected"
+        save_bot_state()
+
+        await notify(info["uid"], "❌ درخواست خرید تو تایید نشد. برای پیگیری به مالک پیام بده.")
+
+        text, rows = requests_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "admglobalmenu":
+        text, rows = admin_global_permissions_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "admglobal":
+        permission = argument
+        if permission not in ADMIN_PERMISSION_LABELS:
+            return "دسترسی نامعتبر است."
+        admin_ids = [int(x) for x in STATE.get("admins", [])]
+        currently_all = bool(admin_ids) and all(admin_has_permission(admin_id, permission) for admin_id in admin_ids)
+        enabled = not currently_all
+        all_permissions = STATE.setdefault("admin_permissions", {})
+        for admin_id in admin_ids:
+            current = all_permissions.get(str(admin_id))
+            if current is None:
+                current = {key: True for key in ADMIN_PERMISSION_LABELS}
+                current["owner_full"] = False
+            current[permission] = enabled
+            all_permissions[str(admin_id)] = current
+        save_bot_state()
+        text, rows = admin_global_permissions_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "admmanage":
+        if argument.isdigit() and int(argument) in [int(x) for x in STATE.get("admins", [])]:
+            text, rows = admin_permissions_panel(int(argument))
+            await show(event, text, rows)
+            return None
+        return "این ادمین وجود ندارد."
+
+    if action == "admfull":
+        if not argument.isdigit():
+            return "شناسه ادمین نامعتبر است."
+        admin_id = int(argument)
+        if admin_id not in [int(x) for x in STATE.get("admins", [])]:
+            return "این ادمین وجود ندارد."
+        all_permissions = STATE.setdefault("admin_permissions", {})
+        current = all_permissions.get(str(admin_id))
+        if current is None:
+            current = {key: True for key in ADMIN_PERMISSION_LABELS}
+            current["owner_full"] = False
+        current["owner_full"] = not bool(current.get("owner_full", False))
+        all_permissions[str(admin_id)] = current
+        save_bot_state()
+        text, rows = admin_permissions_panel(admin_id)
+        state_label = "فعال شد؛ این ادمین اکنون دسترسی کامل مالک دارد." if current["owner_full"] else "لغو شد؛ دسترسی‌های جداگانه باقی ماندند."
+        await show(event, "✅ " + state_label + "\n\n" + text, rows)
+        return None
+
+    if action == "admperm":
+        admin_text, _, permission = argument.partition(":")
+        if not admin_text.isdigit() or permission not in ADMIN_PERMISSION_LABELS:
+            return "دسترسی نامعتبر است."
+        admin_id = int(admin_text)
+        if admin_id not in [int(x) for x in STATE.get("admins", [])]:
+            return "این ادمین وجود ندارد."
+        all_permissions = STATE.setdefault("admin_permissions", {})
+        current = all_permissions.get(str(admin_id))
+        if current is None:
+            current = {key: True for key in ADMIN_PERMISSION_LABELS}
+            current["owner_full"] = False
+        current[permission] = not bool(current.get(permission, False))
+        all_permissions[str(admin_id)] = current
+        save_bot_state()
+        text, rows = admin_permissions_panel(admin_id)
+        await show(event, text, rows)
+        return None
+
+    if action in ("adm_all_on", "adm_all_off"):
+        enabled = action == "adm_all_on"
+        all_permissions = STATE.setdefault("admin_permissions", {})
+        for admin_id in STATE.get("admins", []):
+            current = all_permissions.get(str(admin_id)) or {}
+            current.update({key: enabled for key in ADMIN_PERMISSION_LABELS})
+            current.setdefault("owner_full", False)
+            all_permissions[str(admin_id)] = current
+        save_bot_state()
+        text, rows = admins_panel()
+        await show(event, "✅ دسترسی‌ها برای همه ادمین‌ها به‌روزرسانی شد.\n\n" + text, rows)
+        return None
+
+    if action == "admins":
+
+        text, rows = admins_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "adm_add":
+
+        await clear_flow(user_id)
+        flows[user_id] = {"step": "admin_add"}
+
+        await event.respond(
+            "👮 آیدی عددی ادمین جدید را بفرست.\n"
+            "(شخص باید حداقل یک‌بار ربات را /start کرده باشد.)\nبرای لغو: /cancel"
+        )
+        return None
+
+    if action == "adm_rm":
+
+        admin_id = int(argument) if argument.isdigit() else None
+
+        if admin_id in STATE["admins"]:
+
+            STATE["admins"].remove(admin_id)
+            STATE.setdefault("admin_permissions", {}).pop(str(admin_id), None)
+            save_bot_state()
+
+            await notify(admin_id, "ℹ️ دسترسی ادمین تو توسط مالک برداشته شد.")
+
+        text, rows = admins_panel()
+        await show(event, text, rows)
+        return None
+
+    if action == "codes":
+
+        text, rows = codes_panel()
+        await show(event, text, rows)
+        return None
+
+    return None
+
+
+
+@bot.on(events.NewMessage(incoming=True, func=lambda e: bool(e.is_group or e.is_channel)))
+async def managed_group_message_handler(event):
+    await record_group_activity(event)
+
+
+@bot.on(events.ChatAction)
+async def managed_group_action_handler(event):
+    try:
+        if not (event.is_group or event.is_channel):
+            return
+        chat = await event.get_chat()
+        if chat is None:
+            return
+        row = register_managed_chat(chat, source="chat_action")
+        actor_user_id = getattr(event, "user_id", None)
+        bot_user_id = globals().get("BOT_USER_ID")
+        if row is not None and bot_user_id and actor_user_id == bot_user_id and (event.user_left or event.user_kicked):
+            row["membership_status"] = "left"
+            row["enabled"] = False
+            peer_id = int(row["peer_id"])
+            cfg = PROXYHUNTER.cfg()
+            cfg["publish_targets"] = [x for x in cfg.get("publish_targets", []) if int(x.get("peer_id", 0)) != peer_id]
+            try:
+                await bot.send_message(OWNER_ID, f"⚠️ بات از گروه/کانال «{html.escape(str(row.get('title') or peer_id))}» خارج شد یا حذف شد؛ انتشار آن مقصد غیرفعال شد.", parse_mode="html")
             except Exception:
                 pass
-            print('[UPDATE DEDUPE] duplicate callback ignored', callback_update_id)
-            return
-    raw=(event.data or b'').decode('utf-8','ignore'); action,_,arg=raw.partition(':')
-    try:
-        if action == 'loginpad':
-            await owner_login_callback(event, user_id, arg)
-            return
-        if action == 'np':
-            flow = FLOWS.get(user_id)
-            if not flow or not flow.get('numeric_pad'):
-                await event.answer('این صفحه‌کلید منقضی شده است؛ دوباره از پنل بازش کن.', alert=True)
-                return
-            current = str(flow.get('buffer', ''))
-            if arg.isdigit() and len(arg) == 1:
-                if len(current) >= 4:
-                    await event.answer('حداکثر ۴ رقم مجاز است.', alert=True)
-                    return
-                flow['buffer'] = current + arg
-            elif arg == 'back':
-                flow['buffer'] = current[:-1]
-            elif arg == 'clear':
-                flow['buffer'] = ''
-            elif arg == 'cancel':
-                step = flow.get('step')
-                peer_key = flow.get('peer_id')
-                FLOWS.pop(user_id, None)
-                if step in ('dest_interval', 'dest_status_interval') and peer_key is not None:
-                    text, rows = destination_settings_panel(str(peer_key))
-                else:
-                    text, rows = piu_panel()
-                await show(event, 'ورود عددی لغو شد.\n\n' + text, rows)
-                return
-            elif arg == 'ok':
-                await finish_numeric_pad(event, user_id, flow)
-                return
-            else:
-                await event.answer('دکمه نامعتبر است.', alert=True)
-                return
-            text, rows = numeric_pad_view(flow)
-            await show(event, text, rows)
-            return
-        if action=='menu':
-            t,r=main_panel(); await show(event,t,r)
-        elif action=='login_info':
-            connected = await owner_session_authorized()
-            state_text = '🟢 سشن مالک متصل و مجاز است.' if connected else '🔴 سشن مالک متصل نیست.'
-            rows = []
-            if connected:
-                rows.append([Button.inline('🔌 قطع اتصال سشن', data=b'login_logout_confirm')])
-            else:
-                rows.append([Button.inline('🔢 اتصال با صفحه‌کلید شیشه‌ای', data=b'login_start')])
-                rows.append([Button.inline('🔄 بارگذاری سشن ذخیره‌شده در تنظیمات', data=b'login_reload_env')])
-            rows.append([Button.inline('⬅️ منوی اصلی', data=b'menu')])
-            await show(event, '🔐 <b>مدیریت اتصال اکانت مالک</b>\n━━━━━━━━━━━━━━━━━━\n'+state_text+'\n\nشماره و کد ورود را با صفحه‌کلید شیشه‌ای همین ربات وارد می‌کنی. کد در حافظهٔ موقت پردازش می‌شود و در فایل وضعیت یا لاگ نوشته نمی‌شود. فقط مالک ربات اجازهٔ استفاده از این پنل را دارد.', rows)
-        elif action=='login_start':
-            await owner_login_begin(event, user_id)
-        elif action=='login_reload_env':
-            STATE['owner_session_disabled'] = False
-            STATE['owner_session_use_file'] = False
-            save_state()
-            connected = await load_owner_session()
-            if connected and piu_config().get('enabled') and piu_config().get('chat_id'):
-                piu_start_tasks()
-            msg = '✅ سشن مالک با موفقیت بارگذاری شد.' if connected else 'سشنی بارگذاری نشد. بخش تنظیمات ابتدای main.py و مقدار SESSION_KEY را بررسی کن.'
-            await show(event, msg, [[Button.inline('⬅️ مدیریت اتصال', data=b'login_info')], [Button.inline('⬅️ منوی اصلی', data=b'menu')]])
-        elif action=='login_logout_confirm':
-            await show(event,'⚠️ با قطع اتصال، کارهای Piu Piu هم متوقف می‌شوند. مطمئنی؟',[[Button.inline('بله، قطع کن',data=b'login_logout'),Button.inline('انصراف',data=b'login_info')]])
-        elif action=='login_logout':
-            global owner_client
-            await owner_login_cleanup(user_id)
-            if owner_client:
-                try: await owner_client.disconnect()
-                finally: owner_client=None
-            if OWNER_SESSION_FILE.exists(): OWNER_SESSION_FILE.unlink()
-            STATE['owner_session_disabled'] = True
-            STATE['owner_session_use_file'] = False
-            piu_stop_tasks(); piu_config()['enabled']=False; save_state()
-            await show(event,'✅ سشن از این ربات قطع شد. برای لغو کامل دسترسی، نشست را از Telegram → Settings → Devices نیز خارج کن.',[[Button.inline('⬅️ منوی اصلی',data=b'menu')]])
-        elif action=='pp_menu':
-            t,r=piu_panel(); await show(event,t,r)
-        elif action=='pp_groups':
-            choices,error=await piu_group_choices()
-            if error: await event.answer(error,alert=True); return
-            rows=[[Button.inline(title,data=f'pp_group:{pid}'.encode())] for pid,title in choices]
-            rows.append([Button.inline('⬅️ بازگشت',data=b'pp_menu')])
-            await show(event,'🎯 گروه بازی را انتخاب کن:',rows)
-        elif action=='pp_group':
-            pid=int(arg); choices,error=await piu_group_choices(); selected=next((x for x in choices if x[0]==pid),None)
-            if not selected: await event.answer(error or 'گروه پیدا نشد.',alert=True); return
-            cfg=piu_config(); cfg['chat_id'],cfg['chat_title']=selected; save_state(); t,r=piu_panel(); await show(event,'✅ گروه ذخیره شد.\n\n'+t,r)
-        elif action=='pp_toggle':
-            cfg=piu_config()
-            if not cfg.get('chat_id'): await event.answer('ابتدا گروه بازی را انتخاب کن.',alert=True); return
-            cfg['enabled']=not cfg['enabled']; cfg['last_error']=''; save_state()
-            if cfg['enabled']:
-                if not await owner_session_authorized(): cfg['enabled']=False; save_state(); await event.answer('سشن مالک متصل نیست.',alert=True); return
-                piu_start_tasks()
-            else: piu_stop_tasks()
-            t,r=piu_panel(); await show(event,t,r)
-        elif action=='pp_intervals':
-            vals=(5,10,15,30,60,120,180,360,720,1440)
-            rows=[[Button.inline(f'{v} دقیقه',data=f'pp_interval:{v}'.encode()) for v in vals[i:i+3]] for i in range(0,len(vals),3)]
-            rows.append([Button.inline('✍️ مقدار دلخواه',data=b'pp_interval_custom')]); rows.append([Button.inline('⬅️ بازگشت',data=b'pp_menu')])
-            await show(event,'فاصله خزانه را انتخاب کن (حداقل ۵ دقیقه برای کاهش درخواست‌های تکراری):',rows)
-        elif action=='pp_interval':
-            v=int(arg)
-            if not 5<=v<=1440: raise ValueError('فاصله باید ۵ تا ۱۴۴۰ دقیقه باشد')
-            piu_config()['treasury_interval_minutes']=v; save_state(); t,r=piu_panel(); await show(event,t,r)
-        elif action=='pp_interval_custom':
-            await open_numeric_pad(event, user_id, 'piu_interval')
-        elif action=='pp_dungeon_now':
-            await event.answer('در حال اجرای دانجن…'); ok=await piu_run_dungeon(); await event.respond('دانجن انجام شد.' if ok else 'سطح دانجن واجد شرایط نبود.')
-        elif action=='pp_treasury_now':
-            await event.answer('در حال اجرای خزانه…'); await piu_run_treasury(); await event.respond('خزانه انجام شد.')
-        elif action=='pf_menu':
-            t,r=proxy_finder_panel(); await show(event,t,r)
-        elif action=='pf_auto_scan_toggle':
-            cfg=PROXYFINDER.cfg(); cfg['auto_scan_enabled']=not cfg.get('auto_scan_enabled',False)
-            if cfg['auto_scan_enabled']: cfg['last_auto_scan']=time.time()
-            save_state(); t,r=proxy_finder_panel(); await show(event,t,r)
-        elif action=='pf_scan_interval':
-            vals=(30,60,120,360,720,1440)
-            rows=[[Button.inline(f'{v} دقیقه',data=f'pf_scan_interval_set:{v*60}'.encode()) for v in vals[i:i+3]] for i in range(0,len(vals),3)]
-            rows.append([Button.inline('⬅️ بازگشت',data=b'pf_menu')]); await show(event,'فاصله اسکن خودکار Proxy Finder (حداقل ۳۰ دقیقه):',rows)
-        elif action=='pf_scan_interval_set':
-            seconds=int(arg)
-            if not 1800<=seconds<=86400: await event.answer('فاصله باید ۳۰ دقیقه تا ۲۴ ساعت باشد.',alert=True); return
-            PROXYFINDER.cfg()['scan_interval']=seconds; save_state(); t,r=proxy_finder_panel(); await show(event,t,r)
-        elif action=='pf_scan':
-            await event.answer('گروه‌ها و کانال‌های منبع خوانده می‌شوند؛ در آن‌ها پیامی ارسال نمی‌شود.')
-            source_result=await scan_owner_source_batch(force=True)
-            result=await PROXYFINDER.scan(); save_state()
-            t,r=proxy_finder_panel()
-            summary=(f"منابع بررسی‌شده: {source_result.get('sources',0)}\n"
-                     f"پروکسی استخراج‌شده: {source_result.get('proxies_found',0)}\n"
-                     f"کانفیگ استخراج‌شده: {source_result.get('configs_found',0)}\n"
-                     f"نتایج وب: {result.get('web',0)}\n\n")
-            await show(event,summary+t,r)
-        elif action=='pf_results':
-            items=sorted(PROXYFINDER.cfg().get('results',[]),key=lambda x:(x.get('status')!='TCP_OK',x.get('latency_ms') or 999999))[:10]
-            lines=['📋 <b>۱۰ پروکسی برتر بر اساس تست TCP</b>','━━━━━━━━━━━━━━━━━━']
-            for i,x in enumerate(items,1):
-                lines.append(f"\n{i}. <b>{html.escape(str(x.get('type','PROXY')))} · {html.escape(str(x.get('status','UNKNOWN')))}</b> · {x.get('latency_ms') or '—'} ms")
-                lines.append(f"<code>{html.escape(PROXYFINDER.connection_url(x))}</code>")
-            if not items: lines.append('نتیجه‌ای وجود ندارد؛ اسکن را اجرا کن.')
-            await show(event,'\n'.join(lines),[[Button.inline('⬅️ بازگشت',data=b'pf_menu')]])
-        elif action=='cf_menu':
-            t,r=config_finder_panel(); await show(event,t,r)
-        elif action=='cf_auto_scan_toggle':
-            cfg=V2RAYFINDER.cfg(); cfg['auto_scan_enabled']=not cfg.get('auto_scan_enabled',False)
-            if cfg['auto_scan_enabled']: cfg['last_auto_scan']=time.time()
-            save_state(); t,r=config_finder_panel(); await show(event,t,r)
-        elif action=='cf_scan_interval':
-            vals=(30,60,120,360,720,1440)
-            rows=[[Button.inline(f'{v} دقیقه',data=f'cf_scan_interval_set:{v*60}'.encode()) for v in vals[i:i+3]] for i in range(0,len(vals),3)]
-            rows.append([Button.inline('⬅️ بازگشت',data=b'cf_menu')]); await show(event,'فاصله اسکن خودکار Config Finder (حداقل ۳۰ دقیقه):',rows)
-        elif action=='cf_scan_interval_set':
-            seconds=int(arg)
-            if not 1800<=seconds<=86400: await event.answer('فاصله باید ۳۰ دقیقه تا ۲۴ ساعت باشد.',alert=True); return
-            V2RAYFINDER.cfg()['scan_interval']=seconds; save_state(); t,r=config_finder_panel(); await show(event,t,r)
-        elif action=='cf_scan':
-            await event.answer('گروه‌ها و کانال‌های منبع خوانده می‌شوند؛ در آن‌ها پیامی ارسال نمی‌شود.')
-            source_result=await scan_owner_source_batch(force=True)
-            result=await V2RAYFINDER.scan(); save_state()
-            t,r=config_finder_panel()
-            summary=(f"منابع بررسی‌شده: {source_result.get('sources',0)}\n"
-                     f"پروکسی استخراج‌شده: {source_result.get('proxies_found',0)}\n"
-                     f"کانفیگ استخراج‌شده: {source_result.get('configs_found',0)}\n"
-                     f"نتایج وب: {result.get('web',0)}\n\n")
-            await show(event,summary+t,r)
-        elif action=='cf_results':
-            items=sorted(V2RAYFINDER.cfg().get('results',[]),key=lambda x:(x.get('status')!='TCP_OK',x.get('latency_ms') or 999999))[:10]
-            lines=['📋 <b>۱۰ کانفیگ برتر</b>','━━━━━━━━━━━━━━━━━━']
-            for i,x in enumerate(items,1): lines.append(f"\n{i}. {html.escape(str(x.get('scheme','CONFIG')))} · {x.get('status')} · {x.get('latency_ms') or '—'} ms\n<code>{html.escape(str(x.get('uri',''))[:850])}</code>")
-            if not items: lines.append('نتیجه‌ای وجود ندارد؛ اسکن را اجرا کن.')
-            lines.append('\n⚠️ TCP_OK فقط دسترسی TCP را نشان می‌دهد، نه امنیت یا عملکرد کامل کانفیگ.')
-            await show(event,'\n'.join(lines),[[Button.inline('⬅️ بازگشت',data=b'cf_menu')]])
-        elif action in ('v2ray_copy_one', 'v2ray_copy_all'):
-            parts=arg.split(':')
-            token=parts[0] if parts else ''
-            cache=V2RAYFINDER.cfg().get('copy_cache',{})
-            item=cache.get(token)
-            if not item or int(item.get('created',0) or 0)<time.time()-7*86400:
-                await event.answer('لینک این پیام منقضی شده است.',alert=True); return
-            uris=list(item.get('items',[]))
-            if action=='v2ray_copy_one':
-                if len(parts)<2 or not parts[1].isdigit(): await event.answer('شماره لینک نامعتبر است.',alert=True); return
-                index=int(parts[1])
-                if not 0<=index<len(uris): await event.answer('لینک پیدا نشد.',alert=True); return
-                await bot.send_message(OWNER_ID, '<code>'+html.escape(uris[index])+'</code>',parse_mode='html',link_preview=False)
-                await event.answer('لینک در پیوی مالک ارسال شد.')
-            else:
-                if not uris: await event.answer('لینکی برای ارسال وجود ندارد.',alert=True); return
-                for start_index in range(0,len(uris),8):
-                    chunk='\n'.join(uris[start_index:start_index+8])
-                    await bot.send_message(OWNER_ID, '<code>'+html.escape(chunk)+'</code>',parse_mode='html',link_preview=False)
-                await event.answer('لینک‌ها در پیوی مالک ارسال شدند.')
-        elif action=='sw_menu':
-            t,r=servicewatch_panel(); await show(event,t,r)
-        elif action=='sw_scan':
-            await event.answer('بررسی منابع شروع شد.')
-            result=await PROXYHUNTER.scan(); save_state(); t,r=servicewatch_panel()
-            await show(event,f"بررسی تمام شد: {result.get('up',0)} سالم، {result.get('down',0)} خطادار، تغییر وضعیت: {result.get('changed',0)}\n\n"+t,r)
-        elif action=='sw_results':
-            t,r=PROXYHUNTER.status_message(50); await show(event,t,[[Button.inline('⬅️ بازگشت',data=b'sw_menu')]])
-        elif action=='sw_add':
-            FLOWS[user_id]={'step':'sw_add'}; await show(event,'آدرس وب‌سایت (https://...) یا آیدی/لینک کانال تلگرام را بفرست.\nلغو: /cancel')
-        elif action=='sw_sources':
-            cfg=PROXYHUNTER.cfg(); lines=['🗂 <b>منابع ServiceWatch</b>','━━━━━━━━━━━━━━━━━━']
-            rows=[]
-            for i,x in enumerate(cfg['sources'][:40]):
-                lines.append(f"{i+1}. {'🌐' if x['kind']=='website' else '📣'} {html.escape(str(x.get('title') or x['value']))}\n<code>{html.escape(str(x['value'])[:100])}</code>")
-                rows.append([Button.inline(f'🗑 حذف {i+1}',data=f'sw_del:{i}'.encode())])
-            if not cfg['sources']: lines.append('منبعی ثبت نشده است.')
-            rows.append([Button.inline('⬅️ بازگشت',data=b'sw_menu')]); await show(event,'\n'.join(lines),rows)
-        elif action=='sw_del':
-            i=int(arg); sources=PROXYHUNTER.cfg()['sources']
-            if not 0<=i<len(sources): await event.answer('منبع پیدا نشد.',alert=True); return
-            sources.pop(i); save_state(); t,r=servicewatch_panel(); await show(event,'منبع حذف شد.\n\n'+t,r)
-        elif action=='sw_discover':
-            await event.answer('کشف منابع عمومی وضعیت سرویس‌ها شروع شد.')
-            result=await PROXYHUNTER.discover_public_status_sources(); save_state()
-            await show(event,f"کشف تمام شد\nمنابع تازه: {result.get('added',0)}\nوب‌سایت: {result.get('websites',0)}\nتلگرام: {result.get('telegram',0)}",[[Button.inline('🗂 منابع',data=b'sw_sources')],[Button.inline('⬅️ بازگشت',data=b'sw_menu')]])
-        elif action=='sw_discover_toggle':
-            cfg=PROXYHUNTER.cfg(); cfg['auto_discovery']=not cfg.get('auto_discovery',False); cfg['auto_discovery_confirmed']=True
-            if cfg['auto_discovery']: cfg['last_discovery_attempt']=time.time()
-            save_state(); t,r=servicewatch_panel(); await show(event,t,r)
-        elif action=='sw_discover_interval':
-            vals=(1,3,6,12,24)
-            rows=[[Button.inline(f'{v} ساعت',data=f'sw_discover_interval_set:{v*3600}'.encode()) for v in vals[i:i+3]] for i in range(0,len(vals),3)]
-            rows.append([Button.inline('⬅️ بازگشت',data=b'sw_menu')]); await show(event,'فاصله کشف خودکار منابع (حداقل ۱ ساعت):',rows)
-        elif action=='sw_discover_interval_set':
-            seconds=int(arg)
-            if not 3600<=seconds<=86400: await event.answer('فاصله باید ۱ تا ۲۴ ساعت باشد.',alert=True); return
-            PROXYHUNTER.cfg()['auto_discovery_interval']=seconds; save_state(); t,r=servicewatch_panel(); await show(event,t,r)
-        elif action=='sw_toggle':
-            cfg=PROXYHUNTER.cfg(); cfg['enabled']=not cfg.get('enabled',True); save_state(); t,r=servicewatch_panel(); await show(event,t,r)
-        elif action=='sw_publish':
-            cfg=PROXYHUNTER.cfg(); cfg['publish_enabled']=not cfg.get('publish_enabled',False); save_state(); t,r=servicewatch_panel(); await show(event,t,r)
-        elif action=='sw_pub_now':
-            await event.answer('در حال انتشار موارد تازه…'); result=await PROXYHUNTER.publish_best(force=True); save_state()
-            await event.respond(f"انتشار Proxy/Config: ارسال موفق {result.get('sent',0)}، ناموفق {result.get('failed',0)}، وضعیت {result.get('reason') or 'ok'}")
-        elif action=='sw_status_publish':
-            cfg=PROXYHUNTER.cfg(); cfg['status_publish_enabled']=not cfg.get('status_publish_enabled',False); save_state(); t,r=servicewatch_panel(); await show(event,t,r)
-        elif action=='sw_status_now':
-            await event.answer('در حال انتشار گزارش سلامت…'); result=await publish_status_report(force=True)
-            await event.respond(f"گزارش سلامت: ارسال موفق {result.get('sent',0)}، ناموفق {result.get('failed',0)}، وضعیت {result.get('reason') or 'ok'}")
-        elif action=='sw_pubmode':
-            rows = []
-            for key, label in PUBLISH_MODE_LABELS.items():
-                mark = '✅ ' if normalize_publish_mode(PROXYHUNTER.cfg().get('publish_mode')) == key else ''
-                rows.append([Button.inline(mark + label, data=f'sw_pubmode_set:{key}'.encode())])
-            rows.append([Button.inline('⬅️ بازگشت', data=b'sw_menu')])
-            await show(event, '🧭 حالت انتشار را انتخاب کن. این حالت فقط مقصدهای مجاز از فهرست انتخاب‌شده را در بر می‌گیرد:', rows)
-        elif action=='sw_pubmode_set':
-            if arg not in PUBLISH_MODE_LABELS:
-                await event.answer('حالت انتشار نامعتبر است.', alert=True); return
-            PROXYHUNTER.cfg()['publish_mode'] = arg
-            save_state(); t,r=servicewatch_panel(); await show(event,'✅ حالت انتشار ذخیره شد.\n\n'+t,r)
-        elif action in ('sw_targets', 'sw_targets_page'):
-            page = int(arg or 0) if action == 'sw_targets_page' else 0
-            choices,error=await group_choices()
-            if error: await event.answer(error,alert=True); return
-            cfg=PROXYHUNTER.cfg()
-            selected={int(x.get('peer_id')) for x in cfg.get('publish_targets',[]) if str(x.get('peer_id','')).lstrip('-').isdigit()}
-            page_size=12; start_index=max(0,page)*page_size; page_items=choices[start_index:start_index+page_size]
-            rows=[]
-            for pid,title,kind,owner_managed,is_admin,*_extra in page_items:
-                mark='✅' if pid in selected else '➕'
-                icon='📣' if kind=='channel' else ('👑' if owner_managed else '👥')
-                suffix=' · مدیر' if is_admin and not owner_managed else ''
-                rows.append([Button.inline(f'{mark} {icon} {title[:30]}{suffix}',data=f'sw_target:{pid}:{page}'.encode())])
-            nav=[]
-            if page>0: nav.append(Button.inline('⬅️ قبلی',data=f'sw_targets_page:{page-1}'.encode()))
-            if start_index+page_size<len(choices): nav.append(Button.inline('بعدی ➡️',data=f'sw_targets_page:{page+1}'.encode()))
-            if nav: rows.append(nav)
-            rows.append([Button.inline('⚙️ تنظیم مقصدهای انتخاب‌شده',data=b'sw_dest_settings_list')])
-            rows.append([Button.inline('⬅️ بازگشت',data=b'sw_menu')])
-            await show(event,f'🎯 مقصدهای قابل‌دسترسی ربات\nصفحه {page+1} از {max(1,(len(choices)+page_size-1)//page_size)}\nفهرست فقط از گفتگوهای خودِ بات خوانده می‌شود؛ عضویت مالک کافی نیست و بات باید مجوز ارسال داشته باشد.',rows)
-        elif action=='sw_target':
-            target_parts=arg.split(':'); pid=int(target_parts[0]); page=int(target_parts[1]) if len(target_parts)>1 and target_parts[1].isdigit() else 0
-            choices,error=await group_choices(); selected=next((x for x in choices if x[0]==pid),None)
-            if not selected: await event.answer(error or 'گروه یا کانال در دسترس نیست.',alert=True); return
-            _,title,kind,owner_managed,is_admin,*_extra=selected
-            cfg=PROXYHUNTER.cfg(); targets=cfg.setdefault('publish_targets',[])
-            existing=next((x for x in targets if int(x.get('peer_id',0))==pid),None)
-            if existing:
-                targets.remove(existing)  # Keep managed_chats settings for a future re-selection.
-            else:
-                target={'peer_id':pid,'title':title,'kind':kind,'owner_managed':bool(owner_managed),'admin':bool(is_admin)}
-                targets.append(target)
-                ensure_destination_row(cfg,pid,title,kind,owner_managed,False)
-            save_state()
-            choices,error=await group_choices()
-            selected_ids={int(x.get('peer_id')) for x in cfg.get('publish_targets',[])}
-            rows=[]
-            page_size=12; page_items=choices[page*page_size:(page+1)*page_size]
-            for gpid,gtitle,gkind,gowner,gadmin,*_extra in page_items:
-                icon='📣' if gkind=='channel' else '👥'
-                rows.append([Button.inline(('✅ ' if gpid in selected_ids else '➕ ')+icon+' '+gtitle[:30],data=f'sw_target:{gpid}:{page}'.encode())])
-            nav=[]
-            if page>0: nav.append(Button.inline('⬅️ قبلی',data=f'sw_targets_page:{page-1}'.encode()))
-            if (page+1)*page_size<len(choices): nav.append(Button.inline('بعدی ➡️',data=f'sw_targets_page:{page+1}'.encode()))
-            if nav: rows.append(nav)
-            rows.append([Button.inline('⚙️ تنظیم جداگانه مقصدها',data=b'sw_dest_settings_list')])
-            rows.append([Button.inline('⬅️ بازگشت',data=b'sw_menu')])
-            await show(event,'✅ فهرست مقصدها به‌روزرسانی شد.\nبرای تعیین زمان و نوع پیام هر مقصد، وارد تنظیمات جداگانه شو.',rows)
-        elif action=='sw_dest_settings_list':
-            t,r=destination_settings_list_panel(); await show(event,t,r)
-        elif action=='sw_dest_settings':
-            if arg != 'owner' and not arg.lstrip('-').isdigit():
-                await event.answer('شناسه مقصد نامعتبر است.',alert=True); return
-            t,r=destination_settings_panel(arg); await show(event,t,r)
-        elif action.startswith('sw_dest_'):
-            parts=arg.split(':')
-            if len(parts)<1: await event.answer('پارامتر مقصد نامعتبر است.',alert=True); return
-            # All destination actions use peer IDs; "owner" represents the owner's private chat.
-            peer_key=parts[0] if parts else ''
-            if not peer_key or (peer_key!='owner' and not peer_key.lstrip('-').isdigit()):
-                await event.answer('شناسه مقصد نامعتبر است.',alert=True); return
-            row=destination_row_for_ui(peer_key)
-            if action=='sw_dest_toggle': row['enabled']=not row.get('enabled',True)
-            elif action=='sw_dest_pc_toggle':
-                combined=not row.get('publish_proxy_config',True)
-                row['publish_configs']=combined; row['publish_proxies']=combined; row['publish_proxy_config']=combined
-            elif action=='sw_dest_config_toggle':
-                row['publish_configs']=not row.get('publish_configs',True)
-                row['publish_proxy_config']=bool(row.get('publish_configs') or row.get('publish_proxies'))
-            elif action=='sw_dest_proxy_toggle':
-                row['publish_proxies']=not row.get('publish_proxies',True)
-                row['publish_proxy_config']=bool(row.get('publish_configs') or row.get('publish_proxies'))
-            elif action=='sw_dest_status_toggle': row['publish_status']=not row.get('publish_status',True)
-            elif action=='sw_dest_pin': row['pin_messages']=not row.get('pin_messages',False)
-            elif action=='sw_dest_owner_group_toggle':
-                if row.get('kind') != 'group': await event.answer('این گزینه فقط برای گروه‌هاست.',alert=True); return
-                row['owner_managed']=not row.get('owner_managed',False)
-                for target in PROXYHUNTER.cfg().get('publish_targets',[]):
-                    if int(target.get('peer_id',0))==int(peer_key): target['owner_managed']=row['owner_managed']
-            elif action=='sw_dest_always': row['schedule_mode']='always'
-            elif action=='sw_dest_schedule':
-                FLOWS[user_id]={'step':'dest_schedule_start','peer_id':peer_key}
-                await show(event,'ساعت شروع را به قالب 24 ساعته بفرست؛ نمونه: 08:30\nلغو: /cancel')
-                return
-            elif action=='sw_dest_timezone':
-                FLOWS[user_id]={'step':'dest_timezone','peer_id':peer_key}
-                await show(event,'منطقه زمانی را با نام IANA بفرست؛ نمونه: Europe/Berlin یا Asia/Tehran\nلغو: /cancel')
-                return
-            elif action=='sw_dest_interval':
-                vals=(5,10,15,30,60,120,360,720,1440)
-                rows=[[Button.inline(f'{v} دقیقه',data=f'sw_dest_interval_set:{peer_key}:{v*60}'.encode()) for v in vals[i:i+3]] for i in range(0,len(vals),3)]
-                rows.append([Button.inline('✍️ مقدار دلخواه',data=f'sw_dest_interval_custom:{peer_key}'.encode())])
-                rows.append([Button.inline('⬅️ بازگشت',data=f'sw_dest_settings:{peer_key}'.encode())])
-                await show(event,'فاصله انتشار Proxy/Config فقط برای این مقصد:',rows); return
-            elif action=='sw_dest_status_interval':
-                vals=(5,10,15,30,60,120,360,720,1440)
-                rows=[[Button.inline(f'{v} دقیقه',data=f'sw_dest_status_interval_set:{peer_key}:{v*60}'.encode()) for v in vals[i:i+3]] for i in range(0,len(vals),3)]
-                rows.append([Button.inline('✍️ مقدار دلخواه',data=f'sw_dest_status_interval_custom:{peer_key}'.encode())])
-                rows.append([Button.inline('⬅️ بازگشت',data=f'sw_dest_settings:{peer_key}'.encode())])
-                await show(event,'فاصله گزارش سلامت فقط برای این مقصد:',rows); return
-            elif action in ('sw_dest_interval_set','sw_dest_status_interval_set'):
-                try: seconds=int(parts[1]) if len(parts)>1 else 0
-                except ValueError: seconds=0
-                if not 300<=seconds<=86400: await event.answer('فاصله باید بین ۵ دقیقه تا ۲۴ ساعت باشد.',alert=True); return
-                if action=='sw_dest_interval_set': row['interval_seconds']=seconds
-                else: row['status_interval_seconds']=seconds
-            elif action in ('sw_dest_interval_custom','sw_dest_status_interval_custom'):
-                numeric_step = 'dest_interval' if action=='sw_dest_interval_custom' else 'dest_status_interval'
-                await open_numeric_pad(event, user_id, numeric_step, peer_id=peer_key)
-                return
-            elif action=='sw_dest_remove':
-                if peer_key=='owner': await event.answer('پیوی مالک را از این فهرست حذف نمی‌توان کرد.',alert=True); return
-                pid=int(peer_key); cfg=PROXYHUNTER.cfg()
-                cfg['publish_targets']=[x for x in cfg.get('publish_targets',[]) if int(x.get('peer_id',0))!=pid]
-                cfg.setdefault('managed_chats',{}).pop(str(pid),None)
-                save_state(); t,r=destination_settings_list_panel(); await show(event,'مقصد حذف شد.\n\n'+t,r); return
-            save_state(); t,r=destination_settings_panel(peer_key); await show(event,'✅ تنظیم مقصد ذخیره شد.\n\n'+t,r)
-        elif action=='os_menu':
-            t,r=owner_sources_panel(0); await show(event,t,r)
-        elif action=='os_page':
-            t,r=owner_sources_panel(int(arg or 0)); await show(event,t,r)
-        elif action=='os_toggle':
-            parts=arg.split(':'); peer_key=parts[0]; page=int(parts[1]) if len(parts)>1 and parts[1].isdigit() else 0
-            row=telegram_source_registry().get('items',{}).get(str(int(peer_key)))
-            if row is None: await event.answer('منبع پیدا نشد.',alert=True); return
-            row['enabled']=not bool(row.get('enabled',True)); save_state()
-            t,r=owner_sources_panel(page); await show(event,'✅ وضعیت منبع تغییر کرد.\n\n'+t,r)
-        elif action=='os_refresh':
-            await event.answer('فهرست گروه‌ها و کانال‌های مالک همگام می‌شود…')
-            result=await sync_owner_dialog_sources(force=True); save_state()
-            t,r=owner_sources_panel(0)
-            await show(event,f"همگام‌سازی انجام شد: {result.get('groups',0)} گروه، {result.get('channels',0)} کانال.\n{result.get('error') or ''}\n\n"+t,r)
-        elif action=='os_search':
-            await event.answer('جست‌وجوی عمومی تلگرام شروع شد؛ در گروه‌ها پیامی ارسال نمی‌شود.')
-            await sync_owner_dialog_sources(force=True)
-            result=await discover_public_telegram_sources(force=True); save_state()
-            t,r=owner_sources_panel(0)
-            await show(event,f"نتایج عمومی پیدا‌شده: {result.get('found',0)} · خطا: {result.get('error') or 'ندارد'}\n\n"+t,r)
-        elif action=='os_scan':
-            await event.answer('استخراج و تست دسته بعدی شروع شد…')
-            result=await scan_owner_source_batch(force=True)
-            save_state(); t,r=owner_sources_panel(0)
-            await show(event,(f"منابع بررسی‌شده: {result.get('sources',0)}\n"
-                              f"Proxy: {result.get('proxies_found',0)} استخراج · {result.get('proxies_tested',0)} تست\n"
-                              f"Config: {result.get('configs_found',0)} استخراج · {result.get('configs_tested',0)} تست\n"
-                              f"خطا: {', '.join(result.get('errors',[])[:3]) or 'ندارد'}\n\n")+t,r)
-        elif action=='os_add':
-            FLOWS[user_id]={'step':'owner_source_add'}
-            await show(event,'➕ لینک عمومی، @username یا شناسه عددی گروه/کانال مالک را بفرست. برای گروه خصوصی می‌توانی یک پیام از همان گروه را فوروارد کنی.\nبات به هیچ گروهی خودکار ملحق نمی‌شود و در منبع پیام نمی‌فرستد.\nلغو: /cancel')
-        elif action=='os_auto_toggle':
-            root=telegram_source_registry(); root['auto_scan_enabled']=not bool(root.get('auto_scan_enabled',True)); save_state()
-            t,r=owner_sources_panel(0); await show(event,('✅ استخراج خودکار فعال شد.' if root['auto_scan_enabled'] else '⏸ استخراج خودکار متوقف شد.')+'\n\n'+t,r)
-        elif action=='bk_add_destination':
-            FLOWS[user_id]={'step':'bot_destination_add'}
-            await show(event,'➕ مقصد انتشار را وارد کن: @username یا شناسه عددی.\n\nابتدا خود بات را به مقصد اضافه کن؛ در گروه یک پیام/دستور یا در کانال یک پست تازه ایجاد شود تا عضویت واقعی بات ثبت شود. فقط چت‌هایی که بات در آن‌ها امکان ارسال دارد و منبع استخراجِ فقط‌خواندنی نیستند، قابل انتشارند. عضویت مالک کافی نیست.\nلغو: /cancel')
-        elif action=='bk_menu':
-            t,r=backup_panel(); await show(event,t,r)
-        elif action=='bk_create':
-            await event.answer('در حال ساخت بکاپ کامل رمزنگاری‌شده…')
-            path=await send_full_backup_to_owner()
-            t,r=backup_panel(); await show(event,'✅ فایل بکاپ کامل در همین گفت‌وگو ارسال شد.\n'+html.escape(path.name)+'\n\n'+t,r)
-        elif action=='bk_auto_toggle':
-            cfg=STATE.setdefault('backup',{}); cfg['auto_enabled']=not bool(cfg.get('auto_enabled',False)); save_state()
-            t,r=backup_panel(); await show(event,('✅ بکاپ خودکار هر ۲۴ ساعت فعال شد.' if cfg['auto_enabled'] else '⏸ بکاپ خودکار خاموش شد.')+'\n\n'+t,r)
-        elif action=='bk_restore':
-            FLOWS[user_id]={'step':'backup_restore'}
-            await show(event,'📤 فایل بکاپ رمزنگاری‌شده با پسوند <code>.ppbackup</code> را همین‌جا به‌صورت Document ارسال کن.\nبکاپ باید با همین SESSION_KEY ساخته شده باشد.\nلغو: /cancel')
-        elif action=='bk_missing':
-            await refresh_bot_chat_inventory(force=True)
-            t,r=missing_destinations_panel(); await show(event,t,r)
-        elif action=='bk_sync_bot':
-            result=await refresh_bot_chat_inventory(force=True)
-            t,r=backup_panel()
-            await show(event,f"فهرست عضویت‌های واقعی بات تازه شد: {len(result)} گروه/کانال.\n\n"+t,r)
-        elif action=='sw_status_interval':
-            vals=(5,10,15,30,60,120,360,720,1440)
-            rows=[[Button.inline(f'{v} دقیقه',data=f'sw_status_interval_set:{v*60}'.encode()) for v in vals[i:i+3]] for i in range(0,len(vals),3)]
-            rows.append([Button.inline('⬅️ بازگشت',data=b'sw_menu')]); await show(event,'فاصله انتشار گزارش سلامت را انتخاب کن:',rows)
-        elif action=='sw_status_interval_set':
-            PROXYHUNTER.cfg()['status_publish_interval']=max(300,min(86400,int(arg))); save_state(); t,r=servicewatch_panel(); await show(event,t,r)
-        elif action=='sw_pubinterval':
-            vals=(5,10,15,30,60,120,360,720,1440)
-            rows=[[Button.inline(f'{v} دقیقه',data=f'sw_pub_interval:{v*60}'.encode()) for v in vals[i:i+3]] for i in range(0,len(vals),3)]
-            rows.append([Button.inline('⬅️ بازگشت',data=b'sw_menu')]); await show(event,'فاصله انتشار خودکار را انتخاب کن:',rows)
-        elif action=='sw_interval':
-            vals=(1,5,10,15,30,60)
-            rows=[[Button.inline(f'{v} دقیقه',data=f'sw_setinterval:{v*60}'.encode()) for v in vals[i:i+3]] for i in range(0,len(vals),3)]
-            rows.append([Button.inline('⬅️ بازگشت',data=b'sw_menu')]); await show(event,'فاصله بررسی ServiceWatch را انتخاب کن:',rows)
-        elif action=='sw_setinterval':
-            v=max(60,min(86400,int(arg))); PROXYHUNTER.cfg()['interval']=v; save_state(); t,r=servicewatch_panel(); await show(event,t,r)
-        elif action=='sw_pub_interval':
-            v=max(300,min(86400,int(arg))); PROXYHUNTER.cfg()['publish_interval']=v; save_state(); t,r=servicewatch_panel(); await show(event,t,r)
-        else:
-            await event.answer('عملیات ناشناخته است.',alert=True)
+        elif row is not None:
+            row["membership_status"] = "member"
+        save_bot_state()
     except Exception as exc:
-        print('[CALLBACK ERROR]',action,type(exc).__name__,str(exc)[:240])
-        try: await event.answer(f'خطا: {type(exc).__name__}',alert=True)
-        except Exception: pass
+        print("[GROUP CHAT ACTION ERROR]", type(exc).__name__, str(exc)[:160])
 
-async def message_handler(event):
-    uid=int(event.sender_id)
-    if RESTORE_IN_PROGRESS:
-        if uid == OWNER_ID:
-            await event.respond('بازیابی در حال اعمال است؛ چند لحظه بعد دوباره پیام بفرست.')
-        return
-    if uid != OWNER_ID: return
-    incoming_message = getattr(event, 'message', None)
-    incoming_id = getattr(incoming_message, 'id', None)
-    incoming_chat_id = getattr(event, 'chat_id', None) or uid
-    if not claim_telegram_update('private_message', incoming_chat_id, incoming_id, uid):
-        print('[UPDATE DEDUPE] duplicate private message ignored', incoming_chat_id, incoming_id)
-        return
-    text=(event.raw_text or '').strip()
-    flow_now=FLOWS.get(uid,{})
-    if flow_now.get('step')=='backup_restore' and getattr(event.message,'media',None) is not None:
-        file_info=getattr(event.message,'file',None)
-        filename=str(getattr(file_info,'name','') or '')
-        size=int(getattr(file_info,'size',0) or 0)
-        if not filename.lower().endswith('.ppbackup'):
-            await event.respond('فقط فایل بکاپ با پسوند .ppbackup پذیرفته می‌شود.'); return
-        if size and size>100*1024*1024:
-            await event.respond('حجم بکاپ بیشتر از ۱۰۰ مگابایت است.'); return
-        buffer=io.BytesIO()
+
+@bot.on(events.CallbackQuery)
+async def panel_callback(event):
+
+    user_id = event.sender_id
+
+    data = (event.data or b"").decode()
+    action, _, argument = data.partition(":")
+
+    try:
+
+        await touch_user(event)
+        alert = await dispatch_callback(event, user_id, action, argument)
+
+    except Exception as error:
+
+        print("[CALLBACK ERROR]", repr(error))
+        alert = "خطایی رخ داد. دوباره امتحان کن."
+
+    try:
+
+        await event.answer(alert or None, alert=bool(alert))
+
+    except Exception:
+
+        pass
+
+
+# ---------------------------------------------------------
+# MESSAGES
+# ---------------------------------------------------------
+
+@bot.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
+async def bot_message_handler(event):
+
+    user_id = event.sender_id
+    text = (event.raw_text or "").strip()
+
+    await touch_user(event)
+
+    role = role_of(user_id)
+    flow = flows.get(user_id) or {}
+    step = flow.get("step")
+
+    if step == "piu_interval":
+        if not piu_owner_allowed(user_id):
+            await clear_flow(user_id)
+            await event.respond("⛔ این تنظیم فقط برای مالک اصلی است.")
+            return
         try:
-            await event.download_media(file=buffer)
-            result=await restore_full_backup_bytes(buffer.getvalue())
-            FLOWS.pop(uid,None)
-            active_count = int(result.get("active_bot_memberships", 0) or 0)
-            note = (
-                "✅ بازیابی انجام شد و تغییرات بدون Restart روی ربات فعال اعمال شدند.\n"
-                f"فایل‌های بازیابی‌شده: {result.get('restored', 0)}\n"
-                f"عضویت‌های تأییدشدهٔ فعلی بات که حفظ شدند: {active_count}\n"
-                "سشن فعال بات دست‌نخورده باقی ماند تا اتصال قطع نشود.\n"
-                "مقصدهایی که فقط در بکاپ قدیمی بودند و عضویت فعلی‌شان تأیید نشد، برای جلوگیری از انتشار اشتباه نیازمند تأیید مجدد هستند."
-            )
-            await event.respond(note)
-        except Exception as exc:
-            await event.respond(f"بازیابی انجام نشد: {type(exc).__name__}: {str(exc)[:180]}")
+            minutes = int(text)
+        except (TypeError, ValueError):
+            await event.respond("فقط عدد بفرست؛ بازه مجاز ۱ تا ۱۴۴۰ دقیقه است.")
+            return
+        if not 1 <= minutes <= 1440:
+            await event.respond("عدد باید بین ۱ تا ۱۴۴۰ دقیقه باشد.")
+            return
+        await clear_flow(user_id)
+        cfg = piu_config()
+        cfg["treasury_interval_minutes"] = minutes
+        save_bot_state()
+        panel_text, panel_rows = piu_panel()
+        await event.respond("✅ فاصله خزانه ذخیره شد.\n\n" + panel_text, buttons=panel_rows)
         return
-    if text in ('/start','/menu'):
-        t,r=main_panel(); await event.respond(t,buttons=r); return
-    if text=='/status':
-        await event.respond(f"Bot: online\nOwner session: {'connected' if await owner_session_authorized() else 'not connected'}\nPiu Piu: {'enabled' if piu_config()['enabled'] else 'disabled'}")
-        return
-    if text=='/login':
-        t, r = main_panel()
-        await event.respond('برای اتصال سشن، از پنل روی «اتصال سشن مالک» بزن؛ شماره و کد را با صفحه‌کلید شیشه‌ای داخل همین ربات وارد کن.', buttons=r)
-        return
-    if text=='/logoutsession':
-        global owner_client
-        await owner_login_cleanup(uid)
-        if owner_client:
-            await owner_client.disconnect(); owner_client=None
-        if OWNER_SESSION_FILE.exists(): OWNER_SESSION_FILE.unlink()
-        STATE['owner_session_disabled'] = True
-        STATE['owner_session_use_file'] = False
-        piu_stop_tasks(); piu_config()['enabled']=False; save_state()
-        await event.respond('سشن از ربات قطع شد. برای لغو کامل، نشست را از Telegram → Settings → Devices خارج کن.'); return
-    if text=='/cancel':
-        flow = FLOWS.get(uid, {})
-        if flow.get('owner_login'):
-            await owner_login_cleanup(uid)
+
+
+    # فقط دستورهای /... در لاگ ثبت می‌شوند (شماره و کد ورود هرگز لاگ نمی‌شوند)
+    if text.startswith("/"):
+        print(f"[BOT CMD] from={user_id} role={role} cmd={text.split()[0][:20]}")
+
+    # ---------- commands ----------
+
+    if text.lower() == "/id":
+
+        if user_id == OWNER_ID and user_id not in TEST_MODE_USERS:
+            owner_note = "✅ تو مالک ربات هستی."
         else:
-            FLOWS.pop(uid, None)
-        await event.respond('عملیات جاری لغو شد.'); return
-    flow=FLOWS.get(uid,{})
-    step=flow.get('step')
-    if step in ('dest_schedule_start','dest_schedule_end','dest_timezone','dest_interval','dest_status_interval'):
-        peer_key=flow.get('peer_id','owner')
-        try:
-            row=destination_row_for_ui(peer_key)
-        except Exception as exc:
-            FLOWS.pop(uid,None); await event.respond(f'مقصد پیدا نشد: {type(exc).__name__}'); return
-        if step in ('dest_schedule_start','dest_schedule_end'):
-            parsed=_time_value(text)
-            if parsed is None:
-                await event.respond('قالب ساعت درست نیست. نمونه معتبر: 08:30'); return
-            if step=='dest_schedule_start':
-                flow['start_time']=text.strip()
-                flow['step']='dest_schedule_end'
-                await event.respond('حالا ساعت پایان را بفرست؛ نمونه: 22:00'); return
-            row['start_time']=flow.get('start_time','00:00')
-            row['end_time']=text.strip()
-            row['schedule_mode']='window'
-            FLOWS.pop(uid,None); save_state()
-            t,r=destination_settings_panel(peer_key); await event.respond('✅ بازه زمانی مقصد ذخیره شد.\n\n'+t,buttons=r); return
-        if step=='dest_timezone':
-            try: ZoneInfo(text.strip())
-            except Exception: await event.respond('نام منطقه زمانی معتبر نیست. نمونه: Europe/Berlin'); return
-            row['timezone']=text.strip()
-            FLOWS.pop(uid,None); save_state()
-            t,r=destination_settings_panel(peer_key); await event.respond('✅ منطقه زمانی ذخیره شد.\n\n'+t,buttons=r); return
-        try: minutes=int(text)
-        except ValueError: await event.respond('فقط عدد صحیح بین ۵ تا ۱۴۴۰ بفرست.'); return
-        if not 5<=minutes<=1440:
-            await event.respond('فاصله باید بین ۵ تا ۱۴۴۰ دقیقه باشد.'); return
-        if step=='dest_interval': row['interval_seconds']=minutes*60
-        else: row['status_interval_seconds']=minutes*60
-        FLOWS.pop(uid,None); save_state()
-        t,r=destination_settings_panel(peer_key); await event.respond('✅ فاصله مقصد ذخیره شد.\n\n'+t,buttons=r); return
-    if step=='owner_source_add':
-        try:
-            forwarded = event.message if getattr(event.message,'fwd_from',None) else None
-            row=await add_owner_source_manually(text, forwarded_message=forwarded)
-            FLOWS.pop(uid,None); save_state()
-            t,r=owner_sources_panel(0)
-            await event.respond(f"✅ منبع ثبت شد: {html.escape(row.get('title',''))}\\nهیچ پیامی به آن گروه/کانال ارسال نمی‌شود.\\n\\n"+t,buttons=r)
-        except Exception as exc:
-            await event.respond(f"ثبت منبع ناموفق بود: {type(exc).__name__}: {str(exc)[:180]}")
-        return
-    if step=='bot_destination_add':
-        try:
-            forwarded = event.message if getattr(event.message,'fwd_from',None) else None
-            row=await add_bot_publish_destination_manually(text, forwarded_message=forwarded)
-            FLOWS.pop(uid,None); save_state()
-            t,r=backup_panel()
-            await event.respond(f"✅ مقصد انتشار ثبت شد: {html.escape(row.get('title',''))}\nفقط چون خود بات عضو آن است به فهرست مقصدها اضافه شد.\n\n"+t,buttons=r)
-        except Exception as exc:
-            await event.respond(f"افزودن مقصد انجام نشد: {type(exc).__name__}: {str(exc)[:180]}")
-        return
-    if step=='piu_interval':
-        try: v=int(text)
-        except ValueError: await event.respond('فقط عدد صحیح بین ۵ تا ۱۴۴۰ بفرست.'); return
-        if not 5<=v<=1440: await event.respond('عدد باید بین ۵ تا ۱۴۴۰ باشد.'); return
-        piu_config()['treasury_interval_minutes']=v; save_state(); FLOWS.pop(uid,None); t,r=piu_panel(); await event.respond('فاصله ذخیره شد.\n\n'+t,buttons=r); return
-    if step=='sw_add':
-        value=text.strip(); kind='website' if value.lower().startswith(('http://','https://')) else 'telegram'
-        try:
-            if kind=='website' and not await _public_source_url(value): raise ValueError('آدرس وب‌سایت عمومی و معتبر نیست.')
-            if kind=='telegram':
-                value=re.sub(r'^https?://t\.me/','@',value,flags=re.I).strip()
-                if value.startswith('t.me/'): value='@'+value[5:]
-                if not value.startswith('@') and not value.lstrip('-').isdigit(): value='@'+value
-            PROXYHUNTER.add_source(kind,value)
-            FLOWS.pop(uid,None); save_state(); t,r=servicewatch_panel(); await event.respond('منبع اضافه شد.\n\n'+t,buttons=r)
-        except Exception as exc: await event.respond(f'افزودن منبع ناموفق: {type(exc).__name__}: {str(exc)[:160]}')
-        return
-    await event.respond('از /start برای بازکردن پنل استفاده کن. دستورها: /login /status /cancel؛ اتصال سشن از طریق صفحه‌کلید شیشه‌ای پنل انجام می‌شود.')
+            owner_note = (
+                "🧪 حالت تست: نقش مدیریتی موقتاً غیرفعال است."
+                if user_id in TEST_MODE_USERS else
+                "⚠️ تو مالک نیستی؛ اگر باید باشی، این عدد را در "
+                "Variable به نام OWNER_ID بگذار و دوباره دیپلوی کن."
+            )
 
-# -------------------- Background workers --------------------
-async def background_loop():
-    while True:
-        if RESTORE_IN_PROGRESS:
-            await asyncio.sleep(2)
-            continue
-        BACKGROUND_CYCLE_DONE.clear()
-        now=time.time()
+        await event.respond(
+            f"🆔 آیدی عددی تو: {user_id}\n"
+            f"نقش: {role}\n{owner_note}"
+        )
+        return
+
+    if text.lower() in ("/supportapp", "/chat"):
+        if role == "user" and get_user(int(user_id)).get("panel_mode") == "test":
+            await event.respond("🧪 پنل تست فقط وضعیت و اتصال خودکار پروکسی را در اختیار دارد.")
+            return
+        await send_support_webapp_button(user_id)
+        return
+
+    if text.lower() in ("/start", "/panel", "/menu"):
+
+        await clear_flow(user_id)
+
+        menu_text, rows = menu_for(user_id)
+        await event.respond(menu_text, buttons=rows)
+        return
+
+    if text.lower() == "/status":
+        panel_text, panel_rows = user_status_panel(user_id)
+        await event.respond(panel_text, buttons=panel_rows)
+        return
+
+    if text.lower() == "/cancel":
+
+        await clear_flow(user_id)
+        await event.respond("لغو شد. برای منو: /start")
+        return
+
+    # Persistent per-user test panel: no shop, subscription, invite or account-login flows.
+    if role == "user" and get_user(int(user_id)).get("panel_mode") == "test":
+        if step:
+            await clear_flow(user_id)
+        await event.respond("🧪 پنل تست فقط از دکمه‌های وضعیت و اتصال خودکار پروکسی پشتیبانی می‌کند. برای ورود به پنل از /start استفاده کن.")
+        return
+
+    # ---------- تنظیمات مستقل گروه/کانال ----------
+
+    if step in ("proxy_group_start_time", "proxy_group_end_time", "proxy_group_owner_id", "proxy_group_interval_value"):
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
         try:
-            cfg=PROXYHUNTER.cfg()
-            source_root=telegram_source_registry()
-            owner_ready=get_owner_user_client() is not None
-            if owner_ready:
-                if now-float(source_root.get('last_owner_dialog_sync_attempt',0) or 0)>=86400:
-                    result=await sync_owner_dialog_sources(force=False)
-                    if result.get('groups') or result.get('channels') or result.get('error'):
-                        print('[OWNER SOURCE INVENTORY]',result)
-                if now-float(source_root.get('last_global_search_attempt',0) or 0)>=86400:
-                    result=await discover_public_telegram_sources(force=False)
-                    if result.get('found') or result.get('error'):
-                        print('[PUBLIC TELEGRAM SEARCH]',result)
-                source_root=telegram_source_registry()
-                if source_root.get('auto_scan_enabled',True) and now-float(source_root.get('last_source_scan_attempt',0) or 0)>=int(source_root.get('scan_interval_seconds',1800)) and owner_api_pause_remaining()<=0:
-                    result=await scan_owner_source_batch(force=False)
-                    if result.get('sources') or result.get('errors') or result.get('reason')=='no_sources':
-                        print('[OWNER SOURCES SCAN]',result)
-            backup_cfg=STATE.setdefault('backup',{})
-            backup_interval=max(86400,int(backup_cfg.get('interval_seconds',86400) or 86400))
-            if backup_cfg.get('auto_enabled',False) and now-float(backup_cfg.get('last_auto_attempt',0) or 0)>=backup_interval:
-                backup_cfg['last_auto_attempt']=int(now); save_state()
-                try:
-                    backup_path,_=await create_full_backup_file()
-                    if backup_cfg.get('auto_send_to_owner',False) and bot is not None:
-                        await bot.send_file(OWNER_ID,str(backup_path),caption='📦 پشتیبان خودکار روزانه')
-                    print('[AUTO BACKUP]',backup_path.name)
-                except Exception as backup_exc:
-                    print('[AUTO BACKUP ERROR]',type(backup_exc).__name__,str(backup_exc)[:160])
-            if cfg.get('auto_discovery',False) and now-float(cfg.get('last_discovery_attempt',0) or 0)>=int(cfg.get('auto_discovery_interval',21600) or 21600):
-                cfg['last_discovery_attempt']=int(now); save_state()
-                result=await PROXYHUNTER.discover_public_status_sources()
-                cfg['last_discovery']=int(time.time())
-                if result.get('added'): print('[SERVICEWATCH DISCOVERY]',result)
-            if cfg.get('enabled',True) and cfg.get('sources') and now-float(cfg.get('last_scan_attempt',0) or 0)>=int(cfg.get('interval',300)):
-                cfg['last_scan_attempt']=int(now); save_state()
-                print('[SERVICEWATCH SCAN]',await PROXYHUNTER.scan())
-            owner_cooldown=float(STATE.get('owner_api_pause_until',0) or 0)
-            vcfg=V2RAYFINDER.cfg()
-            if vcfg.get('auto_scan_enabled',False) and now>=owner_cooldown and now-float(vcfg.get('last_auto_scan',0) or 0)>=int(vcfg.get('scan_interval',3600)):
-                vcfg['last_auto_scan']=int(now); save_state()
-                print('[CONFIG AUTO SCAN]',await V2RAYFINDER.scan())
-            pcfg=PROXYFINDER.cfg()
-            if pcfg.get('auto_scan_enabled',False) and now>=owner_cooldown and now-float(pcfg.get('last_auto_scan',0) or 0)>=int(pcfg.get('scan_interval',3600)):
-                pcfg['last_auto_scan']=int(now); save_state()
-                print('[PROXY AUTO SCAN]',await PROXYFINDER.scan())
-            publish_retry=60
-            if cfg.get('publish_enabled') and now-float(cfg.get('last_publish_attempt',0) or 0)>=publish_retry:
-                cfg['last_publish_attempt']=int(now); save_state()
-                result=await PROXYHUNTER.publish_best()
-                if result.get('sent') or result.get('failed'): print('[AUTO PROXY/CONFIG PUBLISH]',result)
-            status_retry=60
-            if cfg.get('status_publish_enabled') and now-float(cfg.get('status_last_attempt',0) or 0)>=status_retry:
-                cfg['status_last_attempt']=int(now); save_state()
-                result=await publish_status_report(force=False)
-                if result.get('sent') or result.get('failed'): print('[AUTO STATUS PUBLISH]',result)
-            save_state()
+            peer_id = int(flow.get("peer_id"))
+        except Exception:
+            await clear_flow(user_id)
+            await event.respond("گروه انتخاب‌شده معتبر نیست؛ دوباره از پنل انتخابش کن.")
+            return
+        row = _group_record(PROXYHUNTER.cfg(), peer_id) if PROXYHUNTER else None
+        if not row:
+            await clear_flow(user_id)
+            await event.respond("این گروه دیگر در فهرست نیست.")
+            return
+        if step in ("proxy_group_start_time", "proxy_group_end_time"):
+            value = text.strip()
+            if _time_value(value) is None:
+                await event.respond("❌ زمان معتبر نیست. با قالب HH:MM بفرست؛ نمونه 12:30")
+                return
+            key = "start_time" if step == "proxy_group_start_time" else "end_time"
+            row[key] = value
+            row["schedule_mode"] = "window"
+            success = f"✅ {'زمان شروع' if key == 'start_time' else 'زمان پایان'} روی {value} تنظیم شد."
+        elif step == "proxy_group_owner_id":
+            digits = only_digits(text)
+            if not digits:
+                await event.respond("❌ آیدی عددی معتبر بفرست.")
+                return
+            row["owner_id"] = int(digits)
+            success = f"✅ آیدی مالک گروه ثبت شد: <code>{digits}</code>"
+        else:
+            digits = only_digits(text)
+            if not digits or not (1 <= int(digits) <= 1440):
+                await event.respond("❌ فاصله باید بین ۱ تا ۱۴۴۰ دقیقه باشد.")
+                return
+            row["interval_seconds"] = int(digits) * 60
+            row["interval_custom"] = True
+            success = f"✅ فاصله اختصاصی انتشار روی {digits} دقیقه تنظیم شد."
+        save_bot_state()
+        await clear_flow(user_id)
+        panel_text, rows = proxy_group_detail_panel(PROXYHUNTER, peer_id)
+        await event.respond(success + "\n\n" + panel_text, buttons=rows, parse_mode="html")
+        return
+
+    # ---------- ServiceWatch: افزودن وب‌سایت تحت مدیریت مالک ----------
+
+    if step == "v2ray_owned_config":
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
+        if V2RAYFINDER is None:
+            await clear_flow(user_id)
+            await event.respond("ماژول مدیریت V2Ray آماده نیست.")
+            return
+        try:
+            result = await V2RAYFINDER.add_owned_config(text)
+            save_bot_state()
+            await clear_flow(user_id)
+            status = "🟢 پاسخ TCP دریافت شد" if result.get("status") == "TCP_OK" else "🔴 پورت پاسخ نداد"
+            ping = f"\nتأخیر: {result.get('latency_ms')} ms" if result.get("latency_ms") is not None else ""
+            await event.respond(f"✅ کانفیگ سرور خودت ثبت شد.\nوضعیت: {status}{ping}\n\nتوجه: تست TCP، اتصال واقعی V2Ray یا امنیت سرور را تأیید نمی‌کند.")
         except Exception as exc:
-            print('[BACKGROUND ERROR]',type(exc).__name__,str(exc)[:200])
-        finally:
-            BACKGROUND_CYCLE_DONE.set()
-        await asyncio.sleep(20)
+            await event.respond("❌ " + html.escape(str(exc)) + "\nدوباره لینک را بفرست یا /cancel را بزن.", parse_mode="html")
+        return
+
+    if step == "proxyhunter_add_source":
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
+        source_url = text.strip()
+        if len(source_url) > 500 or not await validate_source_url(source_url):
+            await event.respond("❌ آدرس عمومی معتبر نیست. فقط URL عمومی http/https مجاز است. دوباره بفرست یا /cancel.")
+            return
+        try:
+            PROXYHUNTER.add_source("website", source_url, source_url)
+        except ValueError as exc:
+            await event.respond("❌ " + str(exc))
+            return
+        save_bot_state()
+        await clear_flow(user_id)
+        panel_text, rows = proxy_sources_panel(PROXYHUNTER)
+        await event.respond("✅ وب‌سایت برای پایش ثبت شد.\n\n" + panel_text, buttons=rows)
+        return
+
+    # ---------- ServiceWatch: افزودن کانال/گروه تلگرام ----------
+
+    if step == "proxyhunter_add_telegram":
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
+        raw_peer = text.strip()
+        try:
+            if not raw_peer or len(raw_peer) > 100:
+                raise ValueError("شناسه نامعتبر است.")
+            peer_arg = int(raw_peer) if raw_peer.lstrip("-").isdigit() else raw_peer
+            entity = await bot.get_entity(peer_arg)
+            peer_id = int(utils.get_peer_id(entity))
+            title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(peer_id)
+            # Confirm read access before saving; private channels require bot membership.
+            await bot.get_messages(entity, limit=1)
+            PROXYHUNTER.add_source("telegram", str(peer_id), str(title))
+            save_bot_state()
+            await clear_flow(user_id)
+            panel_text, rows = proxy_sources_panel(PROXYHUNTER)
+            await event.respond("✅ کانال/گروه تلگرام برای پایش ثبت شد.\n\n" + panel_text, buttons=rows)
+        except Exception as exc:
+            await event.respond("❌ ربات به این کانال/گروه دسترسی ندارد یا شناسه معتبر نیست. برای مقصد خصوصی ابتدا ربات را عضو کن و دوباره تلاش کن.\nلغو: /cancel\n" + html.escape(type(exc).__name__))
+        return
+
+    if step == "proxy_footer_add_id":
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
+        value = text.strip()
+        if not (value.isdigit() or re.fullmatch(r"@[A-Za-z0-9_]{5,32}", value)):
+            await event.respond("شناسه باید عددی یا به‌شکل @username باشد. دوباره بفرست یا /cancel.")
+            return
+        cfg = PROXYHUNTER.cfg()
+        footer = cfg.setdefault("publish_footer", {"bot_enabled": True, "owner_enabled": True, "extra_ids": []})
+        extras = footer.setdefault("extra_ids", [])
+        if any(str(x.get("value", "")).lower() == value.lower() for x in extras if isinstance(x, dict)):
+            await event.respond("این شناسه قبلاً ثبت شده است.")
+            return
+        if len(extras) >= 15:
+            await event.respond("حداکثر ۱۵ شناسه اضافی می‌توانی ثبت کنی.")
+            return
+        extras.append({"value": value, "enabled": True})
+        save_bot_state()
+        await clear_flow(user_id)
+        panel_text, rows = proxy_footer_panel(PROXYHUNTER)
+        await event.respond("✅ شناسه اضافه شد.\n\n" + panel_text, buttons=rows, parse_mode="html")
+        return
+
+    if step == "proxyhunter_add_target":
+        if int(user_id) != int(OWNER_ID):
+            await clear_flow(user_id)
+            await event.respond("⛔ فقط مالک اصلی مجاز است.")
+            return
+        raw_target = text.strip()
+        try:
+            if not raw_target or len(raw_target) > 100:
+                raise ValueError("شناسه مقصد معتبر نیست.")
+            target_arg = int(raw_target) if raw_target.lstrip("-").isdigit() else raw_target
+            entity = await bot.get_entity(target_arg)
+            peer_id = int(utils.get_peer_id(entity))
+            title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(peer_id)
+            cfg = proxy_config(STATE)
+            targets = cfg.setdefault("publish_targets", [])
+            if any(int(item.get("peer_id", 0)) == peer_id for item in targets):
+                await event.respond("این کانال یا گروه قبلاً ثبت شده است.")
+                return
+            if len(targets) >= 30:
+                await event.respond("حداکثر ۳۰ مقصد می‌توانی ثبت کنی.")
+                return
+            targets.append({"peer_id": peer_id, "title": str(title)[:100]})
+            managed_row = register_managed_chat(entity, source="manual_target")
+            if managed_row is not None:
+                managed_row["enabled"] = True
+            if cfg.get("publish_mode", "owner") == "owner":
+                cfg["publish_mode"] = "both"
+            STATE["servicewatch"] = cfg
+            save_bot_state()
+            await clear_flow(user_id)
+            panel_text, rows = proxy_publish_panel(PROXYHUNTER)
+            await event.respond("✅ مقصد با موفقیت اضافه شد. مطمئن شو ربات در آن عضو و مجاز به ارسال پیام است.\n\n" + panel_text, buttons=rows)
+        except Exception as exc:
+            await event.respond(
+                "❌ مقصد شناسایی نشد یا ربات به آن دسترسی ندارد. آیدی عمومی مثل @channel یا آیدی عددی -100... را بررسی کن و دوباره بفرست.\n"
+                "برای لغو /cancel\n"
+                f"<i>جزئیات: {html.escape(type(exc).__name__)}</i>",
+                parse_mode="html"
+            )
+        return
+
+    # ---------- سیستم دعوت کاربران ----------
+
+    if step == "invite_code":
+
+        code_key, error = validate_invite_code(user_id, text)
+        if error:
+            await event.respond(error + "\\nکد دیگری بفرست یا /cancel را بزن.")
+            return
+
+        a = random.randint(2, 9)
+        b = random.randint(1, 9)
+        flows[user_id] = {
+            "step": "invite_captcha",
+            "code": code_key,
+            "answer": str(a + b),
+            "attempts": 0
+        }
+        await event.respond(
+            f"🧩 برای تأیید انسان بودن، حاصل {a} + {b} را بفرست.\\n"
+            "این بررسی ساده جلوی ربات‌های خودکار را می‌گیرد."
+        )
+        return
+
+    if step == "invite_captcha":
+
+        if normalize_digits(text).strip() != flow.get("answer"):
+            flow["attempts"] = int(flow.get("attempts", 0)) + 1
+            if flow["attempts"] >= 3:
+                await clear_flow(user_id)
+                await event.respond("❌ آزمون ناموفق بود؛ دوباره از بخش دعوت کاربران شروع کن.")
+            else:
+                await event.respond("❌ پاسخ درست نیست؛ دوباره تلاش کن.")
+            return
+
+        code_key = flow.get("code")
+        await clear_flow(user_id)
+        await start_purpose(event, user_id, {"kind": "invite", "code": code_key})
+        return
+
+    if step == "invite_reward_settings" and role == "owner":
+        numbers = re.findall(r"\d+", normalize_digits(text))
+        if len(numbers) < 2:
+            await event.respond("❌ دو عدد بفرست؛ مثال: 2 1")
+            return
+        inviter_days, invitee_days = int(numbers[0]), int(numbers[1])
+        if inviter_days > 3650 or invitee_days > 3650:
+            await event.respond("❌ هر مقدار باید حداکثر ۳۶۵۰ روز باشد.")
+            return
+        STATE["invite_settings"] = {"inviter_days": inviter_days, "invitee_days": invitee_days}
+        save_bot_state()
+        await clear_flow(user_id)
+        await event.respond(f"✅ جایزه دعوت از این پس تنظیم شد: دعوت‌کننده {inviter_days} روز، دعوت‌شونده {invitee_days} روز. این تغییر روی دعوت‌های بعدی اعمال می‌شود.", buttons=[back_button()])
+        return
+
+    if step == "invite_days" and role == "owner":
+
+        try:
+            new_days = clean_number(text)
+        except ValueError:
+            await event.respond("❌ تعداد روز را فقط به‌صورت عدد بفرست.")
+            return
+        if new_days < 0 or new_days > 3650:
+            await event.respond("❌ مقدار باید بین ۰ تا ۳۶۵۰ روز باشد.")
+            return
+
+        invite = invite_store()[1].get(str(flow.get("invite_id")))
+        if invite is None:
+            await clear_flow(user_id)
+            await event.respond("این دعوت دیگر وجود ندارد.")
+            return
+
+        target = flow.get("target")
+        field = "inviter_bonus_days" if target == "inviter" else "invitee_bonus_days"
+        previous = int(invite.get(field, 0))
+        delta = new_days - previous
+        target_user = int(invite["inviter_id"] if target == "inviter" else invite["invitee_id"])
+        target_account = None
+        if target == "invitee":
+            target_account = invite.get("invitee_account_id")
+        else:
+            target_account = find_user_account(target_user)
+
+        if delta:
+            if target_account and target_account in accounts_meta:
+                meta = accounts_meta[target_account]
+                expires = meta.get("expires_at")
+                if expires:
+                    now_ts = time.time()
+                    if expires > now_ts:
+                        updated = int(expires + delta * 86400)
+                    elif delta > 0:
+                        updated = int(now_ts + delta * 86400)
+                    else:
+                        updated = int(now_ts)
+                    meta["expires_at"] = updated
+                    if updated <= now_ts:
+                        meta["enabled"] = False
+                        account_obj = accounts.get(target_account)
+                        if account_obj:
+                            account_obj.stop_tasks()
+                    else:
+                        meta["enabled"] = True
+                        account_obj = accounts.get(target_account)
+                        if account_obj:
+                            resume_account(account_obj)
+                    save_accounts_meta()
+                else:
+                    # Unlimited or not-yet-activated account: preserve the difference as credit.
+                    u = get_user(target_user)
+                    u["entitled_days"] = max(0, int(u.get("entitled_days", 0)) + delta)
+                    save_bot_state()
+            else:
+                u = get_user(target_user)
+                u["entitled_days"] = max(0, int(u.get("entitled_days", 0)) + delta)
+                save_bot_state()
+
+        invite[field] = new_days
+        save_bot_state()
+        invite_id = str(invite["id"])
+        await clear_flow(user_id)
+        detail, rows = owner_invite_detail(invite_id)
+        await event.respond(f"✅ جایزه به‌روزرسانی شد.\\n\\n{detail}", buttons=rows)
+        await notify(target_user, f"ℹ️ مدت جایزه دعوت تو توسط مالک به {new_days} روز تغییر کرد.")
+        return
+
+    # ---------- پشتیبانی: ساخت تیکت و ادامه گفت‌وگو ----------
+
+    if step == "support_new":
+        tickets = support_store()
+        ticket_id = new_numeric_id(tickets)
+        kind = flow.get("kind", "bug")
+        kind_label = flow.get("kind_label", "گزارش")
+        first_message = {
+            "id": uuid.uuid4().hex, "from": "user", "sender_id": int(user_id),
+            "text": (event.raw_text or "")[:4000], "media": bool(event.message.media),
+            "time": int(time.time())
+        }
+        if event.message.media:
+            first_message["attachments"] = await persist_support_telegram_media(event.message)
+        item = {
+            "id": ticket_id, "user_id": int(user_id), "kind": kind,
+            "kind_label": kind_label, "status": "open", "created": int(time.time()),
+            "messages": [first_message]
+        }
+        tickets[ticket_id] = item
+        save_bot_state()
+        await clear_flow(user_id)
+        header = f"🆕 تیکت #{ticket_id} — {kind_label}\nکاربر: {user_label(user_id)} [{user_id}]"
+        for staff_id in [OWNER_ID] + [int(x) for x in STATE.get("admins", []) if admin_has_permission(int(x), "support")]:
+            try:
+                await relay_ticket_message(event, staff_id, header)
+                await notify(staff_id, f"برای پاسخ به تیکت #{ticket_id} وارد صندوق پشتیبانی شو.", buttons=[[Button.inline("📨 باز کردن گفت‌وگو", data=f"ticket:{ticket_id}".encode())]])
+            except Exception as error:
+                print("[TICKET NOTIFY ERROR]", repr(error))
+        await event.respond(
+            f"✅ {kind_label} با شماره #{ticket_id} ثبت شد.\nپشتیبانی از همین بخش پاسخ می‌دهد.",
+            buttons=[[Button.inline("💬 ادامه گفت‌وگو", data=f"ticketuser:{ticket_id}".encode())], back_button()]
+        )
+        return
+
+    if step in ("support_reply", "support_user_reply"):
+        ticket_id = str(flow.get("ticket_id"))
+        item = support_store().get(ticket_id)
+        if item is None or item.get("status", "open") != "open":
+            await clear_flow(user_id)
+            await event.respond("این گفت‌وگو بسته شده یا وجود ندارد.")
+            return
+        is_staff_reply = step == "support_reply"
+        if is_staff_reply and not (role == "owner" or admin_has_permission(user_id, "support")):
+            await clear_flow(user_id)
+            await event.respond("⛔ دسترسی پشتیبانی نداری.")
+            return
+        if not is_staff_reply and int(item.get("user_id", 0)) != int(user_id):
+            await clear_flow(user_id)
+            await event.respond("این گفت‌وگو متعلق به تو نیست.")
+            return
+        new_message = {
+            "id": uuid.uuid4().hex,
+            "from": "staff" if is_staff_reply else "user",
+            "text": (event.raw_text or "")[:4000],
+            "media": bool(event.message.media), "time": int(time.time()),
+            "sender_id": int(user_id)
+        }
+        if event.message.media:
+            new_message["attachments"] = await persist_support_telegram_media(event.message)
+        item.setdefault("messages", []).append(new_message)
+        save_bot_state()
+        target = int(item["user_id"]) if is_staff_reply else None
+        header = f"💬 پاسخ پشتیبانی — تیکت #{ticket_id}" if is_staff_reply else f"💬 پیام جدید کاربر — تیکت #{ticket_id}"
+        if is_staff_reply:
+            await relay_ticket_message(event, target, header)
+            await event.respond("✅ پاسخ برای کاربر ارسال شد.")
+        else:
+            staff_targets = [OWNER_ID] + [int(x) for x in STATE.get("admins", []) if admin_has_permission(int(x), "support")]
+            for staff_id in set(staff_targets):
+                await relay_ticket_message(event, staff_id, f"{header}\nکاربر: {user_label(user_id)}")
+                await notify(staff_id, f"پیام تازه در تیکت #{ticket_id} دریافت شد.", buttons=[[Button.inline("📨 باز کردن گفت‌وگو", data=f"ticket:{ticket_id}".encode())]])
+            await event.respond("✅ پیام تو برای پشتیبانی ارسال شد.")
+        return
+
+    # ---------- کد ویژه ----------
+
+    if step == "enter_code":
+
+        await clear_flow(user_id)
+        await safe_delete(event)
+
+        await start_purpose(event, user_id, {"kind": "code", "code": text})
+        return
+
+    # ---------- phone ----------
+
+    if step == "phone":
+
+        phone = "+" + only_digits(text)
+
+        temporary = TelegramClient(StringSession(), API_ID, API_HASH)
+
+        try:
+
+            await temporary.connect()
+            sent = await temporary.send_code_request(phone)
+
+        except PhoneNumberInvalidError:
+
+            await temporary.disconnect()
+            await event.respond("❌ شماره نامعتبر است. دوباره بفرست.")
+            return
+
+        except FloodWaitError as error:
+
+            await temporary.disconnect()
+            await event.respond(
+                f"⏳ تلگرام محدودیت گذاشته. {error.seconds} ثانیه صبر کن."
+            )
+            return
+
+        except Exception as error:
+
+            await temporary.disconnect()
+            await event.respond(f"❌ خطا: {error}")
+            return
+
+        flow.update(
+            step="code",
+            phone=phone,
+            hash=sent.phone_code_hash,
+            client=temporary
+        )
+
+        await safe_delete(event)
+
+        flow["code_len"] = getattr(getattr(sent, "type", None), "length", None)
+        flow["digits"] = ""
+
+        await event.respond(
+            keypad_text(flow, "📨 کد به تلگرام اکانت ارسال شد."),
+            buttons=keypad_buttons()
+        )
+        return
+
+    # ---------- code (تایپی؛ راه جایگزین دکمه‌های شیشه‌ای) ----------
+
+    if step == "code":
+
+        await attempt_code(event, user_id, only_digits(text))
+        return
+
+    # ---------- 2FA password ----------
+
+    if step == "password":
+
+        temporary = flow["client"]
+
+        try:
+
+            await temporary.sign_in(password=text)
+
+        except PasswordHashInvalidError:
+
+            await event.respond("❌ رمز اشتباه است. دوباره بفرست.")
+            return
+
+        except Exception as error:
+
+            await event.respond(f"❌ خطا: {error}")
+            return
+
+        await finish_login(event, user_id)
+        return
+
+    # ---------- ساخت کد ویژه (ادمین و مالک) ----------
+
+    if step == "newcode" and role in ("owner", "admin"):
+
+        numbers = re.findall(r"\d+", normalize_digits(text))
+
+        if not numbers or int(numbers[0]) <= 0:
+
+            await event.respond("❌ یک عدد بزرگ‌تر از صفر بفرست.")
+            return
+
+        days = int(numbers[0])
+        count = min(max(int(numbers[1]), 1), 20) if len(numbers) > 1 else 1
+
+        created = []
+
+        for _ in range(count):
+
+            code = make_code()
+
+            while code in STATE["codes"]:
+                code = make_code()
+
+            STATE["codes"][code] = {
+                "days": days,
+                "created_by": user_id,
+                "created": int(time.time()),
+                "used_by": None
+            }
+
+            created.append(code)
+
+        save_bot_state()
+        await clear_flow(user_id)
+
+        await event.respond(
+            f"🎟 {len(created)} کد یک‌بار مصرف ({days} روزه) ساخته شد:\n\n"
+            + "\n".join(f"`{code}`" for code in created)
+            + "\n\nکاربر باید در ربات «استفاده از کد ویژه» را بزند.",
+            buttons=[back_button()]
+        )
+        return
+
+    # ---------- رسید پرداخت ----------
+
+    if step == "receipt":
+
+        order = shop()["orders"].get(flow.get("order_id"))
+
+        if order is None or order.get("status") != "awaiting_receipt":
+
+            await clear_flow(user_id)
+            await event.respond("این سفارش دیگر در انتظار رسید نیست. /start")
+            return
+
+        if not text and event.message.media is None:
+
+            await event.respond("❌ عکس رسید یا شماره پیگیری را بفرست.")
+            return
+
+        order["status"] = "receipt"
+        order["receipt_time"] = int(time.time())
+        save_bot_state()
+
+        await clear_flow(user_id)
+
+        try:
+
+            await bot.forward_messages(OWNER_ID, event.message)
+
+        except Exception:
+
+            try:
+                await bot.send_message(OWNER_ID, event.message)
+            except Exception as error:
+                print("[RECEIPT FORWARD ERROR]", repr(error))
+
+        await notify(
+            OWNER_ID,
+            f"🧾 رسید جدید — سفارش #{order['id']}\n"
+            f"کاربر: {user_label(user_id)}\n"
+            f"آیدی عددی: {user_id}\n"
+            f"اشتراک: {order['plan_name']} ({order['days']} روز)\n"
+            f"مبلغ: {money(order['price'])}",
+            buttons=[[
+                Button.inline("✅ تایید و فعال‌سازی", data=f"so_ok:{order['id']}".encode()),
+                Button.inline("❌ رد", data=f"so_no:{order['id']}".encode())
+            ]]
+        )
+
+        await event.respond(
+            "✅ رسیدت برای مالک ارسال شد. بعد از تایید، اشتراک فعال می‌شود و خبرت می‌کنم.",
+            buttons=[back_button()]
+        )
+        return
+
+    # ---------- تنظیمات فروشگاه (مالک) ----------
+
+    if role == "owner" and step == "shopcard":
+
+        match = re.search(r"(\d[\d\s-]{13,}\d)", normalize_digits(text))
+
+        digits = re.sub(r"\D", "", match.group(1)) if match else ""
+
+        if len(digits) < 16:
+
+            await event.respond("❌ شماره کارت ۱۶ رقمی را بفرست (اختیاری: نام صاحب کارت بعدش).")
+            return
+
+        holder = normalize_digits(text).replace(match.group(1), "").strip(" -:،")
+
+        shop()["card"] = digits
+        shop()["holder"] = holder
+
+        save_bot_state()
+        await clear_flow(user_id)
+
+        panel_text, rows = shop_admin_panel()
+        await event.respond(f"✅ ذخیره شد.\n\n{panel_text}", buttons=rows)
+        return
+
+    if role == "owner" and step == "pladd":
+
+        stage = flow.get("stage")
+        draft = flow.setdefault("draft", {})
+
+        if stage == "name":
+
+            if not text:
+                await event.respond("❌ اسم را بفرست.")
+                return
+
+            draft["name"] = text
+            flow["stage"] = "days"
+
+            await event.respond("2️⃣ مدت اشتراک را به روز بفرست (عدد). مثال: 7")
+            return
+
+        if stage == "days":
+
+            numbers = re.findall(r"\d+", normalize_digits(text))
+
+            if not numbers or int(numbers[0]) <= 0:
+                await event.respond("❌ یک عدد بزرگ‌تر از صفر بفرست.")
+                return
+
+            draft["days"] = int(numbers[0])
+            flow["stage"] = "price"
+
+            await event.respond("3️⃣ قیمت را به تومان بفرست (عدد). مثال: 150000")
+            return
+
+        if stage == "price":
+
+            try:
+                value = clean_number(text)
+            except ValueError:
+                await event.respond("❌ فقط یک عدد بفرست.")
+                return
+
+            draft["price"] = value
+            flow["stage"] = "desc"
+
+            await event.respond(
+                "4️⃣ توضیحات اشتراک را بفرست (همین متن به خریدار نشان داده می‌شود).\n"
+                "اگر توضیحی نمی‌خواهی، یک «-» بفرست."
+            )
+            return
+
+        if stage == "desc":
+
+            draft["desc"] = "" if text.strip() == "-" else text
+
+            plan_id = new_numeric_id(shop()["plans"])
+            shop()["plans"][plan_id] = dict(draft)
+
+            save_bot_state()
+            await clear_flow(user_id)
+
+            panel_text, rows = plan_panel(plan_id)
+            await event.respond(f"✅ اشتراک ساخته شد.\n\n{panel_text}", buttons=rows)
+            return
+
+    if role == "owner" and step == "plset":
+
+        plan = shop()["plans"].get(flow.get("plan_id"))
+        field = flow.get("field")
+
+        if plan is None:
+
+            await clear_flow(user_id)
+            await event.respond("این اشتراک دیگر وجود ندارد.")
+            return
+
+        if field in ("days", "price"):
+
+            try:
+                value = clean_number(text)
+            except ValueError:
+                await event.respond("❌ فقط یک عدد بفرست.")
+                return
+
+            if field == "days" and value <= 0:
+                await event.respond("❌ مدت باید بزرگ‌تر از صفر باشد.")
+                return
+
+            plan[field] = value
+
+        else:
+
+            if not text:
+                await event.respond("❌ متن خالی است.")
+                return
+
+            plan[field] = text
+
+        save_bot_state()
+
+        plan_id = flow["plan_id"]
+        await clear_flow(user_id)
+
+        panel_text, rows = plan_panel(plan_id)
+        await event.respond(f"✅ ذخیره شد.\n\n{panel_text}", buttons=rows)
+        return
+
+    # ---------- مقدار تایپ‌شده در پنل سلف ----------
+
+
+    # ---------- پیام همگانی ----------
+
+    if step == "broadcast" and role in ("owner", "admin"):
+
+        recipients = [
+            int(key)
+            for key in STATE["users"]
+            if int(key) != user_id
+        ]
+
+        flow.update(step="broadcast_confirm", message=event.message)
+
+        await event.reply(
+            f"📢 این پیام برای {len(recipients)} کاربر ارسال شود؟",
+            buttons=[[
+                Button.inline("✅ ارسال", data=b"bc_ok"),
+                Button.inline("❌ لغو", data=b"bc_no")
+            ]]
+        )
+        return
+
+    # ---------- بازیابی پشتیبان ----------
+
+    if step == "restore" and role == "owner":
+
+        if event.message.document is None:
+
+            await event.respond("❌ فایل zip پشتیبان را بفرست.")
+            return
+
+        path = Path(tempfile.gettempdir()) / "restore_backup.zip"
+
+        await event.message.download_media(file=str(path))
+
+        # Prevent active automation from writing into the data directory while
+        # the archive is being restored.
+        piu_stop_tasks()
+        ok, info = restore_backup_zip(path)
+
+        try:
+            path.unlink()
+        except Exception:
+            pass
+
+        await clear_flow(user_id)
+
+        if not ok:
+
+            # A rejected backup must not leave previously-enabled PIU automation
+            # stopped; no restored data was applied in this validation path.
+            if piu_config().get("enabled") and piu_config().get("chat_id"):
+                piu_start_tasks()
+            await event.respond(f"❌ {info}", buttons=[back_button()])
+            return
+
+        await event.respond("♻️ فایل بازیابی شد؛ اکانت‌ها دوباره راه‌اندازی می‌شوند...")
+
+        broken = await reload_from_disk()
+
+        # Rebind persistent engines after state reload. The state dictionary is
+        # kept in-place by load_bot_state, but explicit rebinding is defensive.
+        if PROXYHUNTER is not None:
+            PROXYHUNTER.state = STATE
+        if PROXYFINDER is not None:
+            PROXYFINDER.state = STATE
+        if V2RAYFINDER is not None:
+            V2RAYFINDER.state = STATE
+        if piu_config().get("enabled") and piu_config().get("chat_id"):
+            piu_start_tasks()
+
+        message = f"✅ بازیابی کامل شد. اکانت‌ها: {len(accounts_meta)}"
+
+        if broken:
+            message += "\n⚠️ نیاز به ورود مجدد: " + "، ".join(broken)
+
+        await event.respond(message, buttons=[back_button()])
+        return
+
+    # ---------- فقط مالک ----------
+
+    if role == "owner" and step == "days":
+
+        account_id = flow.get("account_id")
+        mode = flow.get("mode", "set")
+
+        if account_id not in accounts_meta:
+
+            await clear_flow(user_id)
+            await event.respond("این اکانت دیگر وجود ندارد.")
+            return
+
+        try:
+
+            value = clean_number(text)
+
+        except ValueError:
+
+            await event.respond("❌ فقط یک عدد بفرست.")
+            return
+
+        if mode == "ext" and value <= 0:
+
+            await event.respond("❌ برای تمدید، عدد باید بزرگ‌تر از صفر باشد.")
+            return
+
+        meta = accounts_meta[account_id]
+        now = time.time()
+
+        if mode == "ext" and meta.get("expires_at") and value > 0:
+
+            base = max(now, meta["expires_at"])
+            meta["expires_at"] = int(base + value * 86400)
+
+        elif value > 0:
+
+            meta["expires_at"] = int(now + value * 86400)
+
+        else:
+
+            meta["expires_at"] = None
+
+        meta["enabled"] = True
+        save_accounts_meta()
+
+        if account_id in accounts:
+            resume_account(accounts[account_id])
+
+        await clear_flow(user_id)
+
+        panel_text, rows = account_panel(account_id, "owner")
+        await event.respond(panel_text, buttons=rows)
+        return
+
+    if role == "owner" and step == "approve_days":
+
+        request_id = flow.get("request_id")
+        info = STATE["requests"].get(request_id)
+
+        if info is None or info["status"] != "pending":
+
+            await clear_flow(user_id)
+            await event.respond("این درخواست دیگر در انتظار نیست.")
+            return
+
+        try:
+
+            value = clean_number(text)
+
+        except ValueError:
+
+            await event.respond("❌ فقط یک عدد بفرست.")
+            return
+
+        if value <= 0:
+
+            await event.respond("❌ عدد باید بزرگ‌تر از صفر باشد.")
+            return
+
+        buyer = get_user(info["uid"])
+
+        buyer["entitled_days"] = int(buyer.get("entitled_days", 0)) + value
+        info["status"] = "approved"
+        info["days"] = value
+
+        save_bot_state()
+        await clear_flow(user_id)
+
+        await notify(
+            info["uid"],
+            f"✅ خرید تو تایید شد ({value} روز).\n"
+            "از /start دکمه «خرید سلف» را بزن تا سلف روی اکانتت وصل شود.",
+            buttons=[[Button.inline("🛒 خرید اشتراک", data=b"buy")]]
+        )
+
+        await event.respond(
+            f"✅ درخواست #{request_id} تایید شد: {value} روز برای {user_label(info['uid'])}.",
+            buttons=[back_button(b"rqlist")]
+        )
+        return
+
+
+    if role == "owner" and step == "admin_add":
+
+        digits = only_digits(text)
+
+        if not digits:
+
+            await event.respond("❌ آیدی عددی معتبر بفرست.")
+            return
+
+        admin_id = int(digits)
+
+        if admin_id == OWNER_ID:
+
+            await event.respond("این آیدی خودِ مالک است.")
+            return
+
+        if admin_id not in STATE["admins"]:
+
+            STATE["admins"].append(admin_id)
+            STATE.setdefault("admin_permissions", {})[str(admin_id)] = {
+                **{key: True for key in ADMIN_PERMISSION_LABELS},
+                "owner_full": False
+            }
+            save_bot_state()
+
+        await clear_flow(user_id)
+
+        await notify(admin_id, "🛡 تو توسط مالک ادمین شدی. برای پنل: /start")
+
+        panel_text, rows = admins_panel()
+        await event.respond(panel_text, buttons=rows)
+        return
+
+    menu_text, rows = menu_for(user_id)
+    await event.respond(menu_text, buttons=rows)
+
+
+# =========================================================
+# 15. MAIN
+# =========================================================
 
 async def main():
-    global bot, PROXYHUNTER, PROXYFINDER, V2RAYFINDER, BOT_USER_ID, BACKGROUND_TASK
-    if not acquire_single_instance_lock():
-        return
-    load_state()
-    apply_pending_bot_session_restore()
-    bot=TelegramClient(str(BOT_SESSION_FILE),API_ID,API_HASH)
+    global BOT_USER_ID, PROXYHUNTER, PROXYFINDER, V2RAYFINDER
+
+    print("=" * 54)
+    print("PIU PIU  |  PROXY FINDER  |  CONFIG FINDER  |  SERVICEWATCH")
+    print("=" * 54)
+
     await bot.start(bot_token=BOT_TOKEN)
-    me=await bot.get_me(); BOT_USER_ID=int(me.id)
-    PROXYHUNTER=ProxyHunter(DATA_DIR,STATE,bot,OWNER_ID)
-    PROXYFINDER=ProxyFinder(STATE,bot=bot,owner_id=OWNER_ID,engine=PROXYHUNTER)
-    V2RAYFINDER=V2RayFinder(STATE)
-    await refresh_bot_chat_inventory(force=True)
-    bot.add_event_handler(callback_handler,events.CallbackQuery())
-    bot.add_event_handler(message_handler,events.NewMessage(incoming=True,func=lambda e:e.is_private))
-    # The bot cannot enumerate dialogs. Inventory is learned from updates it actually receives.
-    bot.add_event_handler(bot_chat_message_handler,events.NewMessage(incoming=True,func=lambda e: bool(e.is_group or e.is_channel)))
-    bot.add_event_handler(bot_chat_action_handler,events.ChatAction())
-    authorized=await load_owner_session()
-    if authorized and piu_config().get('enabled') and piu_config().get('chat_id'):
+    bot_me = await bot.get_me()
+    BOT_USER_ID = int(bot_me.id)
+    print("Bot: @" + str(bot_me.username or ""))
+
+    load_bot_state()
+    load_accounts_meta()
+    migrate_legacy()
+
+    # Start the integrated proxy/config/health modules in this same application.
+    PROXYHUNTER = ProxyHunter(DATA_DIR, STATE, bot, OWNER_ID)
+    PROXYFINDER = ProxyFinder(STATE, bot=bot, owner_id=OWNER_ID, engine=PROXYHUNTER)
+    V2RAYFINDER = V2RayFinder(STATE)
+
+    broken = []
+    for account_id in list(accounts_meta):
+        try:
+            account = await start_account(account_id)
+            print(
+                f"[ACCOUNT] {account_id} "
+                f"{accounts_meta[account_id].get('name')} "
+                f"authorized={account.authorized}"
+            )
+            if not account.authorized:
+                broken.append(accounts_meta[account_id].get("name", account_id))
+        except Exception as error:
+            print("[ACCOUNT START ERROR]", account_id, type(error).__name__)
+            broken.append(accounts_meta[account_id].get("name", account_id))
+
+    # Piu Piu uses only the explicitly registered owner session.
+    if piu_config().get("enabled") and piu_config().get("chat_id") and await owner_session_authorized():
         piu_start_tasks()
-    BACKGROUND_TASK=asyncio.create_task(background_loop(),name='tools-background')
-    await notify_owner('✅ ربات ابزارها فعال شد.\nسشن مالک: '+('متصل' if authorized else 'متصل نیست؛ از دکمه اتصال امن در پنل استفاده کن.'),buttons=main_panel()[1])
-    print('[STARTED] clean tools bot; owner_session=',authorized,'data_dir=',DATA_DIR)
+    elif piu_config().get("enabled"):
+        piu_config()["last_error"] = "سشن مالک متصل نیست؛ پیو پیو تا اتصال مجدد متوقف ماند."
+        save_bot_state()
+
+    watcher = asyncio.create_task(expiry_watcher(), name="account-expiry-watcher")
+    backup_task = asyncio.create_task(auto_backup_loop(), name="automatic-backup")
+    proxy_task = asyncio.create_task(
+        proxy_background_loop(PROXYHUNTER, STATE, save_bot_state),
+        name="proxy-servicewatch-loop",
+    )
+    web_runner = await start_support_web_server()
+
+    message = (
+        f"✅ سرویس بالا آمد. تعداد اکانت‌ها: {len(accounts_meta)}/{get_max_accounts()}\n"
+        "پنل مالک: /start\n"
+        "بخش‌های فعال: پیو پیو، Proxy Finder، Config Finder و ServiceWatch"
+    )
+    if broken:
+        message += "\n\n⚠️ اکانت‌های نیازمند ورود مجدد: " + "، ".join(broken)
+
+    on_railway = bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
+    has_volume = bool(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")) or os.path.ismount(str(DATA_DIR))
+    print(f"[STORAGE] dir={DATA_DIR} volume={has_volume} accounts={len(accounts_meta)}")
+    if on_railway and not has_volume:
+        message += (
+            "\n\n🚨 Volume به این سرویس وصل نیست! "
+            "برای حفظ نشست‌ها و تنظیمات، Volume با Mount Path برابر /data متصل کن."
+        )
+
+    await notify(OWNER_ID, message)
+    print("=" * 54)
+    print("Waiting for commands...")
+    print("=" * 54)
+
     try:
         await bot.run_until_disconnected()
     finally:
+        for task in (watcher, backup_task, proxy_task):
+            if task and not task.done():
+                task.cancel()
+        await asyncio.gather(watcher, backup_task, proxy_task, return_exceptions=True)
         piu_stop_tasks()
-        if BACKGROUND_TASK: BACKGROUND_TASK.cancel()
-        await owner_login_cleanup(OWNER_ID)
-        if owner_client: await owner_client.disconnect()
+        if web_runner:
+            await web_runner.cleanup()
 
-if __name__=='__main__':
-    try: asyncio.run(main())
-    except KeyboardInterrupt: print('Stopped.')
+
+
+if __name__ == "__main__":
+
+    try:
+
+        asyncio.run(main())
+
+    except KeyboardInterrupt:
+
+        print("\nProgram stopped.")
+
+    except Exception as error:
+
+        print("\nFATAL ERROR:", repr(error))
