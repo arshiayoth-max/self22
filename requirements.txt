@@ -1,5 +1,10 @@
 Telethon>=1.42,<2.0
-aiohttp>=3.9,<4.0
+PySocks>=1.7.1
 cryptography>=42.0
+aiohttp>=3.9,<4.0
 Pillow>=10.0
+pytesseract>=0.3.10
+pyzbar>=0.1.9
+pypdf>=4.0
+PyYAML>=6.0
 python-dotenv>=1.0
