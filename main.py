@@ -2857,12 +2857,42 @@ except Exception as exc:
 
 if not API_ID or not API_HASH or not OWNER_ID:
     raise SystemExit("API_ID، API_HASH و OWNER_ID باید در ابتدای بخش تنظیمات main.py مقدار داشته باشند.")
-if not BOT_TOKEN or ":" not in BOT_TOKEN:
-    raise SystemExit("متغیر محیطی BOT_TOKEN تنظیم نشده یا معتبر نیست.")
+if (
+    not BOT_TOKEN
+    or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE"
+    or ":" not in BOT_TOKEN
+    or len(BOT_TOKEN.split(":", 1)[0]) < 5
+):
+    raise SystemExit(
+        "توکن ربات تنظیم نشده است. مقدار BOT_TOKEN را در همین فایل main.py "
+        "با توکن جدیدی که از BotFather گرفته‌ای جایگزین کن."
+    )
 
-# مسیر Volume در Railway؛ باید Volume با Mount Path برابر /data متصل باشد.
-DATA_DIR = Path("/data")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+# مسیر داده: ابتدا مسیر Volume واقعی Railway، سپس /data در صورت دسترس،
+# و در نهایت پوشه data کنار main.py. در حالت بدون Volume اطلاعات پس از
+# جایگزینی/ری‌استارت کانتینر ممکن است پایدار نمانند.
+RAILWAY_VOLUME_PATH = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+_candidate_paths = []
+if RAILWAY_VOLUME_PATH:
+    _candidate_paths.append(Path(RAILWAY_VOLUME_PATH))
+_candidate_paths.extend([Path("/data"), Path(__file__).resolve().parent / "data"])
+
+DATA_DIR = None
+_storage_errors = []
+for _candidate in _candidate_paths:
+    try:
+        _candidate.mkdir(parents=True, exist_ok=True)
+        _probe = _candidate / ".write_test"
+        _probe.write_text("ok", encoding="utf-8")
+        _probe.unlink(missing_ok=True)
+        DATA_DIR = _candidate
+        break
+    except Exception as _storage_error:
+        _storage_errors.append(f"{_candidate}: {type(_storage_error).__name__}")
+
+if DATA_DIR is None:
+    raise SystemExit("هیچ مسیر قابل‌نوشتنی برای داده‌ها پیدا نشد: " + "; ".join(_storage_errors))
+
 STATE_FILE = DATA_DIR / "bot_state.json"
 
 
@@ -8687,11 +8717,13 @@ async def main():
     print("=" * 54)
 
     on_railway = bool(os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_PROJECT_ID"))
-    has_volume = bool(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")) or os.path.ismount(str(DATA_DIR))
+    configured_volume = bool(RAILWAY_VOLUME_PATH) and DATA_DIR.resolve() == Path(RAILWAY_VOLUME_PATH).resolve()
+    has_volume = configured_volume or os.path.ismount(str(DATA_DIR))
     if on_railway and not has_volume:
-        raise RuntimeError(
-            "برای جلوگیری از اجرای چند نمونه و ارسال پیام تکراری، "
-            "Volume پایدار Railway با Mount Path برابر /data الزامی است."
+        print(
+            "[STORAGE WARNING] Railway Volume is not detected. "
+            "The bot will start using writable local storage, but data may be lost "
+            "when the container is replaced. Keep the service to one replica."
         )
     acquire_instance_lock()
 
@@ -8744,7 +8776,12 @@ async def main():
         proxy_background_loop(PROXYHUNTER, STATE, save_bot_state),
         name="proxy-servicewatch-loop",
     )
-    web_runner = await start_support_web_server()
+    web_runner = None
+    try:
+        web_runner = await start_support_web_server()
+    except Exception as exc:
+        print("[SUPPORT WEB SERVER START ERROR]", type(exc).__name__, str(exc)[:240])
+        print("[SUPPORT WEB SERVER] disabled for this run; Telegram bot will continue.")
 
     message = (
         f"✅ سرویس بالا آمد. تعداد اکانت‌ها: {len(accounts_meta)}/{get_max_accounts()}\n"
@@ -8784,6 +8821,7 @@ if __name__ == "__main__":
 
         print("\nProgram stopped.")
 
-    except Exception as error:
+    except Exception:
 
-        print("\nFATAL ERROR:", repr(error))
+        logging.exception("FATAL ERROR: application startup/runtime failed")
+        raise
