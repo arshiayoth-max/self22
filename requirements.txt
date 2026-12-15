@@ -1,12 +1,8 @@
 Telethon>=1.45,<2
 PySocks>=1.7.1
-cryptography>=42
 aiohttp>=3.9,<4
+cryptography>=42
 Pillow>=10
 pytesseract>=0.3.10
-pyzbar>=0.1.9
 opencv-python-headless>=4.10
 numpy>=1.26
-pypdf>=4
-PyYAML>=6
-python-dotenv>=1
