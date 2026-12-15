@@ -69,7 +69,7 @@ import sqlite3
 # =========================================================
 # تنظیمات سریع بات — توکن تازه را فقط همین‌جا وارد کن
 # =========================================================
-BOT_TOKEN = "9077647903:AAHJXJcZbTUotjnkoATYB-4uVb6f6FsVcJA"
+BOT_TOKEN = "PASTE_NEW_BOT_TOKEN_HERE"
 # =========================================================
 # SERVICEWATCH — پایش سلامت وب‌سایت‌ها و کانال‌های تحت مدیریت مالک
 # =========================================================
@@ -3082,14 +3082,16 @@ def claim_incoming_update(event, kind):
     """Persistently accept each Telegram update only once."""
     try:
         if kind == "callback":
+            # CallbackQuery.query_id identifies this individual click.
+            # Never fall back to (chat_id, message_id, button_data): that
+            # combination is shared by every later click on the same button
+            # and would permanently suppress legitimate repeated presses.
             identity = getattr(event, "query_id", None)
             if identity is None:
-                message = getattr(event, "message", None)
-                identity = (
-                    getattr(event, "chat_id", None),
-                    getattr(message, "id", None),
-                    (getattr(event, "data", b"") or b"").decode(errors="ignore"),
-                )
+                # Without a unique callback-query ID, process the click rather
+                # than risk locking a button. Telegram/Telethon normally
+                # supplies query_id for CallbackQuery events.
+                return True
         elif kind == "chat_action":
             message = (
                 getattr(event, "action_message", None)
