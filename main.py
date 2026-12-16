@@ -985,16 +985,33 @@ PROXY_FINDER_QUERIES = (
 
 
 def get_owner_user_client():
-    """Return only the explicitly registered owner user session; never a user self."""
+    """
+    Return the owner's authorized user session.
+    Accept the explicit owner registration, and also the owner's own Telegram
+    account if an older deployment registered that same account as a regular
+    self. Never select another user's account as the owner's search session.
+    """
     candidates = []
+    owner_id = int(OWNER_ID)
     for account_id, meta in accounts_meta.items():
-        if meta.get("kind") != "owner":
+        try:
+            registered_by_owner = int(meta.get("bot_user") or -1) == owner_id
+            explicit_owner = str(meta.get("kind", "")).lower() == "owner"
+            is_owners_own_account = int(meta.get("user_id") or -1) == owner_id
+        except (TypeError, ValueError):
             continue
-        if int(meta.get("bot_user") or -1) != int(OWNER_ID):
+
+        # Normal owner-session registration:
+        # kind=owner and created by OWNER_ID.
+        # Compatibility case: OWNER_ID's own Telegram account was previously
+        # connected through the ordinary self-account flow.
+        if not (registered_by_owner and (explicit_owner or is_owners_own_account)):
             continue
+
         account = accounts.get(account_id)
         if account and account.authorized and account.client:
             candidates.append((account_id, account.client))
+
     return candidates[0][1] if candidates else None
 
 
@@ -3010,6 +3027,10 @@ if not BOT_TOKEN or ":" not in BOT_TOKEN or BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HE
 _storage_candidates = [
     os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"),
     os.environ.get("DATA_DIR"),
+    # نسخه‌های قبلی این ربات اطلاعات و سشن‌ها را در /data نگه می‌داشتند.
+    # حتی بدون متغیر محیطی Railway، اول همان مسیر قدیمی را بررسی کن تا
+    # با ساخت پوشه data تازه، سشن و منابع قبلی گم‌شده به نظر نرسند.
+    "/data",
     str(Path(__file__).resolve().parent / "data"),
     str(Path(tempfile.gettempdir()) / "piupiu_data"),
 ]
@@ -8875,7 +8896,25 @@ async def main():
             print("[ACCOUNT START ERROR]", account_id, type(error).__name__)
             broken.append(accounts_meta[account_id].get("name", account_id))
 
-    # Piu Piu uses only the explicitly registered owner session.
+    # Diagnose owner-session selection without exposing credentials.
+    selected_owner = get_owner_user_client()
+    if selected_owner is None:
+        owner_candidates = []
+        for _aid, _meta in accounts_meta.items():
+            try:
+                if int(_meta.get("bot_user") or -1) == int(OWNER_ID) or int(_meta.get("user_id") or -1) == int(OWNER_ID):
+                    _acc = accounts.get(_aid)
+                    owner_candidates.append({
+                        "account": _aid,
+                        "kind": _meta.get("kind"),
+                        "authorized": bool(_acc and _acc.authorized),
+                        "has_client": bool(_acc and _acc.client),
+                    })
+            except (TypeError, ValueError):
+                pass
+        print("[OWNER SESSION NOT SELECTED]", owner_candidates)
+
+    # Piu Piu uses only the owner's authorized session.
     if piu_config().get("enabled") and piu_config().get("chat_id") and await owner_session_authorized():
         piu_start_tasks()
     elif piu_config().get("enabled"):
